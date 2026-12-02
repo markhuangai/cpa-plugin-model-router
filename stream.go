@@ -7,7 +7,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 func (p *modelRouterPlugin) startStream(request executorRPCRequest, host modelHost) ([]byte, error) {
@@ -76,57 +76,20 @@ func (p *modelRouterPlugin) executeStreamWithHost(ctx context.Context, request p
 	if p == nil || host == nil {
 		return statusError{status: http.StatusBadGateway, message: "model router host callback is unavailable"}
 	}
+	request.Model = requestedRouteModel(request)
 	route, ok := p.matchingRoute(request.Model)
 	if !ok {
 		return statusError{status: http.StatusBadGateway, message: "no model route matched executor stream request"}
 	}
-	requestedModel := strings.TrimSpace(request.Model)
-	bodyInfo := bodyForExecution(request)
-	policy := p.config.fallbackPolicy()
-	var lastErr error
-	attempted := make(map[string]struct{}, len(route.Targets))
-	operation := diagnosticOperationID()
-	for attempt := 0; attempt < len(route.Targets); attempt++ {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		selection := p.runtime.SelectExcluding(route, attempted)
-		if selection.allCooling {
-			return cooldownRouteError(route, selection.retryAfter)
-		}
-		if selection.model == "" {
-			break
-		}
-		attempted[routeKey(selection.model)] = struct{}{}
-		target := targetModel(requestedModel, selection.model)
-		nestedRequest := hostRequest(request, bodyInfo, target, true)
-		setStreamPhase(ctx, "start_stream", target, attempt+1)
-		finish := p.attribution.beginDispatch(operation, route.Alias, nestedRequest, request.Headers, attempt+1)
-		receivedPayload, err := forwardStreamAttempt(ctx, nestedRequest, requestedModel, pluginStreamID, host, onPayload)
-		status := http.StatusOK
-		if err != nil {
-			status = statusFromError(err)
-		}
-		finish(status, err)
-		if err == nil {
-			return nil
-		}
-		if cancelled := ctx.Err(); cancelled != nil {
-			return cancelled
-		}
-		if eligibleRouteFailure(err, policy) {
-			p.runtime.MarkFailure(route, selection.model)
-		}
-		if receivedPayload || !eligibleRouteFailure(err, policy) {
-			return err
-		}
-		lastErr = err
-	}
-	detail := ""
-	if lastErr != nil {
-		detail = lastErr.Error()
-	}
-	return newRouteError(http.StatusServiceUnavailable, "model_route_unavailable", route.Alias, fmt.Sprintf("no available candidate for model route %q", route.Alias), detail)
+	return p.runRoute(ctx, request, route, true, modelHostCallbackID(host),
+		func(nestedRequest pluginapi.HostModelExecutionRequest, firstPayload func()) (bool, error) {
+			return forwardStreamAttempt(ctx, nestedRequest, request.Model, pluginStreamID, host, func() {
+				if onPayload != nil {
+					onPayload()
+				}
+				firstPayload()
+			})
+		})
 }
 
 func forwardStreamAttempt(ctx context.Context, request pluginapi.HostModelExecutionRequest, requestedModel, pluginStreamID string, host modelHost, onPayload func()) (bool, error) {

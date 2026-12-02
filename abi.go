@@ -64,8 +64,8 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginabi"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 type abiEnvelope struct {
@@ -268,7 +268,7 @@ func handleModelRouterABIMethod(ctx context.Context, method string, request []by
 			return nil, fmt.Errorf("decode management.handle request: %w", err)
 		}
 		path := strings.TrimRight(strings.TrimSpace(rpcRequest.Path), "/")
-		if !strings.HasPrefix(path, modelRouterUsageBasePath+"/") {
+		if path == modelRouterDashboardPath || path == modelRouterValidationPath {
 			return okEnvelope(handleModelRouterManagement(nil, rpcRequest.ManagementRequest))
 		}
 	}
@@ -391,6 +391,9 @@ func registerModelRouter(raw []byte) ([]byte, error) {
 	schemaVersion := registrationSchemaVersion
 	if request.SchemaVersion >= streamBodyOmissionSchemaVersion {
 		schemaVersion = streamBodyOmissionSchemaVersion
+	}
+	if request.SchemaVersion >= pluginabi.SchemaVersionRawManagementResponse {
+		schemaVersion = pluginabi.SchemaVersionRawManagementResponse
 	}
 	return okEnvelope(abiRegistration{
 		SchemaVersion: schemaVersion,
@@ -519,10 +522,12 @@ func finishNativeCall() {
 type nativeStreamContextKey struct{}
 
 type nativeStreamCall struct {
-	cancel  context.CancelFunc
-	mu      sync.Mutex
-	fields  map[string]any
-	started time.Time
+	operation  string
+	credential string
+	cancel     context.CancelFunc
+	mu         sync.Mutex
+	fields     map[string]any
+	started    time.Time
 }
 
 func (call *nativeStreamCall) snapshot() map[string]any {
@@ -543,7 +548,8 @@ func beginNativeStream(request executorRPCRequest) (context.Context, func(), err
 		return nil, nil, fmt.Errorf("%s is shutting down", pluginID)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	call := &nativeStreamCall{cancel: cancel, started: time.Now(), fields: map[string]any{"operation_id": diagnosticOperationID(), "stream_id": request.StreamID, "host_callback_id": request.HostCallbackID, "route": request.Model, "phase": "startup", "attempt": 0, "target": "", "upstream_cleanup": "pending", "client_cleanup": "pending"}}
+	operation := diagnosticOperationID()
+	call := &nativeStreamCall{operation: operation, credential: clientCredential(request.Headers), cancel: cancel, started: time.Now(), fields: map[string]any{"operation_id": operation, "stream_id": request.StreamID, "host_callback_id": request.HostCallbackID, "route": diagnosticModelName(request.Model, clientCredential(request.Headers)), "phase": "startup", "attempt": 0, "target": "", "upstream_cleanup": "pending", "client_cleanup": "pending"}}
 	if modelRouterABIState.streams == nil {
 		modelRouterABIState.streams = make(map[*nativeStreamCall]struct{})
 	}
@@ -564,7 +570,7 @@ func setStreamPhase(ctx context.Context, phase, target string, attempt int) {
 		call.mu.Lock()
 		call.fields["phase"] = phase
 		if target != "" {
-			call.fields["target"] = target
+			call.fields["target"] = diagnosticModelName(target, call.credential)
 		}
 		if attempt > 0 {
 			call.fields["attempt"] = attempt

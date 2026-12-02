@@ -8,6 +8,7 @@
 {{include "dashboard/shared.css"}}
 {{include "dashboard/configuration/styles.css"}}
 {{include "dashboard/usage/styles.css"}}
+{{include "dashboard/activity/styles.css"}}
 </style>
 </head>
 <body>
@@ -32,10 +33,12 @@
     <nav class="page-tabs" role="tablist" aria-label="Model Router sections">
       <button id="configuration-tab" class="page-tab" type="button" role="tab" aria-selected="true" aria-controls="configuration-panel" tabindex="0">Configuration</button>
       <button id="usage-tab" class="page-tab" type="button" role="tab" aria-selected="false" aria-controls="usage-panel" tabindex="-1">Usage tracking</button>
+      <button id="activity-tab" class="page-tab" type="button" role="tab" aria-selected="false" aria-controls="activity-panel" tabindex="-1">Routing activity</button>
     </nav>
 
 {{include "dashboard/configuration/panel.html"}}
 {{include "dashboard/usage/panel.html"}}
+{{include "dashboard/activity/panel.html"}}
   </main>
 </div>
 
@@ -49,6 +52,7 @@
 {{include "dashboard/usage/tables.js"}}
 {{include "dashboard/usage/charts.js"}}
 {{include "dashboard/usage/pricing.js"}}
+{{include "dashboard/activity/tab.js"}}
 {{include "dashboard/app.js"}}
 </script>
 </body>

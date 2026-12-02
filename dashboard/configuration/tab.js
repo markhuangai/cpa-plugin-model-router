@@ -16,7 +16,7 @@ function configurationSnapshot(){
       strategy:String(route.strategy===undefined||route.strategy===null?'':route.strategy),
       cooldown_seconds:canonicalIntegerDraft(route.cooldown_seconds),
       targets:(Array.isArray(route.targets)?route.targets:[]).map(target=>({
-        model:String(target.model===undefined||target.model===null?'':target.model).trim(),
+        ...targetSelector(target),
         weight:canonicalIntegerDraft(target.weight)
       }))
     }))
@@ -101,27 +101,47 @@ function captureConfigurationBaseline(snapshot=configurationSnapshot()){
   state.baselineSnapshot=snapshot;
   refreshDirty();
 }
-async function loadModelCatalog(){
-  const keyPayload=await requestManagementJSON(API_KEYS_API);
-  const keys=Array.isArray(keyPayload['api-keys'])?keyPayload['api-keys']:[];
-  const clientKey=keys.map(value=>String(value||'').trim()).find(Boolean)||'';
-  return requestCPAJSON(MODELS_API,clientKey);
+function targetSelector(target){
+  if(target.group?.trim())return{group:target.group.trim()};
+  const selector={model:String(target.model||'').trim()};
+  if(target.provider?.trim())selector.provider=target.provider.trim();
+  if(target.family?.trim())selector.family=target.family.trim();
+  return selector;
 }
-function normalizeModelCatalog(payload,routes){
-  if(!payload||!Array.isArray(payload.data))throw new Error('CPA returned an invalid model catalog.');
-  const aliases=new Set(routes.map(route=>route.alias.trim().toLowerCase()).filter(Boolean));
-  const seen=new Set();
-  const models=[];
-  payload.data.forEach(item=>{
-    const id=item&&typeof item.id==='string'?item.id.trim():'';
-    const owner=item&&typeof item.owned_by==='string'?item.owned_by.trim().toLowerCase():'';
-    if(!id||owner==='model-router'||aliases.has(id.toLowerCase())||seen.has(id))return;
-    seen.add(id);
-    models.push(id);
-  });
-  models.sort((left,right)=>left.localeCompare(right));
-  if(models.length===0)throw new Error('CPA returned no selectable models.');
-  return models;
+function targetLabel(target){
+  if(target.group)return target.group;
+  if(target.family)return target.family+'/'+target.model;
+  if(!target.provider)return target.model;
+  const provider=target.provider==='openai-compatibility'?'openai-compatible':
+    target.provider.replace(/^openai-compatible-(.+)$/,'openai-compatible/$1');
+  return provider+'/'+target.model;
+}
+function normalizeModelCatalog(payload){
+  if(!payload||!Array.isArray(payload.models))throw new Error('CPA returned an invalid model catalog.');
+  const managed=new Set();
+  const families=new Set();
+  const providers=[];
+  for(const item of payload.models){
+    if(typeof item?.model!=='string'||typeof item?.provider!=='string')continue;
+    managed.add(item.model);
+    providers.push({model:item.model,provider:item.provider});
+    if(item.provider==='openai-compatibility'||item.provider.startsWith('openai-compatible-'))families.add(item.model);
+  }
+  return [
+    {label:'CPA-managed',items:[...managed].map(model=>({model}))},
+    {label:'Provider families',items:[...families].map(model=>({model,family:'openai-compatible'}))},
+    {label:'Specific providers',items:providers}
+  ];
+}
+function targetChoices(route){
+  const aliases=new Set(state.routes.map(item=>item.alias.trim().toLowerCase()));
+  const groups=state.routes.filter(item=>item!==route&&item.alias.trim()).map(item=>({group:item.alias.trim()}));
+  return [
+    {label:'Router groups',items:groups},
+    ...state.availableModels.map(category=>category.label==='CPA-managed'
+      ?{...category,items:category.items.filter(item=>!aliases.has(baseModel(item.model)))}
+      :category)
+  ];
 }
 function updateModelStatus(){
   if(state.catalogError){
@@ -129,7 +149,7 @@ function updateModelStatus(){
     modelStatusEl.dataset.tone='error';
     modelStatusEl.title=state.catalogError;
   }else if(state.catalogLoaded){
-    modelStatusEl.textContent=state.availableModels.length+' '+(state.availableModels.length===1?'model':'models')+' available';
+    modelStatusEl.textContent=(state.availableModels[0]?.items.length||0)+' CPA models available';
     modelStatusEl.dataset.tone='ready';
     modelStatusEl.removeAttribute('title');
   }else{
@@ -145,7 +165,7 @@ function normalizeRoute(value,index){
   const cooldown=canonicalCooldown!==null?canonicalCooldown:(legacyCooldown!==null?legacyCooldown:60);
   const targets=Array.isArray(route.targets)?route.targets.map(target=>{
     const value=target&&typeof target==='object'?target:{};
-    return{model:String(value.model||''),weight:String(Number.isInteger(value.weight)?value.weight:1)};
+    return{...targetSelector(value),weight:String(Number.isInteger(value.weight)?value.weight:1)};
   }):(Array.isArray(route.models)?route.models.map(model=>({model:String(model||''),weight:'1'})):[]);
   return{
     alias:String(route.alias||('route-'+(index+1))),
@@ -164,7 +184,7 @@ async function loadConfiguration(){
   try{
     const [configResult,catalogResult]=await Promise.allSettled([
       requestManagementJSON(CONFIG_API),
-      loadModelCatalog()
+      requestManagementJSON(CATALOG_API)
     ]);
     if(configResult.status==='rejected')throw configResult.reason;
     const config=configResult.value;
@@ -174,7 +194,7 @@ async function loadConfiguration(){
     state.routes=source.map(normalizeRoute);
     if(catalogResult.status==='fulfilled'){
       try{
-        state.availableModels=normalizeModelCatalog(catalogResult.value,state.routes);
+        state.availableModels=normalizeModelCatalog(catalogResult.value);
         state.catalogLoaded=true;
       }catch(error){state.catalogError=error.message}
     }else state.catalogError=catalogResult.reason.message||'CPA models could not be loaded.';
@@ -193,45 +213,65 @@ async function loadConfiguration(){
     showToast(error.message,'error');
   }finally{setBusy(false)}
 }
-function createTargetRow(target,targetIndex,targetCount,weighted){
+function createTargetRow(target,targetIndex,targetCount,weighted,choices){
   const row=document.getElementById('target-template').content.firstElementChild.cloneNode(true);
   row.dataset.targetIndex=String(targetIndex);
   row.querySelector('.target-number').textContent=String(targetIndex+1).padStart(2,'0');
-  const select=row.querySelector('[data-target-field="model"]');
-  const model=target.model;
   const weight=row.querySelector('[data-target-field="weight"]');
   weight.value=target.weight;
   weight.setAttribute('aria-label','Round-robin weight for target '+(targetIndex+1));
   weight.hidden=!weighted;
   row.querySelector('.target-weight').hidden=!weighted;
-  const placeholder=document.createElement('option');
-  placeholder.value='';
-  placeholder.textContent=state.catalogError?'Models unavailable':'Select a CPA model';
-  placeholder.disabled=true;
-  placeholder.selected=!model;
-  select.appendChild(placeholder);
-  const available=new Set(state.availableModels);
-  if(model&&!available.has(model)){
-    const unavailable=document.createElement('option');
-    unavailable.value=model;
-    unavailable.textContent=model+' (unavailable)';
-    unavailable.disabled=true;
-    unavailable.selected=true;
-    select.appendChild(unavailable);
-    select.title='This configured model is not currently available in CPA. Choose a live model to replace it.';
-    row.dataset.modelAvailability='unavailable';
-  }
-  state.availableModels.forEach(availableModel=>{
-    const option=document.createElement('option');
-    option.value=availableModel;
-    option.textContent=availableModel;
-    select.appendChild(option);
-  });
-  if(model&&available.has(model))select.value=model;
-  select.disabled=!state.catalogLoaded;
+  updateTargetOptions(row,target,choices);
   row.querySelector('[data-action="target-up"]').disabled=targetIndex===0;
   row.querySelector('[data-action="target-down"]').disabled=targetIndex===targetCount-1;
   return row;
+}
+function updateTargetOptions(row,target,choices){
+  const select=row.querySelector('[data-target-field="model"]');
+  const selection=targetSelector(target);
+  const model=selection.model||selection.group;
+  const selectedValue=JSON.stringify(selection);
+  select.replaceChildren();
+  select.removeAttribute('title');
+  delete row.dataset.modelAvailability;
+  const placeholder=document.createElement('option');
+  placeholder.value='';
+  placeholder.textContent='Select a model or group';
+  placeholder.disabled=true;
+  placeholder.selected=!model;
+  select.appendChild(placeholder);
+  const available=choices.some(category=>category.items.some(item=>JSON.stringify(item)===selectedValue));
+  if(model&&!available){
+    const unavailable=document.createElement('option');
+    unavailable.value=selectedValue;
+    unavailable.textContent=targetLabel(selection)+' (unavailable)';
+    unavailable.disabled=true;
+    select.appendChild(unavailable);
+    select.title='Choose another target to replace this saved selection.';
+    row.dataset.modelAvailability='unavailable';
+  }
+  for(const category of choices){
+    if(category.items.length===0)continue;
+    const group=document.createElement('optgroup');
+    group.label=category.label;
+    for(const item of category.items){
+      const option=document.createElement('option');
+      option.value=JSON.stringify(item);
+      option.textContent=targetLabel(item);
+      group.appendChild(option);
+    }
+    select.appendChild(group);
+  }
+  if(model)select.value=selectedValue;
+  select.disabled=!choices.some(category=>category.items.length>0);
+}
+function refreshTargetOptions(){
+  routeCardsInOrder().forEach((card,index)=>{
+    const route=state.routes[index];
+    const choices=targetChoices(route);
+    targetRowsInOrder(card).forEach((row,targetIndex)=>updateTargetOptions(row,route.targets[targetIndex],choices));
+  });
 }
 function createRouteCard(route,index){
   const card=document.getElementById('route-template').content.firstElementChild.cloneNode(true);
@@ -246,9 +286,6 @@ function createRouteCard(route,index){
   card.querySelector('[data-field="cooldown_seconds"]').value=route.cooldown_seconds;
   card.querySelector('[data-action="up"]').disabled=index===0;
   card.querySelector('[data-action="down"]').disabled=index===state.routes.length-1;
-  const addTarget=card.querySelector('[data-action="add-target"]');
-  addTarget.disabled=!state.catalogLoaded;
-  if(!state.catalogLoaded)addTarget.title=state.catalogError||'CPA models are still loading.';
   card.querySelector('.route-summary-alias').textContent=route.alias.trim()||'Unnamed alias';
   const weighted=route.strategy==='round-robin';
   card.querySelector('[data-target-help]').hidden=!weighted;
@@ -259,7 +296,10 @@ function createRouteCard(route,index){
     empty.className='target-empty';
     empty.textContent='A route needs at least one model target.';
     targetList.appendChild(empty);
-  }else route.targets.forEach((target,targetIndex)=>targetList.appendChild(createTargetRow(target,targetIndex,route.targets.length,weighted)));
+  }else{
+    const choices=targetChoices(route);
+    route.targets.forEach((target,targetIndex)=>targetList.appendChild(createTargetRow(target,targetIndex,route.targets.length,weighted,choices)));
+  }
   return card;
 }
 function routeCardsInOrder(){return Array.from(routesEl.children).filter(child=>child.classList&&child.classList.contains('route-card'))}
@@ -386,10 +426,13 @@ function updateFromInput(target){
   const targetRow=target.closest('.target-row');
   if(targetRow&&target.dataset.targetField){
     const targetIndex=Number.parseInt(targetRow.dataset.targetIndex,10);
-    if(targetIndex>=0)route.targets[targetIndex][target.dataset.targetField]=target.value;
-    if(target.dataset.targetField==='model'&&state.availableModels.includes(target.value)){
+    if(targetIndex>=0&&target.dataset.targetField==='model'&&target.value){
+      const weight=route.targets[targetIndex].weight;
+      route.targets[targetIndex]={...JSON.parse(target.value),weight};
       delete targetRow.dataset.modelAvailability;
       target.removeAttribute('title');
+    }else if(targetIndex>=0&&target.dataset.targetField==='weight'){
+      route.targets[targetIndex].weight=target.value;
     }
   }else if(target.dataset.field)route[target.dataset.field]=target.value;
   const card=target.closest('.route-card');
@@ -398,7 +441,10 @@ function updateFromInput(target){
   refreshDirty();
 }
 routesEl.addEventListener('input',event=>updateFromInput(event.target));
-routesEl.addEventListener('change',event=>updateFromInput(event.target));
+routesEl.addEventListener('change',event=>{
+  updateFromInput(event.target);
+  if(event.target.dataset.field==='alias')refreshTargetOptions();
+});
 routesEl.addEventListener('click',event=>{
   const button=event.target.closest('button[data-action]');
   if(!button)return;
@@ -409,7 +455,7 @@ routesEl.addEventListener('click',event=>{
   if(action==='up')moveRoute(index,-1,action);
   if(action==='down')moveRoute(index,1,action);
   if(action==='remove'){state.routes.splice(index,1);renderRoutes();refreshDirty()}
-  if(action==='add-target'&&state.catalogLoaded){state.routes[index].targets.push({model:'',weight:'1'});renderRoutes();refreshDirty()}
+  if(action==='add-target'){state.routes[index].targets.push({model:'',weight:'1'});renderRoutes();refreshDirty()}
   const row=button.closest('.target-row');
   const targetIndex=row?Number.parseInt(row.dataset.targetIndex,10):-1;
   if(action==='target-up'&&targetIndex>=0)moveTarget(index,targetIndex,-1,action);
@@ -421,7 +467,7 @@ function serializeRoutes(){
     alias:route.alias.trim(),
     strategy:route.strategy,
     cooldown_seconds:integerDraftValue(route.cooldown_seconds),
-    targets:route.targets.map(target=>({model:target.model.trim(),weight:integerDraftValue(target.weight)}))
+    targets:route.targets.map(target=>({...targetSelector(target),weight:integerDraftValue(target.weight)}))
   }));
 }
 function baseModel(value){
@@ -441,19 +487,29 @@ function validateClient(routes){
     if(route.strategy!=='priority'&&route.strategy!=='round-robin')errors.push(label+': choose a strategy.');
     if(!Number.isInteger(route.cooldown_seconds)||route.cooldown_seconds<0)errors.push(label+': cooldown must be a non-negative integer.');
     if(route.targets.length===0)errors.push(label+': add at least one target.');
-    const models=new Map();
+    const members=new Set();
     route.targets.forEach((target,targetIndex)=>{
-      const model=target.model;
-      const modelKey=model.toLowerCase();
-      if(!model)errors.push(label+', target '+(targetIndex+1)+': model is required.');
-      else if(!Number.isInteger(target.weight)||target.weight<1||target.weight>1000000)errors.push(label+', target '+(targetIndex+1)+': weight must be an integer from 1 to 1000000.');
-      else if(models.has(modelKey))errors.push(label+', target '+(targetIndex+1)+': model duplicates target '+models.get(modelKey)+'.');
-      else models.set(modelKey,targetIndex+1);
+      const member=targetSelector(target);
+      const name=member.group||member.model;
+      if(member.group)member.group=member.group.toLowerCase();
+      else if(!member.family&&!member.provider)member.model=member.model.toLowerCase();
+      const key=JSON.stringify(member);
+      const targetLabel=label+', target '+(targetIndex+1);
+      if(!name)errors.push(targetLabel+': select a model or group.');
+      if(!Number.isInteger(target.weight)||target.weight<1||target.weight>1000000)errors.push(targetLabel+': weight must be an integer from 1 to 1000000.');
+      if(members.has(key))errors.push(targetLabel+': target already appears in this group.');
+      members.add(key);
     });
   });
   routes.forEach((route,index)=>route.targets.forEach((target,targetIndex)=>{
-    const targetAlias=aliases.get(baseModel(target.model));
-    if(targetAlias)errors.push('Route '+(index+1)+', target '+(targetIndex+1)+': target references route alias '+targetAlias+'.');
+    const label='Route '+(index+1)+', target '+(targetIndex+1);
+    if(target.group){
+      const group=target.group.toLowerCase();
+      if(!aliases.has(group))errors.push(label+': referenced group '+target.group+' is unavailable.');
+      else if(group===route.alias.toLowerCase())errors.push(label+': a group cannot reference itself.');
+    }else if(!target.provider&&!target.family&&aliases.has(baseModel(target.model))){
+      errors.push(label+': use the group selector to reference '+target.model+'.');
+    }
   }));
   if(!/^-?\d+$/.test(state.priority.trim()))errors.push('Priority must be an integer.');
   return errors;

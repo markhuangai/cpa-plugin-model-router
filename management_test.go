@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginabi"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 func TestModelRouterABIAdvertisesConfigurationResource(t *testing.T) {
@@ -37,6 +37,9 @@ func TestModelRouterABIAdvertisesConfigurationResource(t *testing.T) {
 		t.Fatalf("resources = %#v", management.Resources)
 	}
 	wantedRoutes := map[string]bool{
+		http.MethodGet + " /plugins/model-router/catalog":            false,
+		http.MethodGet + " /plugins/model-router/activity":           false,
+		http.MethodGet + " /plugins/model-router/activity/detail":    false,
 		http.MethodPost + " /plugins/model-router/validate":          false,
 		http.MethodGet + " /plugins/model-router/usage/dashboard":    false,
 		http.MethodGet + " /plugins/model-router/usage/overview":     false,
@@ -90,8 +93,10 @@ func TestModelRouterManagementDashboardReusesCPAMCSessionAndTheme(t *testing.T) 
 		"<title>Model Router</title>",
 		"/v0/management/plugins/model-router/config",
 		"/v0/management/plugins/model-router/validate",
-		"/v0/management/api-keys",
-		"/v1/models",
+		"/v0/management/plugins/model-router/catalog",
+		"/v0/management/plugins/model-router/activity",
+		"id=\"activity-tab\"",
+		"id=\"activity-panel\"",
 		"headers.Authorization='Bearer '+key",
 		"'cli-proxy-auth'",
 		"CPA_STORAGE_PREFIX='enc::v2::'",
@@ -103,7 +108,7 @@ func TestModelRouterManagementDashboardReusesCPAMCSessionAndTheme(t *testing.T) 
 		"<select data-target-field=\"model\"",
 		"data-target-field=\"weight\"",
 		"data-target-help",
-		"model+' (unavailable)'",
+		"targetLabel(selection)+' (unavailable)'",
 		"data-action=\"add-target\"",
 		"role=\"tablist\" aria-label=\"Model Router sections\"",
 		"id=\"configuration-tab\" class=\"page-tab\" type=\"button\" role=\"tab\" aria-selected=\"true\"",
@@ -203,7 +208,7 @@ func TestModelRouterManagementDashboardReusesCPAMCSessionAndTheme(t *testing.T) 
 			t.Fatalf("dashboard missing async pricing guard %q", required)
 		}
 	}
-	for _, forbidden := range []string{"http://", "https://", "innerHTML", "<input type=\"text\" data-target-field=\"model\"", "setDirty(true)"} {
+	for _, forbidden := range []string{"http://", "https://", "/v0/management/api-keys", "/v1/models", "innerHTML", "<input type=\"text\" data-target-field=\"model\"", "setDirty(true)"} {
 		if strings.Contains(page, forbidden) {
 			t.Fatalf("dashboard contains forbidden text %q", forbidden)
 		}
@@ -225,6 +230,18 @@ func TestModelRouterManagementValidationUsesPluginParser(t *testing.T) {
 			body:       `{"enabled":true,"routes":[{"alias":"auto","strategy":"priority","cooldown_seconds":60,"models":["provider-a/model","provider-b/model"]}]}`,
 			wantStatus: http.StatusOK,
 			wantText:   `"valid":true`,
+		},
+		{
+			name:       "groups and provider selectors",
+			body:       `{"routes":[{"alias":"parent","targets":[{"group":"child"},{"provider":"codex","model":"gpt-api/gpt-6-luna"}]},{"alias":"child","targets":[{"family":"openai-compatible","model":"gpt-6-luna"}]}]}`,
+			wantStatus: http.StatusOK,
+			wantText:   `"valid":true`,
+		},
+		{
+			name:       "group cycle",
+			body:       `{"routes":[{"alias":"first","targets":[{"group":"second"}]},{"alias":"second","targets":[{"group":"first"}]}]}`,
+			wantStatus: http.StatusBadRequest,
+			wantText:   "cyclic router groups",
 		},
 		{
 			name:       "canonical weighted targets",

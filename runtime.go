@@ -1,13 +1,13 @@
 package main
 
 import (
-	"strings"
+	"slices"
 	"sync"
 	"time"
 )
 
 type routeRuntime struct {
-	mu     sync.Mutex
+	mu     *sync.Mutex
 	now    func() time.Time
 	states map[string]*routeState
 }
@@ -16,19 +16,31 @@ type routeState struct {
 	signature string
 	cursor    int64
 	cooldowns map[string]time.Time
+	families  map[string]string
 }
 
 type routeSelection struct {
 	model      string
+	target     modelTarget
+	cooling    []coolingTarget
 	allCooling bool
 	retryAfter time.Duration
+}
+
+type coolingTarget struct {
+	target modelTarget
+	wait   time.Duration
+}
+
+func newRouteState(signature string) *routeState {
+	return &routeState{signature: signature, cooldowns: make(map[string]time.Time), families: make(map[string]string)}
 }
 
 func newRouteRuntime(now func() time.Time) *routeRuntime {
 	if now == nil {
 		now = time.Now
 	}
-	return &routeRuntime{now: now, states: make(map[string]*routeState)}
+	return &routeRuntime{mu: &sync.Mutex{}, now: now, states: make(map[string]*routeState)}
 }
 
 func (runtime *routeRuntime) Sync(routes []modelRoute) {
@@ -43,7 +55,7 @@ func (runtime *routeRuntime) Sync(routes []modelRoute) {
 		signature := routeSignature(route)
 		state := runtime.states[key]
 		if state == nil || state.signature != signature {
-			state = &routeState{signature: signature, cooldowns: make(map[string]time.Time)}
+			state = newRouteState(signature)
 		}
 		next[key] = state
 	}
@@ -58,19 +70,15 @@ func (runtime *routeRuntime) Clone(routes []modelRoute) *routeRuntime {
 	}
 	runtime.mu.Lock()
 	defer runtime.mu.Unlock()
-	cloned := newRouteRuntime(runtime.now)
+	cloned := &routeRuntime{mu: runtime.mu, now: runtime.now, states: make(map[string]*routeState, len(routes))}
 	for _, route := range routes {
 		key := routeKey(route.Alias)
 		signature := routeSignature(route)
 		old := runtime.states[key]
-		state := &routeState{signature: signature, cooldowns: make(map[string]time.Time)}
-		if old != nil && old.signature == signature {
-			state.cursor = old.cursor
-			for model, until := range old.cooldowns {
-				state.cooldowns[model] = until
-			}
+		if old == nil || old.signature != signature {
+			old = newRouteState(signature)
 		}
-		cloned.states[key] = state
+		cloned.states[key] = old
 	}
 	return cloned
 }
@@ -90,65 +98,56 @@ func (runtime *routeRuntime) SelectExcluding(route modelRoute, excluded map[stri
 		return routeSelection{}
 	}
 	now := runtime.now()
-	var earliest time.Time
-	if route.Strategy != routeStrategyRoundRobin {
-		for _, target := range route.Targets {
-			model := strings.TrimSpace(target.Model)
-			if _, skip := excluded[routeKey(model)]; skip {
-				continue
-			}
-			until := state.cooldowns[routeKey(model)]
-			if until.IsZero() || !now.Before(until) {
-				delete(state.cooldowns, routeKey(model))
-				return routeSelection{model: model}
-			}
-			if earliest.IsZero() || until.Before(earliest) {
-				earliest = until
-			}
-		}
-	} else {
-		totalWeight := routeTargetWeightTotal(route.Targets)
+	var selection routeSelection
+	startIndex := 0
+	var startOffset, slot, totalWeight int64
+	weighted := route.Strategy == routeStrategyRoundRobin
+	if weighted {
+		totalWeight = routeTargetWeightTotal(route.Targets)
 		if totalWeight <= 0 {
-			return routeSelection{}
+			return selection
 		}
-		start := state.cursor % totalWeight
-		if start < 0 {
-			start += totalWeight
-		}
-		startIndex, startOffset := weightedTargetAt(route.Targets, start)
-		slot := start
-		for offset := 0; offset < len(route.Targets); offset++ {
-			index := (startIndex + offset) % len(route.Targets)
-			target := route.Targets[index]
-			model := strings.TrimSpace(target.Model)
-			if _, skip := excluded[routeKey(model)]; !skip {
-				until := state.cooldowns[routeKey(model)]
-				if until.IsZero() || !now.Before(until) {
-					delete(state.cooldowns, routeKey(model))
+		slot = state.cursor % totalWeight
+		startIndex, startOffset = weightedTargetAt(route.Targets, slot)
+	}
+	for offset := range route.Targets {
+		target := route.Targets[(startIndex+offset)%len(route.Targets)]
+		key := target.key()
+		if _, skip := excluded[key]; !skip {
+			until := state.cooldowns[key]
+			if !now.Before(until) {
+				delete(state.cooldowns, key)
+				if weighted {
 					state.cursor = (slot + 1) % totalWeight
-					return routeSelection{model: model}
 				}
-				if earliest.IsZero() || until.Before(earliest) {
-					earliest = until
-				}
+				selection.model, selection.target = target.Model, target
+				selection.allCooling = false
+				return selection
 			}
+			wait := until.Sub(now)
+			selection.cooling = append(selection.cooling, coolingTarget{target: target, wait: wait})
+			if selection.retryAfter == 0 || wait < selection.retryAfter {
+				selection.retryAfter = wait
+			}
+		}
+		if weighted {
 			weight := int64(target.Weight)
 			if offset == 0 {
 				weight -= startOffset
 			}
-			if weight > 0 {
-				slot = (slot + weight) % totalWeight
-			}
+			slot = (slot + weight) % totalWeight
 		}
 	}
-	if earliest.IsZero() {
-		return routeSelection{}
-	}
-	return routeSelection{allCooling: true, retryAfter: earliest.Sub(now)}
+	selection.allCooling = selection.retryAfter > 0
+	return selection
 }
 
 func (runtime *routeRuntime) MarkFailure(route modelRoute, model string) {
-	if runtime == nil || strings.TrimSpace(model) == "" {
+	runtime.coolLeaf(route, modelTarget{Model: model})
+}
+
+func (runtime *routeRuntime) coolLeaf(route modelRoute, leaf modelTarget) {
+	if runtime == nil || leaf.Model == "" {
 		return
 	}
 	cooldown := time.Duration(route.CooldownSeconds) * time.Second
@@ -157,10 +156,35 @@ func (runtime *routeRuntime) MarkFailure(route modelRoute, model string) {
 	}
 	runtime.mu.Lock()
 	defer runtime.mu.Unlock()
-	state := runtime.stateLocked(route)
-	if state != nil {
-		state.cooldowns[routeKey(model)] = runtime.now().Add(cooldown)
+	if state := runtime.stateLocked(route); state != nil {
+		state.cooldowns[leaf.key()] = runtime.now().Add(cooldown)
 	}
+}
+
+func (runtime *routeRuntime) leafCooldown(route modelRoute, leaf modelTarget) time.Duration {
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
+	state := runtime.stateLocked(route)
+	key := leaf.key()
+	if wait := state.cooldowns[key].Sub(runtime.now()); wait > 0 {
+		return wait
+	}
+	delete(state.cooldowns, key)
+	return 0
+}
+
+func (runtime *routeRuntime) rotateFamily(route modelRoute, family modelTarget, providers []string) []string {
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
+	state := runtime.stateLocked(route)
+	last := state.families[family.key()]
+	start, found := slices.BinarySearch(providers, last)
+	if found {
+		start++
+	}
+	start %= len(providers)
+	state.families[family.key()] = providers[start]
+	return append(slices.Clone(providers[start:]), providers[:start]...)
 }
 
 func (runtime *routeRuntime) stateLocked(route modelRoute) *routeState {
@@ -174,7 +198,7 @@ func (runtime *routeRuntime) stateLocked(route modelRoute) *routeState {
 	signature := routeSignature(route)
 	state := runtime.states[key]
 	if state == nil || state.signature != signature {
-		state = &routeState{signature: signature, cooldowns: make(map[string]time.Time)}
+		state = newRouteState(signature)
 		runtime.states[key] = state
 	}
 	return state

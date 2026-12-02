@@ -141,7 +141,7 @@ async function syncPricing(){
   if(pricingDraftDirty()&&!window.confirm('Discard unsaved pricing changes and synchronize the saved price book?'))return;
   let settings;
   try{settings=pricingSyncSettings()}catch(error){setPricingError(error.message);return}
-  const models=new Set(state.availableModels);
+  const models=new Set(state.availableModels.flatMap(category=>category.items.map(item=>item.model)));
   for(const item of usageState.overview&&usageState.overview.provider_models||[]){if(item.model)models.add(item.model)}
   for(const name of Object.keys(usageState.priceBook.prices||{}))models.add(name);
   if(!models.size){setPricingError('No CPA provider models are available to synchronize.');return}

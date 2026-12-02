@@ -153,6 +153,7 @@ test('dashboard reuses CPAMC credentials and preserves manual recovery', { timeo
           assert.ok(managementRequests.length > 0);
           assert.ok(managementRequests.every((request) => request.headers().authorization === `Bearer ${managementKey}`));
         }
+        assert.ok(managementRequests.every(request => !new URL(request.url()).pathname.endsWith('/api-keys')));
         const hostStorage = await page.evaluate(() => [localStorage, sessionStorage].map((storage) =>
           Object.fromEntries(['cli-proxy-auth', 'managementKey'].map((key) => [key, storage.getItem(key)]))));
         assert.deepEqual(hostStorage, [local, session].map((storage) =>
@@ -192,7 +193,7 @@ test('dashboard tabs retain their browser interactions after source assembly', {
     await page.locator('#workspace').waitFor({ state: 'visible' });
     await page.locator('#model-status[data-tone="ready"]').waitFor();
 
-    assert.equal(await page.locator('[role="tab"]').count(), 2);
+    assert.equal(await page.locator('[role="tab"]').count(), 3);
     assert.equal(await page.locator('#configuration-tab').getAttribute('aria-selected'), 'true');
     assert.deepEqual(await routeAliases(page), [], 'the disposable E2E instance should start without routes');
 
@@ -207,23 +208,23 @@ test('dashboard tabs retain their browser interactions after source assembly', {
         await card.locator('select[data-field="strategy"]').selectOption('round-robin');
         card = page.locator('.route-card').nth(index);
       }
-      await card.locator('select[data-target-field="model"]').selectOption(modelA);
+      await card.locator('select[data-target-field="model"]').selectOption(JSON.stringify({ model: modelA }));
       if (index === 0) await card.locator('input[data-target-field="weight"]').fill('3');
     }
     const modelOptions = await page.locator('.route-card').first().locator('select[data-target-field="model"] option').evaluateAll((options) => options.map((option) => option.value));
-    assert.ok(modelOptions.includes(modelA));
-    assert.ok(modelOptions.includes(modelB));
+    assert.ok(modelOptions.includes(JSON.stringify({ model: modelA })));
+    assert.ok(modelOptions.includes(JSON.stringify({ model: modelB })));
 
     let firstRoute = page.locator('.route-card').first();
     await firstRoute.locator('button[data-action="add-target"]').click();
     firstRoute = page.locator('.route-card').first();
-    await firstRoute.locator('.target-row').nth(1).locator('select[data-target-field="model"]').selectOption(modelB);
+    await firstRoute.locator('.target-row').nth(1).locator('select[data-target-field="model"]').selectOption(JSON.stringify({ model: modelB }));
     await firstRoute.locator('.target-row').nth(1).locator('input[data-target-field="weight"]').fill('1');
     await firstRoute.locator('.target-row').nth(1).locator('button[data-action="target-up"]').click();
     firstRoute = page.locator('.route-card').first();
     assert.deepEqual(await firstRoute.locator('select[data-target-field="model"]').evaluateAll((selects) => selects.map((select) => select.value)), [
-      modelB,
-      modelA,
+      JSON.stringify({ model: modelB }),
+      JSON.stringify({ model: modelA }),
     ]);
     await firstRoute.locator('.target-row').first().locator('button[data-action="target-down"]').click();
 
@@ -352,6 +353,15 @@ test('dashboard tabs retain their browser interactions after source assembly', {
     assert.equal(await savedPrice.locator('[data-price-field="name"]').inputValue(), 'dashboard-e2e-price-model');
     assert.equal(await savedPrice.locator('[data-price-field="input"]').inputValue(), '1.25');
     assert.equal(await savedPrice.locator('[data-price-field="accounting_mode"]').inputValue(), 'input_excludes_cache');
+    const syncPath = '**/model-router/usage/prices/sync';
+    await page.route(syncPath, route => route.abort());
+    const syncRequest = page.waitForRequest(request => request.url().endsWith('/usage/prices/sync'));
+    await page.locator('#pricing-sync').click();
+    const syncModels = (await syncRequest).postDataJSON().models;
+    assert.ok(syncModels.every(model => typeof model === 'string'));
+    assert.ok(syncModels.includes(modelA) && syncModels.includes('dashboard-e2e-price-model'));
+    assert.equal(new Set(syncModels).size, syncModels.length);
+    await page.unroute(syncPath);
     await page.locator('#pricing-cancel').click();
 
     await page.locator('#usage-reset').click();
@@ -379,6 +389,50 @@ test('dashboard tabs retain their browser interactions after source assembly', {
     await waitForUsageReady(page);
     assert.equal(await page.locator('#group-dimension').inputValue(), 'provider_model');
 
+    await page.getByRole('tab', { name: 'Configuration' }).click();
+    await page.locator('#add-route').click();
+    const child = page.locator('.route-card').last();
+    await child.locator('input[data-field="alias"]').fill('browser-child');
+    await child.locator('select[data-target-field="model"]').selectOption(JSON.stringify({ model: 'dashboard-e2e-model-a', provider: 'openai-compatible-east' }));
+    const options = await child.locator('select[data-target-field="model"] option').allTextContents();
+    assert.ok(options.includes('openai-compatible/east/shared'));
+    assert.ok(options.includes('openai-compatible/west/shared'));
+    await page.locator('#add-route').click();
+    const parent = page.locator('.route-card').last();
+    await parent.locator('input[data-field="alias"]').fill('browser-parent');
+    await parent.locator('select[data-target-field="model"]').selectOption(JSON.stringify({ group: 'browser-child' }));
+    const saveNested = page.waitForResponse(response => response.url().endsWith('/model-router/config') &&
+      response.request().method() === 'PATCH' && response.ok());
+    await page.locator('#save').click();
+    await saveNested;
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.locator('#workspace').waitFor({ state: 'visible' });
+    const savedParent = page.locator('.route-card').last();
+    await savedParent.locator('summary').click();
+    assert.equal(await savedParent.locator('select[data-target-field="model"]').inputValue(), JSON.stringify({ group: 'browser-child' }));
+
+    const base = new URL(dashboardUrl).origin;
+    const headers = { Authorization: 'Bearer local-test-key' };
+    await page.getByRole('tab', { name: 'Routing activity' }).click();
+    const held = page.request.post(base + '/v1/chat/completions', {
+      headers, data: { model: 'browser-parent', messages: [{ role: 'user', content: 'dashboard fixture hold' }] },
+    });
+    const row = page.locator('#activity-list').getByRole('button', { name: /browser-parent/ });
+    await row.click();
+    await page.locator('#activity-outcome').getByText('In progress', { exact: true }).waitFor();
+    await page.locator('#activity-timeline').getByText(/browser-parent → browser-child/).first().waitFor();
+    assert.equal((await held).status(), 200);
+    await page.locator('#activity-outcome').getByText('Succeeded', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'History', exact: true }).click();
+    await row.waitFor();
+    assert.equal(await row.getAttribute('aria-current'), 'true');
+    await page.locator('#activity-usage-records').getByText(/Attempt 1 · 2 tokens/).waitFor();
+    if (process.env.MODEL_ROUTER_SCREENSHOT_DIR) {
+      for (const width of [1440, 800, 390]) {
+        await page.setViewportSize({ width, height: 900 });
+        await page.screenshot({ path: `${process.env.MODEL_ROUTER_SCREENSHOT_DIR}/routing-activity-${width}.png` });
+      }
+    }
     assert.deepEqual(pageErrors, [], 'dashboard should not raise browser runtime errors');
     assert.deepEqual(failedApiResponses, [], 'dashboard management requests should succeed');
   } finally {

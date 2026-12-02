@@ -11,7 +11,7 @@ The plugin does not call providers directly. For each selected physical model it
 ## Features
 
 - Expose logical model aliases through CPA's model registry.
-- Route an alias to an ordered priority pool or a round-robin pool.
+- Route an alias to priority or weighted round-robin pools of models, providers, and other router groups.
 - Assign round-robin weights to give models with multiple CPA providers a proportional outer share.
 - Fail over on quota, rate-limit, auth, provider, server, and recognized transport failures.
 - Cool failed targets in memory and skip them on later requests.
@@ -19,18 +19,19 @@ The plugin does not call providers directly. For each selected physical model it
 - Rewrite non-streaming and streaming response model fields back to the requested alias.
 - Retry a stream only before the first upstream payload is received.
 - Preserve unchanged cooldown and round-robin state when CPA reconfigures the plugin.
-- Configure ordered routes and target pools through a dedicated CPA management page.
+- Select CPA-managed models, exact provider/model pairs, or matching OpenAI-compatible connections.
+- Follow live requests and inspect saved routing decisions in the CPA management page.
 - Track routed attempts and direct provider requests with separate router-model and provider-model identities.
 - Persist request usage, minute aggregates, USD model prices, and dashboard preferences in a dedicated SQLite database with WAL enabled.
 - Review tokens, estimated cost, latency, TTFT, throughput, failures, and pricing coverage without replacing visible data during refreshes.
 
 ## Compatibility
 
-The module is built against `github.com/router-for-me/CLIProxyAPI/v7` v7.3.9 and requires CPA v7.3.9 or newer. That release preserves numeric HTTP statuses returned through native host callbacks so configured fallback rules can classify upstream errors correctly. CPA v7.2.143 introduced asynchronous native `usage_plugin` callbacks that survive request completion; older hosts can silently omit usage records. The plugin negotiates RPC schema v2 with older compatible hosts and schema v3 when offered; schema v3 avoids resending the full request body with every streaming response chunk. The CPA host must support native plugins, `model_router`, `executor`, `model_registrar`, request interception, `usage_plugin`, and the `host.model.*` callback methods. The configuration and usage page also requires CPA's `management_api` capability and plugin resource menus.
+The plugin uses the CLIProxyAPI v8.1.12 SDK and requires CPA v8.1.12 or newer. This release provides the provider/model catalog, caller scope, usage trace IDs, and ownership of upstream model streams during plugin reload. The plugin requests the host's raw JSON management schema when available. Upgrade CPA before replacing the plugin library. The new library opens existing routes and usage databases in place.
 
 Build the plugin for the same operating system and architecture as CPA. A Go `c-shared` library is not portable across OS or CPU targets.
 
-Unloading cancels active routed streams and waits for forwarding and native cleanup callbacks before closing usage storage or releasing the host callback table. Clients receive stream termination; reconfiguration keeps active streams running. A callback that does not return keeps unload pending, with a warning every five seconds identifying the outstanding phase. See the [diagnostic collection procedure](docs/usage-tracking.md#native-unload-and-accounting-diagnostics) before reproducing an unload or accounting problem.
+Unloading cancels active routed streams and waits for forwarding and native cleanup callbacks before closing usage storage or releasing the host callback table. CPA owns the client connection. On v8.1.12, unloading can leave the client stream open until the client disconnects or reaches its deadline. Reconfiguration keeps active streams running. A callback that does not return keeps unload pending, with a warning every five seconds identifying the outstanding phase. See the [diagnostic collection procedure](docs/usage-tracking.md#native-unload-and-accounting-diagnostics) before reproducing an unload or accounting problem.
 
 ## Configuration
 
@@ -73,7 +74,7 @@ Only two usage-storage settings are supported:
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `data_path` | CPA `plugins/model-router.db` | Dedicated SQLite database path. Explicit relative paths resolve from the CPA process working directory. |
-| `retention_days` | `365` | UTC days of request details and aggregates to retain, from 1 through 3650. |
+| `retention_days` | `365` | UTC days of usage details, aggregates, and routing history to retain, from 1 through 3650. |
 
 `data_path` accepts filesystem paths, not `file://` URIs. On Windows, use a relative path such as `plugins/model-router.db`, an absolute path such as `D:/CLIProxyAPI/plugins/model-router.db`, or a single-quoted YAML path such as `'D:\CLIProxyAPI\plugins\model-router.db'`. Relative paths resolve from the CPA process working directory; do not add a slash before a Windows drive letter.
 
@@ -100,13 +101,11 @@ Only run that rollback while the `model-router` plugin is unloaded. The backup i
 
 ### Configuration UI
 
-The plugin registers a **Model Router** page in CPA's management frontend. Open the Plugins section and select **Model Router**. The centered **Configuration** and **Usage tracking** tabs appear above the route controls; Configuration is selected by default. When CPAMC has a persisted authenticated session, the page reuses its management key and loads configuration automatically. It also follows CPAMC's selected light, white, or dark theme and updates when that selection changes. The Configuration tab provides typed controls for route order, aliases, priority or round-robin strategy, cooldowns, ordered target pools, and round-robin weights. Target dropdowns are populated with the model IDs currently returned by CPA's `/v1/models` endpoint.
-
-Model discovery uses the management session to read CPA's configured client API keys, then keeps the first non-empty key in browser memory only while requesting `/v1/models`. The client key is not rendered or stored. If no client key is configured, the page attempts the model request without authorization for CPA installations without frontend authentication. Existing targets that are absent from the live catalog remain visible as disabled `<model> (unavailable)` choices until they are replaced, so loading the page never changes saved routes. New UI targets must be selected from the live catalog; custom or suffixed targets can still be managed through YAML or the Management API.
+The **Model Router** management page has Configuration, Usage tracking, and Routing activity tabs. Configuration uses the current CPAMC theme and management session. Its picker offers configured router groups and CPA's registered provider/model pairs. Saved targets that disappear from the catalog remain visible as unavailable choices. YAML and the Management API also accept explicitly configured thinking suffixes.
 
 The fixed **Save changes** and **Discard and reload** dock slides into view only while the current draft differs from the last configuration loaded or saved through CPA. Reverting every edit hides it again; invalid numeric drafts keep it visible so validation feedback and discard remain available. The dock reserves enough page space to avoid covering the final route and moves notifications above itself.
 
-**Save changes** checks duplicate aliases, recursive routes, empty pools, duplicate targets, and cooldown values with the plugin's Go configuration parser before applying a shallow patch through CPA. The patch updates `enabled`, `priority`, and `routes` without replacing plugin-store metadata or unrelated config fields. The same page is available directly at:
+**Save changes** checks duplicate aliases, dangling or cyclic group references, empty pools, duplicate targets, and cooldown values with the plugin's Go configuration parser before applying a shallow patch through CPA. The patch updates `enabled`, `priority`, and `routes` without replacing plugin-store metadata or unrelated config fields. The same page is available directly at:
 
 ```text
 /v0/resource/plugins/model-router/config
@@ -122,9 +121,9 @@ Usage tracking stores one row for each delivered CPA record, including failed at
 
 The dashboard provides preset or custom time ranges, minute/hour/day trends, router/provider/source/tier/result filters, USD cost estimates, configurable columns, server-side sorting and pagination, and model pricing with optional models.dev synchronization. Both usage tables start at 50 rows, and Router model joins Provider, Source, Service tier, and Result in the hidden Usage breakdown defaults; existing saved column and page-size preferences remain authoritative. Token trends use packet columns, cost and efficiency use halo lines, and provider share uses a gapped donut. Every chart has stronger pointer and keyboard hover/focus states while preserving the existing tooltips and filter actions. Manual prices take precedence over synchronized catalog prices, and the pricing dialog closes after a successful save. Pricing units are USD per one million tokens; context tiers, service tiers, and cache accounting modes are supported.
 
-Refreshes keep the previous dashboard visible while three fenced requests load in parallel. Starting a newer refresh aborts the older one, and only the newest generation may update the page. Automatic refresh runs every 15 seconds only while Usage tracking is selected and the document is visible. Reset deletes request history and aggregates but preserves prices and dashboard preferences.
+Refreshes keep the previous dashboard visible while three fenced requests load in parallel. Starting a newer refresh aborts the older one, and only the newest generation may update the page. Automatic refresh runs every 15 seconds only while Usage tracking is selected and the document is visible. Reset deletes usage history, aggregates, and routing activity. Prices and dashboard preferences are preserved.
 
-The plugin persists CPA's normalized `usage_plugin` record as its sole usage source. CPA supplies token counters, cache-read and cache-creation counters, timing, provider metadata, and failure state; the plugin only correlates the record to a routed or direct marker, persists it, and applies its local pricing and aggregation. CPA v7.2.142 and older can lose these callbacks and are not supported; the plugin does not recreate missing records from response bodies.
+The plugin persists CPA's normalized `usage_plugin` record as its sole usage source. CPA supplies token counters, cache-read and cache-creation counters, timing, provider metadata, and failure state; the plugin only correlates the record to a routed or direct marker, persists it, and applies its local pricing and aggregation. A dispatch can appear in Routing activity even when CPA sends no usage callback.
 
 See [docs/usage-tracking.md](docs/usage-tracking.md) for the data contract, operational guidance, API routes, and implementation map.
 
@@ -138,7 +137,21 @@ See [docs/usage-tracking.md](docs/usage-tracking.md) for the data contract, oper
 | `targets` | yes | Ordered physical model target objects. Each object has a required `model` and an integer `weight` from 1 through 1000000; omitted weight defaults to 1. Empty and duplicate targets are rejected. |
 | `models` | legacy | Legacy ordered string targets. Each target is normalized to weight 1; do not provide it together with `targets`. |
 
-A route target cannot reference any configured route alias, including through a thinking suffix. This prevents recursive routes.
+A member can name a group with `group: <alias>` or a model with `model: <registered-id>`. Group references are case-insensitive and may appear before the group definition. A child occupies one slot in its parent and follows its own strategy and cooldown. The router exhausts eligible targets within the child before advancing to the next parent member.
+
+| Member | Selection |
+| --- | --- |
+| `{model: gpt-6-luna}` | CPA selects across all registrations of the ID. |
+| `{group: fast, weight: 2}` | Selects the group `fast`, with twice the weight of a default member in a round-robin parent. |
+| `{provider: codex, model: gpt-api/gpt-6-luna}` | CPA selects eligible Codex credentials for the exact registered ID, including its prefix. |
+| `{family: openai-compatible, model: gpt-6-luna}` | The router rotates between compatible provider keys registering that model. CPA selects credentials and retries within the selected key. |
+| `{provider: openai-compatible-gpt-api, model: gpt-6-luna}` | CPA selects eligible credentials for the compatible connection named `gpt-api`. |
+
+Aliases within legacy model lists still require conversion to an explicit `group` reference. Slashes are part of a registered model ID. When multiple credentials publish the same provider/model pair, CPA can pick any eligible credential in that pair.
+
+### Routing activity
+
+Open **Routing activity** to see requests that are in progress or browse saved history. Selecting a request shows its group path, provider constraints, fallback reasons, timing, and outcome. Linked CPA usage reports the observed provider, physical model, and tokens. Estimated cost uses the current price book. Completion unknown means the writer went away before it recorded an outcome. See the [activity and diagnostics documentation](docs/usage-tracking.md#routing-activity).
 
 ### Selection and failover
 
@@ -265,14 +278,14 @@ gh run view RUN_ID --log | rg 'submission\.|runtime\.|checkpoint\.|resume\.|cont
 
 Audited PR delivery uses the skills pinned in `.remote-dev.yml`. Run
 `make check` and `make build`, and run actionlint plus the Go workflow policy
-tests for workflow changes. Linux CI tests the CPA v7.3.9 source pinned in
+tests for workflow changes. Linux CI tests the CPA v8.1.12 source pinned in
 `test.yml`. Verify the native Windows SQLite check, CodeQL, Codex and the
 standalone AI review on the latest PR revision. A human reviews and merges each
 PR.
 
 ## Build And Test
 
-Go 1.26 and a working C compiler are required. Workflow policy tests also require
+Go 1.26.10 and a working C compiler are required. Workflow policy tests also require
 Node 24 to execute the CodeQL aggregate script against success and failure cases.
 
 ```bash
@@ -289,7 +302,7 @@ CPA_SOURCE=../CLIProxyAPI \
   go test -tags=integration ./... -count=1 -v
 ```
 
-The black-box test builds CPA and the native plugin in a temporary directory, starts logical providers on a local mock OpenAI-compatible server, loads the library through CPA, and verifies all of the following without real provider credentials. Public CI runs it against the minimum supported CPA v7.3.9 commit:
+The black-box test builds CPA and the native plugin in a temporary directory, starts logical providers on a local mock OpenAI-compatible server, loads the library through CPA, and verifies all of the following without real provider credentials. Public CI runs it against the minimum supported CPA v8.1.12 commit:
 
 - the logical alias appears in `/v1/models`;
 - the Model Router menu and parser-backed validation endpoint are available;
@@ -302,16 +315,15 @@ The black-box test builds CPA and the native plugin in a temporary directory, st
 
 The test currently runs on Linux and macOS.
 
-The browser E2E test uses a disposable loopback CPA instance with no initial routes, an enabled usage store, a client API key, and two OpenAI-compatible fixture models. Make `east/dashboard-e2e-model-a` and `west/dashboard-e2e-model-b` available. The upstream fixture returns successful chat completions with token usage, with a single exception where the east model returns HTTP 429 for the user message `dashboard fixture fail east`. Set CPA's `request-retry` to zero so the plugin handles failover. The test writes routes, prices and preferences, then resets test usage. Install the pinned browser dependency with `npm ci` and run the suite.
+The browser suite starts a disposable loopback CPA instance and drives the embedded dashboard through Chromium. It saves groups and provider targets and watches an active request move into history.
 
 ```bash
-DASHBOARD_URL=http://127.0.0.1:8317/v0/resource/plugins/model-router/config \
-DASHBOARD_MANAGEMENT_KEY='replace-with-disposable-instance-key' \
-DASHBOARD_E2E_ALLOW_MUTATIONS=1 \
-npm run test:e2e
+npm ci
+CPA_SOURCE=../CLIProxyAPI MODEL_ROUTER_BROWSER_TEST=1 \
+  go test -tags=integration -run '^TestRoutingDashboardBrowserWithCLIProxyAPI$' -v
 ```
 
-Set `PLAYWRIGHT_CHROMIUM_EXECUTABLE` when Chromium is not available at `/usr/bin/google-chrome`.
+Set `PLAYWRIGHT_CHROMIUM_EXECUTABLE` if Chromium is installed somewhere other than `/usr/bin/google-chrome`.
 
 ### Manual local installation
 

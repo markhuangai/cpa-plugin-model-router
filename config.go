@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
+	"gonum.org/v1/gonum/graph/simple"
+	"gonum.org/v1/gonum/graph/topo"
 	"gopkg.in/yaml.v3"
 )
 
@@ -32,8 +35,11 @@ var defaultFallbackOnStatus = []int{
 }
 
 type modelTarget struct {
-	Model  string
-	Weight int
+	Model    string
+	Group    string
+	Provider string
+	Family   string
+	Weight   int
 }
 
 type modelRoute struct {
@@ -44,8 +50,11 @@ type modelRoute struct {
 }
 
 type modelTargetYAML struct {
-	Model  string `yaml:"model" json:"model"`
-	Weight *int   `yaml:"weight,omitempty" json:"weight,omitempty"`
+	Model    string `yaml:"model,omitempty" json:"model,omitempty"`
+	Group    string `yaml:"group,omitempty" json:"group,omitempty"`
+	Provider string `yaml:"provider,omitempty" json:"provider,omitempty"`
+	Family   string `yaml:"family,omitempty" json:"family,omitempty"`
+	Weight   *int   `yaml:"weight,omitempty" json:"weight,omitempty"`
 }
 
 type modelRouteYAML struct {
@@ -177,13 +186,8 @@ func decodeRouterConfig(raw []byte) (routerConfig, error) {
 		aliases[routeKey(route.Alias)] = index
 		routes = append(routes, route)
 	}
-	for routeIndex, route := range routes {
-		for targetIndex, target := range route.Targets {
-			base, _, _ := splitThinkingSuffix(target.Model)
-			if aliasIndex, exists := aliases[routeKey(base)]; exists {
-				return routerConfig{}, fmt.Errorf("routes[%d] %q targets[%d] %q: target must not reference route alias at index %d", routeIndex, route.Alias, targetIndex, target.Model, aliasIndex)
-			}
-		}
+	if err := validateGroupGraph(routes, aliases); err != nil {
+		return routerConfig{}, err
 	}
 	var fallbackOnStatus []int
 	var noFallbackOnStatus []int
@@ -257,18 +261,74 @@ func validateRoute(route modelRoute, index int, aliases map[string]int) error {
 	}
 	seen := make(map[string]int, len(route.Targets))
 	for targetIndex, target := range route.Targets {
-		model := strings.TrimSpace(target.Model)
-		if model == "" {
+		if target.Group != "" && (target.Model != "" || target.Provider != "" || target.Family != "") {
+			return fmt.Errorf("routes[%d] %q targets[%d]: group and model selectors are mutually exclusive", index, route.Alias, targetIndex)
+		}
+		if target.Group == "" && target.Model == "" {
 			return fmt.Errorf("routes[%d] %q targets[%d]: model is required", index, route.Alias, targetIndex)
 		}
-		if target.Weight < 1 || target.Weight > maxTargetWeight {
-			return fmt.Errorf("routes[%d] %q targets[%d] %q: weight must be between 1 and %d", index, route.Alias, targetIndex, model, maxTargetWeight)
+		if target.Provider != "" && target.Family != "" {
+			return fmt.Errorf("routes[%d] %q targets[%d]: provider and family are mutually exclusive", index, route.Alias, targetIndex)
 		}
-		key := routeKey(model)
+		if target.Provider == pluginID || (target.Family != "" && target.Family != compatibleFamily) {
+			return fmt.Errorf("routes[%d] %q targets[%d]: unsupported provider selector", index, route.Alias, targetIndex)
+		}
+		if target.Weight < 1 || target.Weight > maxTargetWeight {
+			return fmt.Errorf("routes[%d] %q targets[%d] %q: weight must be between 1 and %d", index, route.Alias, targetIndex, target.label(), maxTargetWeight)
+		}
+		key := target.key()
 		if previous, duplicate := seen[key]; duplicate {
-			return fmt.Errorf("routes[%d] %q targets[%d] %q: duplicate model (also at index %d)", index, route.Alias, targetIndex, model, previous)
+			member := "model"
+			if target.Group != "" {
+				member = "group"
+			}
+			return fmt.Errorf("routes[%d] %q targets[%d] %q: duplicate %s (also at index %d)", index, route.Alias, targetIndex, target.label(), member, previous)
 		}
 		seen[key] = targetIndex
+	}
+	return nil
+}
+
+func validateGroupGraph(routes []modelRoute, aliases map[string]int) error {
+	graph := simple.NewDirectedGraph()
+	for index := range routes {
+		graph.AddNode(simple.Node(index))
+	}
+	for index, route := range routes {
+		for targetIndex, target := range route.Targets {
+			if target.Group != "" {
+				child, exists := aliases[routeKey(target.Group)]
+				if !exists || child == index {
+					reason := "unknown group"
+					if exists {
+						reason = "group references itself"
+					}
+					return fmt.Errorf("routes[%d] %q targets[%d] %q: %s", index, route.Alias, targetIndex, target.Group, reason)
+				}
+				graph.SetEdge(graph.NewEdge(simple.Node(index), simple.Node(child)))
+			} else if target.Provider == "" && target.Family == "" {
+				base, _, _ := splitThinkingSuffix(target.Model)
+				if aliasIndex, exists := aliases[routeKey(base)]; exists {
+					return fmt.Errorf("routes[%d] %q targets[%d] %q: target must not reference route alias at index %d", index, route.Alias, targetIndex, target.Model, aliasIndex)
+				}
+			}
+		}
+	}
+	if _, err := topo.Sort(graph); err != nil {
+		var components topo.Unorderable
+		if !errors.As(err, &components) {
+			return err
+		}
+		var cycles []string
+		for _, component := range components {
+			var labels []string
+			for _, node := range component {
+				labels = append(labels, strconv.Quote(routes[node.ID()].Alias))
+			}
+			cycles = append(cycles, strings.Join(labels, ", "))
+		}
+		slices.Sort(cycles)
+		return fmt.Errorf("cyclic router groups: %s", strings.Join(cycles, "; "))
 	}
 	return nil
 }
@@ -299,9 +359,36 @@ func normalizeTargetList(targets []modelTargetYAML) []modelTarget {
 		if target.Weight != nil {
 			weight = *target.Weight
 		}
-		out = append(out, modelTarget{Model: strings.TrimSpace(target.Model), Weight: weight})
+		out = append(out, modelTarget{Model: strings.TrimSpace(target.Model), Group: strings.TrimSpace(target.Group),
+			Provider: routeKey(target.Provider), Family: routeKey(target.Family), Weight: weight})
 	}
 	return out
+}
+
+func (target modelTarget) key() string {
+	switch {
+	case target.Group != "":
+		return "group\x00" + routeKey(target.Group)
+	case target.Provider != "":
+		return "provider\x00" + target.Provider + "\x00" + target.Model
+	case target.Family != "":
+		return "family\x00" + target.Family + "\x00" + target.Model
+	default:
+		return routeKey(target.Model)
+	}
+}
+
+func (target modelTarget) label() string {
+	switch {
+	case target.Group != "":
+		return target.Group
+	case target.Provider != "":
+		return providerTargetLabel(target.Provider, target.Model)
+	case target.Family != "":
+		return target.Family + "/" + target.Model
+	default:
+		return target.Model
+	}
 }
 
 func routeKey(value string) string {
@@ -317,7 +404,10 @@ func routeSignature(route modelRoute) string {
 	builder.WriteString(strconv.Itoa(route.CooldownSeconds))
 	for _, target := range route.Targets {
 		builder.WriteByte('\n')
-		builder.WriteString(strings.TrimSpace(target.Model))
+		builder.WriteString(strconv.Quote(target.Model))
+		builder.WriteString(strconv.Quote(target.Group))
+		builder.WriteString(strconv.Quote(target.Provider))
+		builder.WriteString(strconv.Quote(target.Family))
 		builder.WriteByte('\n')
 		builder.WriteString(strconv.Itoa(target.Weight))
 	}
