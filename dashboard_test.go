@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io/fs"
 	"net/http"
+	"os/exec"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -111,5 +112,112 @@ func TestModelRouterManagementDashboardReportsAssemblyFailure(t *testing.T) {
 	})
 	if response.StatusCode != http.StatusInternalServerError || !strings.Contains(string(response.Body), "dashboard_render_failed") {
 		t.Fatalf("dashboard assembly failure response = status %d, body %s", response.StatusCode, response.Body)
+	}
+}
+
+func TestDashboardRouteTargetCatalogShowsOnlySpecificProvidersAndGroups(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not installed")
+	}
+	script := `
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+
+for (const file of [
+  'dashboard/shared.js',
+  'dashboard/configuration/tab.js',
+  'dashboard/usage/tab.js',
+  'dashboard/usage/tables.js',
+  'dashboard/usage/charts.js',
+  'dashboard/usage/pricing.js',
+  'dashboard/activity/tab.js',
+  'dashboard/app.js',
+]) {
+  new vm.Script(fs.readFileSync(file, 'utf8'), { filename: file });
+}
+
+const noopEl = {
+  addEventListener() {},
+  removeAttribute() {},
+  setAttribute() {},
+  dataset: {},
+  textContent: '',
+};
+const sandbox = {
+  state: {
+    routes: [
+      { alias: 'primary', targets: [] },
+      { alias: 'backup-pool', targets: [] },
+    ],
+    availableModels: [],
+    catalogIndex: { models: new Set(), compatibleModels: new Set() },
+    catalogLoaded: false,
+    catalogError: '',
+  },
+  routesEl: noopEl,
+  modelStatusEl: noopEl,
+  window: { matchMedia: () => ({ matches: false }) },
+  document: { documentElement: { style: { setProperty() {} } } },
+};
+vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync('dashboard/configuration/tab.js', 'utf8'), sandbox, { filename: 'dashboard/configuration/tab.js' });
+
+const categories = sandbox.normalizeModelCatalog({
+  models: [
+    { provider: 'openai-compatible-chutes', model: 'deepseek-v4.1-flash' },
+    { provider: 'openai-compatible-chutes', model: 'deepseek-v4.1-flash' },
+    { provider: 'openai-compatible-openrouter', model: 'deepseek-v4.1-flash' },
+    { provider: 'codex', model: 'gpt-5.4' },
+    { provider: 'openai-compatibility', model: 'legacy-compat' },
+  ],
+});
+sandbox.state.availableModels = categories;
+sandbox.state.catalogLoaded = true;
+
+assert.deepEqual(JSON.parse(JSON.stringify(categories.map(c => c.label))), [
+  'codex',
+  'openai-compatible',
+  'openai-compatible/chutes',
+  'openai-compatible/openrouter',
+]);
+
+const choices = sandbox.targetChoices(sandbox.state.routes[0]);
+assert.deepEqual(JSON.parse(JSON.stringify(choices.map(c => c.label))), [
+  'Router groups',
+  'codex',
+  'openai-compatible',
+  'openai-compatible/chutes',
+  'openai-compatible/openrouter',
+]);
+assert.deepEqual(JSON.parse(JSON.stringify(choices[0].items)), [{ group: 'backup-pool' }]);
+
+const allValues = choices.flatMap(c => c.items.map(item => JSON.stringify(item)));
+assert.equal(new Set(allValues).size, allValues.length);
+assert.equal(allValues.includes(JSON.stringify({ model: 'deepseek-v4.1-flash' })), false);
+assert.equal(allValues.includes(JSON.stringify({ model: 'deepseek-v4.1-flash', family: 'openai-compatible' })), false);
+assert.equal(allValues.includes(JSON.stringify({ model: 'deepseek-v4.1-flash', provider: 'openai-compatible-chutes' })), true);
+assert.equal(allValues.includes(JSON.stringify({ model: 'deepseek-v4.1-flash', provider: 'openai-compatible-openrouter' })), true);
+
+assert.equal(sandbox.targetLabel({ model: 'deepseek-v4.1-flash', provider: 'openai-compatible-chutes' }), 'openai-compatible/chutes/deepseek-v4.1-flash');
+assert.equal(sandbox.targetLabel({ model: 'gpt-5.4', provider: 'codex' }), 'codex/gpt-5.4');
+
+assert.equal(sandbox.isPreservedLegacySelector({ model: 'deepseek-v4.1-flash' }), true);
+assert.equal(sandbox.isPreservedLegacySelector({ model: 'deepseek-v4.1-flash', family: 'openai-compatible' }), true);
+assert.equal(sandbox.isPreservedLegacySelector({ model: 'gpt-5.4', family: 'openai-compatible' }), false);
+assert.equal(sandbox.isPreservedLegacySelector({ model: 'missing-model' }), false);
+assert.equal(sandbox.isPreservedLegacySelector({ model: 'primary' }), false);
+
+sandbox.updateModelStatus();
+assert.equal(sandbox.modelStatusEl.textContent, '4 provider models available');
+assert.equal(sandbox.modelStatusEl.dataset.tone, 'ready');
+
+const pricingModels = new Set(sandbox.state.availableModels.flatMap(c => c.items.map(item => item.model)));
+assert.deepEqual([...pricingModels].sort(), ['deepseek-v4.1-flash', 'gpt-5.4', 'legacy-compat']);
+`
+	cmd := exec.Command(node, "-e", script)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("node dashboard catalog check failed: %v\n%s", err, output)
 	}
 }

@@ -108,40 +108,60 @@ function targetSelector(target){
   if(target.family?.trim())selector.family=target.family.trim();
   return selector;
 }
+function formatProviderName(provider){
+  if(provider==='openai-compatibility')return 'openai-compatible';
+  return provider.replace(/^openai-compatible-(.+)$/,'openai-compatible/$1');
+}
 function targetLabel(target){
   if(target.group)return target.group;
   if(target.family)return target.family+'/'+target.model;
   if(!target.provider)return target.model;
-  const provider=target.provider==='openai-compatibility'?'openai-compatible':
-    target.provider.replace(/^openai-compatible-(.+)$/,'openai-compatible/$1');
-  return provider+'/'+target.model;
+  return formatProviderName(target.provider)+'/'+target.model;
 }
 function normalizeModelCatalog(payload){
   if(!payload||!Array.isArray(payload.models))throw new Error('CPA returned an invalid model catalog.');
-  const managed=new Set();
-  const families=new Set();
-  const providers=[];
+  const byProvider=new Map();
+  const seenPairs=new Set();
+  const models=new Set();
+  const compatibleModels=new Set();
   for(const item of payload.models){
     if(typeof item?.model!=='string'||typeof item?.provider!=='string')continue;
-    managed.add(item.model);
-    providers.push({model:item.model,provider:item.provider});
-    if(item.provider==='openai-compatibility'||item.provider.startsWith('openai-compatible-'))families.add(item.model);
+    const model=item.model.trim(),provider=item.provider.trim();
+    if(!model||!provider)continue;
+    const pairKey=provider+'\u0000'+model;
+    if(seenPairs.has(pairKey))continue;
+    seenPairs.add(pairKey);
+    const modelKey=baseModel(model);
+    models.add(modelKey);
+    if(provider==='openai-compatibility'||provider.startsWith('openai-compatible-'))compatibleModels.add(modelKey);
+    const groupLabel=formatProviderName(provider);
+    if(!byProvider.has(groupLabel))byProvider.set(groupLabel,[]);
+    byProvider.get(groupLabel).push({model,provider});
   }
-  return [
-    {label:'CPA-managed',items:[...managed].map(model=>({model}))},
-    {label:'Provider families',items:[...families].map(model=>({model,family:'openai-compatible'}))},
-    {label:'Specific providers',items:providers}
-  ];
+  state.catalogIndex={models,compatibleModels};
+  return Array.from(byProvider.entries())
+    .sort((left,right)=>left[0].localeCompare(right[0]))
+    .map(([label,items])=>({
+      label,
+      items:items.sort((left,right)=>left.model.localeCompare(right.model))
+    }));
 }
 function targetChoices(route){
-  const aliases=new Set(state.routes.map(item=>item.alias.trim().toLowerCase()));
-  const groups=state.routes.filter(item=>item!==route&&item.alias.trim()).map(item=>({group:item.alias.trim()}));
+  const groups=state.routes
+    .filter(item=>item!==route&&item.alias.trim())
+    .map(item=>({group:item.alias.trim()}));
   return [
     {label:'Router groups',items:groups},
-    ...state.availableModels.map(category=>category.label==='CPA-managed'
-      ?{...category,items:category.items.filter(item=>!aliases.has(baseModel(item.model)))}
-      :category)
+    ...state.availableModels
   ];
+}
+function isPreservedLegacySelector(selection){
+  if(!selection||selection.group||selection.provider||!selection.model||!state.catalogLoaded)return false;
+  const key=baseModel(selection.model);
+  if(selection.family==='openai-compatible')return state.catalogIndex.compatibleModels.has(key);
+  if(selection.family)return false;
+  const aliases=new Set(state.routes.map(item=>item.alias.trim().toLowerCase()));
+  return state.catalogIndex.models.has(key)&&!aliases.has(key);
 }
 function updateModelStatus(){
   if(state.catalogError){
@@ -149,7 +169,8 @@ function updateModelStatus(){
     modelStatusEl.dataset.tone='error';
     modelStatusEl.title=state.catalogError;
   }else if(state.catalogLoaded){
-    modelStatusEl.textContent=(state.availableModels[0]?.items.length||0)+' CPA models available';
+    const total=state.availableModels.reduce((sum,category)=>sum+category.items.length,0);
+    modelStatusEl.textContent=total+' '+(total===1?'provider model':'provider models')+' available';
     modelStatusEl.dataset.tone='ready';
     modelStatusEl.removeAttribute('title');
   }else{
@@ -178,6 +199,7 @@ async function loadConfiguration(){
   setBusy(true);
   setAuthNote('Loading configuration…');
   state.availableModels=[];
+  state.catalogIndex={models:new Set(),compatibleModels:new Set()};
   state.catalogLoaded=false;
   state.catalogError='';
   updateModelStatus();
@@ -216,7 +238,8 @@ async function loadConfiguration(){
 function createTargetRow(target,targetIndex,targetCount,weighted,choices){
   const row=document.getElementById('target-template').content.firstElementChild.cloneNode(true);
   row.dataset.targetIndex=String(targetIndex);
-  row.querySelector('.target-number').textContent=String(targetIndex+1).padStart(2,'0');
+  row.dataset.weighted=String(weighted);
+  row.querySelector('.target-number').textContent=String(targetIndex+1);
   const weight=row.querySelector('[data-target-field="weight"]');
   weight.value=target.weight;
   weight.setAttribute('aria-label','Round-robin weight for target '+(targetIndex+1));
@@ -237,19 +260,28 @@ function updateTargetOptions(row,target,choices){
   delete row.dataset.modelAvailability;
   const placeholder=document.createElement('option');
   placeholder.value='';
-  placeholder.textContent='Select a model or group';
+  placeholder.textContent='Select a provider model or group';
   placeholder.disabled=true;
   placeholder.selected=!model;
   select.appendChild(placeholder);
   const available=choices.some(category=>category.items.some(item=>JSON.stringify(item)===selectedValue));
   if(model&&!available){
-    const unavailable=document.createElement('option');
-    unavailable.value=selectedValue;
-    unavailable.textContent=targetLabel(selection)+' (unavailable)';
-    unavailable.disabled=true;
-    select.appendChild(unavailable);
-    select.title='Choose another target to replace this saved selection.';
-    row.dataset.modelAvailability='unavailable';
+    if(isPreservedLegacySelector(selection)){
+      const preserved=document.createElement('option');
+      preserved.value=selectedValue;
+      preserved.textContent=targetLabel(selection)+(selection.family?' (provider family)':' (CPA-managed)');
+      preserved.disabled=true;
+      select.appendChild(preserved);
+      select.title='Saved selector preserved from configuration. Pick a specific provider or group to replace it.';
+    }else{
+      const unavailable=document.createElement('option');
+      unavailable.value=selectedValue;
+      unavailable.textContent=targetLabel(selection)+' (unavailable)';
+      unavailable.disabled=true;
+      select.appendChild(unavailable);
+      select.title='Choose another target to replace this saved selection.';
+      row.dataset.modelAvailability='unavailable';
+    }
   }
   for(const category of choices){
     if(category.items.length===0)continue;
@@ -265,6 +297,47 @@ function updateTargetOptions(row,target,choices){
   }
   if(model)select.value=selectedValue;
   select.disabled=!choices.some(category=>category.items.length>0);
+}
+function updateRouteSummary(card,route){
+  if(!card||!route)return;
+  card.querySelector('.route-summary-alias').textContent=route.alias.trim()||'Unnamed alias';
+  card.querySelector('.route-summary-count').textContent=route.targets.length+(route.targets.length===1?' target':' targets');
+  const weighted=route.strategy==='round-robin';
+  card.querySelector('.route-strategy-pill').textContent=weighted?'Round robin':'Priority';
+  const cooldownNum=integerDraftValue(route.cooldown_seconds);
+  const cooldownDisplay=Number.isInteger(cooldownNum)&&cooldownNum>=0?(cooldownNum===0?60:cooldownNum)+'s cooldown':'Cooldown';
+  card.querySelector('.route-cooldown-pill').textContent=cooldownDisplay;
+  const preview=card.querySelector('.route-summary-preview');
+  const validTargets=route.targets.filter(target=>target.group?.trim()||target.model?.trim());
+  if(!validTargets.length){
+    preview.replaceChildren();
+    preview.hidden=true;
+    return;
+  }
+  const fragment=document.createDocumentFragment();
+  const limit=3;
+  validTargets.slice(0,limit).forEach((target,index)=>{
+    if(index>0){
+      const sep=document.createElement('span');
+      sep.className='route-preview-sep';
+      sep.textContent=weighted?'·':'→';
+      fragment.appendChild(sep);
+    }
+    const chip=document.createElement('span');
+    chip.className='route-preview-chip'+(target.group?.trim()?' is-group':'');
+    const weightNum=integerDraftValue(target.weight);
+    const prefix=weighted&&Number.isInteger(weightNum)&&weightNum>1?weightNum+'× ':'';
+    chip.textContent=prefix+targetLabel(targetSelector(target));
+    fragment.appendChild(chip);
+  });
+  if(validTargets.length>limit){
+    const more=document.createElement('span');
+    more.className='route-preview-more';
+    more.textContent='+'+(validTargets.length-limit)+' more';
+    fragment.appendChild(more);
+  }
+  preview.replaceChildren(fragment);
+  preview.hidden=false;
 }
 function refreshTargetOptions(){
   routeCardsInOrder().forEach((card,index)=>{
@@ -286,10 +359,9 @@ function createRouteCard(route,index){
   card.querySelector('[data-field="cooldown_seconds"]').value=route.cooldown_seconds;
   card.querySelector('[data-action="up"]').disabled=index===0;
   card.querySelector('[data-action="down"]').disabled=index===state.routes.length-1;
-  card.querySelector('.route-summary-alias').textContent=route.alias.trim()||'Unnamed alias';
   const weighted=route.strategy==='round-robin';
   card.querySelector('[data-target-help]').hidden=!weighted;
-  card.querySelector('.route-summary-count').textContent=route.targets.length+(route.targets.length===1?' target':' targets');
+  updateRouteSummary(card,route);
   const targetList=card.querySelector('.target-list');
   if(route.targets.length===0){
     const empty=document.createElement('div');
@@ -322,7 +394,7 @@ function renumberRouteCards(){
     const rows=targetRowsInOrder(card);
     rows.forEach((row,rowIndex)=>{
       row.dataset.targetIndex=String(rowIndex);
-      row.querySelector('.target-number').textContent=String(rowIndex+1).padStart(2,'0');
+      row.querySelector('.target-number').textContent=String(rowIndex+1);
       row.querySelector('[data-action="target-up"]').disabled=rowIndex===0;
       row.querySelector('[data-action="target-down"]').disabled=rowIndex===rows.length-1;
       const weight=row.querySelector('[data-target-field="weight"]');
@@ -415,7 +487,7 @@ function moveTarget(routeIndex,targetIndex,delta,action){
   targets.splice(next,0,moved);
   const card=routesEl.querySelector('.route-card[data-index="'+routeIndex+'"]');
   const rows=targetRowsInOrder(card),row=rows[targetIndex];
-  if(swapNodes(rows,targetIndex,next)){renumberRouteCards();keepRouteControlFocus(row,action)}
+  if(swapNodes(rows,targetIndex,next)){renumberRouteCards();updateRouteSummary(card,route);keepRouteControlFocus(row,action)}
   else renderRoutes();
   refreshDirty();
 }
@@ -436,7 +508,7 @@ function updateFromInput(target){
     }
   }else if(target.dataset.field)route[target.dataset.field]=target.value;
   const card=target.closest('.route-card');
-  if(card&&target.dataset.field==='alias')card.querySelector('.route-summary-alias').textContent=target.value.trim()||'Unnamed alias';
+  if(card)updateRouteSummary(card,route);
   if(target.dataset.field==='strategy')renderRoutes();
   refreshDirty();
 }

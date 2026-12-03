@@ -13,7 +13,7 @@ const CPA_STORAGE_SALT='cli-proxy-api-webui::secure-storage';
 const SESSION_KEY='cpa_model_router_key';
 const REJECTED_KEY='cpa_model_router_rejected_key';
 const REJECTED_AT='cpa_model_router_rejected_at';
-const state={enabled:true,priority:'0',routes:[],availableModels:[],catalogLoaded:false,catalogError:'',baselineSnapshot:null,dirty:false,busy:false};
+const state={enabled:true,priority:'0',routes:[],availableModels:[],catalogIndex:{models:new Set(),compatibleModels:new Set()},catalogLoaded:false,catalogError:'',baselineSnapshot:null,dirty:false,busy:false};
 const usageState={
   active:false,initialized:false,preferencesLoaded:false,loading:false,generation:0,controller:null,timer:0,filterTimer:0,displayedRange:null,displayedFilterKey:'',pendingFullRefresh:false,preferenceTimer:0,preferenceSaveGeneration:0,preferenceSaveInFlight:false,preferenceSaveQueued:false,resizeTimer:0,
   overview:null,groupPage:null,requestPage:null,range:'24h',granularity:'hour',customFrom:'',customTo:'',attribution:'',routerModel:'',providerModel:'',source:'',serviceTier:'',result:'',pricingDialogGeneration:0,pricingWriteInFlight:null,
@@ -183,68 +183,25 @@ function managementKey(){
   }
   return key;
 }
-function normalizeColor(value){
-  const color=String(value||'').trim();
-  if(!color)return '';
-  if(/^#|^rgb|^hsl|^oklch|^color\(/i.test(color))return color;
-  if(/^-?\d+(\.\d+)?\s+\d+(\.\d+)?%\s+\d+(\.\d+)?%/.test(color))return 'hsl('+color+')';
-  return '';
-}
-function isDarkColor(value){
-  const color=String(value||'').trim().toLowerCase();
-  let red,green,blue;
-  if(color[0]==='#'){
-    if(color.length===4){red=parseInt(color[1]+color[1],16);green=parseInt(color[2]+color[2],16);blue=parseInt(color[3]+color[3],16)}
-    else if(color.length>=7){red=parseInt(color.slice(1,3),16);green=parseInt(color.slice(3,5),16);blue=parseInt(color.slice(5,7),16)}
-  }else{
-    const match=color.match(/rgba?\((\d+)[,\s]+(\d+)[,\s]+(\d+)/);
-    if(match){red=Number(match[1]);green=Number(match[2]);blue=Number(match[3])}
-  }
-  return Number.isFinite(red)&&Number.isFinite(green)&&Number.isFinite(blue)&&(red*299+green*587+blue*114)/1000<128;
-}
 function applyHostTheme(){
   const root=document.documentElement;
-  const sources=[document.documentElement,document.body];
-  let hostLooksDark=false;
-  let hostLooksLight=false;
+  let theme='';
   try{
     if(window.parent&&window.parent!==window&&window.parent.document){
-      sources.unshift(window.parent.document.documentElement,window.parent.document.body);
       const parentRoot=window.parent.document.documentElement;
-      const parentTheme=(parentRoot.getAttribute('data-theme')||parentRoot.getAttribute('class')||'').toLowerCase();
-      hostLooksDark=parentTheme.includes('dark')||parentTheme.includes('black');
-      hostLooksLight=parentTheme.includes('light')||parentTheme.includes('white');
+      const attr=String(parentRoot.getAttribute('data-theme')||'').trim().toLowerCase();
+      const cls=String(parentRoot.getAttribute('class')||'').toLowerCase();
+      if(attr==='dark'||cls.includes('dark')||cls.includes('black'))theme='dark';
+      else if(attr==='white'||cls.includes('white'))theme='white';
+      else if(attr==='light'||cls.includes('light'))theme='light';
     }
   }catch(_error){}
-  const pick=names=>{
-    for(const source of sources){
-      if(!source)continue;
-      const styles=getComputedStyle(source);
-      for(const name of names){
-        const value=normalizeColor(styles.getPropertyValue(name));
-        if(value)return value;
-      }
-    }
-    return '';
-  };
-  const set=(name,names)=>{const value=pick(names);if(value)root.style.setProperty(name,value)};
-  const hostBackground=pick(['--bg-secondary','--cpa-bg','--background','--color-background','--body-bg']);
-  const prefersDark=(()=>{try{return matchMedia('(prefers-color-scheme: dark)').matches}catch(_error){return false}})();
-  const dark=hostLooksDark||(!hostLooksLight&&(isDarkColor(hostBackground)||(!hostBackground&&prefersDark)));
-  root.dataset.hostTheme=dark?'dark':'light';
-  root.style.colorScheme=dark?'dark':'light';
-  set('--fog',['--bg-secondary','--cpa-bg','--background','--color-background','--body-bg']);
-  set('--paper',['--bg-primary','--surface','--color-surface']);
-  set('--surface-soft',['--bg-tertiary','--muted-bg','--surface-2']);
-  set('--input',['--floating-surface','--bg-primary','--surface']);
-  set('--ink',['--text-primary','--foreground','--color-text']);
-  set('--muted',['--text-secondary','--muted-foreground','--color-text-secondary']);
-  set('--line',['--border-color','--border-secondary','--color-border']);
-  set('--line-strong',['--border-primary','--border-hover','--color-border-strong']);
-  set('--blue',['--primary-color','--cpa-primary','--color-primary']);
-  set('--amber',['--amber-color','--warning-color','--cpa-warning','--color-warning']);
-  set('--teal',['--success-color','--cpa-success','--color-success']);
-  set('--danger',['--danger-color','--error-color','--cpa-danger','--color-destructive']);
+  if(!theme){
+    const prefersDark=(()=>{try{return matchMedia('(prefers-color-scheme: dark)').matches}catch(_error){return false}})();
+    theme=prefersDark?'dark':'light';
+  }
+  root.dataset.hostTheme=theme;
+  root.style.colorScheme=theme==='dark'?'dark':'light';
 }
 function observeHostTheme(){
   const refresh=()=>{applyHostTheme();renderUsageCharts()};

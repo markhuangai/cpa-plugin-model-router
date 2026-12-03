@@ -1,51 +1,55 @@
     <section id="usage-panel" class="tab-panel usage-panel" role="tabpanel" aria-labelledby="usage-tab" aria-busy="false" hidden>
-      <div class="usage-toolbar" aria-label="Usage range controls">
-        <div class="usage-control">
-          <label for="usage-range">Time range</label>
-          <select id="usage-range">
-            <option value="5h">Last 5 hours</option>
-            <option value="24h" selected>Last 24 hours</option>
-            <option value="7d">Last 7 days</option>
-            <option value="30d">Last 30 days</option>
-            <option value="month">Current month</option>
-            <option value="custom">Custom range</option>
-          </select>
-        </div>
-        <div class="usage-control">
-          <label for="usage-granularity">Granularity</label>
-          <select id="usage-granularity"><option value="minute">Minute</option><option value="hour" selected>Hour</option><option value="day">Day</option></select>
-        </div>
-        <div class="usage-control">
-          <label for="usage-router-model">Router model</label>
-          <select id="usage-router-model"><option value="">All router models</option></select>
-        </div>
-        <div class="usage-control">
-          <label for="usage-provider-model">Provider model</label>
-          <select id="usage-provider-model"><option value="">All provider models</option></select>
+      <div class="usage-header-bar">
+        <div class="usage-status-row">
+          <span id="usage-status" class="usage-status" aria-live="polite">Open Usage tracking to load data.</span>
+          <span id="usage-live" class="usage-live" hidden>Live while visible</span>
         </div>
         <div class="usage-actions">
           <button id="usage-pricing" class="secondary" type="button">Model pricing</button>
-          <button id="usage-reset" class="danger-button" type="button">Reset</button>
           <button id="usage-refresh" class="secondary" type="button">Refresh</button>
+          <button id="usage-reset" class="danger-button" type="button">Reset</button>
         </div>
       </div>
 
-      <div id="usage-custom-range" class="custom-range" hidden>
-        <div class="usage-control"><label for="usage-from">From</label><input id="usage-from" type="datetime-local" step="1"></div>
-        <div class="usage-control"><label for="usage-to">To</label><input id="usage-to" type="datetime-local" step="1"></div>
-      </div>
+      <section class="usage-filter-shell" aria-label="Usage filters and range">
+        <div class="usage-toolbar" aria-label="Usage range controls">
+          <div class="usage-control">
+            <label for="usage-range">Time range</label>
+            <select id="usage-range">
+              <option value="5h">Last 5 hours</option>
+              <option value="24h" selected>Last 24 hours</option>
+              <option value="7d">Last 7 days</option>
+              <option value="30d">Last 30 days</option>
+              <option value="month">Current month</option>
+              <option value="custom">Custom range</option>
+            </select>
+          </div>
+          <div class="usage-control">
+            <label for="usage-granularity">Granularity</label>
+            <select id="usage-granularity"><option value="minute">Minute</option><option value="hour" selected>Hour</option><option value="day">Day</option></select>
+          </div>
+          <div class="usage-control">
+            <label for="usage-router-model">Router model</label>
+            <select id="usage-router-model"><option value="">All router models</option></select>
+          </div>
+          <div class="usage-control">
+            <label for="usage-provider-model">Provider model</label>
+            <select id="usage-provider-model"><option value="">All provider models</option></select>
+          </div>
+        </div>
 
-      <div class="usage-filter-row" aria-label="Usage filters">
-        <div class="usage-control"><label for="usage-source">Source</label><select id="usage-source"><option value="">All sources</option></select></div>
-        <div class="usage-control"><label for="usage-service-tier">Service tier</label><select id="usage-service-tier"><option value="">All service tiers</option></select></div>
-        <div class="usage-control"><label for="usage-result">Result</label><select id="usage-result"><option value="">All results</option><option value="success">Success</option><option value="failed">Failed without status</option></select></div>
-        <div class="usage-control"><label for="usage-auto-refresh">Refresh interval</label><select id="usage-auto-refresh" disabled><option>Every 15 seconds</option></select></div>
-      </div>
+        <div id="usage-custom-range" class="custom-range" hidden>
+          <div class="usage-control"><label for="usage-from">From</label><input id="usage-from" type="datetime-local" step="1"></div>
+          <div class="usage-control"><label for="usage-to">To</label><input id="usage-to" type="datetime-local" step="1"></div>
+        </div>
 
-      <div class="usage-status-row">
-        <span id="usage-status" class="usage-status" aria-live="polite">Open Usage tracking to load data.</span>
-        <span id="usage-live" class="usage-live" hidden>Live while this tab is visible</span>
-      </div>
+        <div class="usage-filter-row" aria-label="Usage filters">
+          <div class="usage-control"><label for="usage-source">Source</label><select id="usage-source"><option value="">All sources</option></select></div>
+          <div class="usage-control"><label for="usage-service-tier">Service tier</label><select id="usage-service-tier"><option value="">All service tiers</option></select></div>
+          <div class="usage-control"><label for="usage-result">Result</label><select id="usage-result"><option value="">All results</option><option value="success">Success</option><option value="failed">Failed without status</option></select></div>
+          <div class="usage-control"><label for="usage-auto-refresh">Auto refresh</label><select id="usage-auto-refresh" disabled><option>Every 15 seconds</option></select></div>
+        </div>
+      </section>
 
       <section class="metric-grid" aria-label="Usage summary">
         <article class="metric-card"><span class="metric-label">Total tokens</span><strong id="metric-tokens" class="metric-value">—</strong><span id="metric-token-detail" class="metric-detail">Input, output, cache, and reasoning</span></article>
