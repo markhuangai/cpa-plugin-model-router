@@ -23,14 +23,16 @@ const (
 )
 
 var errPriceRevisionConflict = errors.New("model price revision conflict")
+var errUsageHistoryCleared = errors.New("routing history was cleared before usage arrived")
 
 type usageStore struct {
-	mu            sync.RWMutex
-	db            *sql.DB
-	path          string
-	retentionDays int
-	errorMu       sync.RWMutex
-	lastError     string
+	mu             sync.RWMutex
+	db             *sql.DB
+	path           string
+	retentionDays  int
+	errorMu        sync.RWMutex
+	lastError      string
+	activityOwners map[*sql.DB]*activityOwner
 }
 
 type minuteAggregate struct {
@@ -90,11 +92,12 @@ func (store *usageStore) Reconfigure(path string, retentionDays int) error {
 	}
 	store.mu.Lock()
 	previous := store.db
+	closePrevious := store.activityOwners[previous] == nil
 	store.db = database
 	store.path = path
 	store.retentionDays = retentionDays
 	store.mu.Unlock()
-	if previous != nil {
+	if previous != nil && closePrevious {
 		if err := previous.Close(); err != nil {
 			store.recordError(fmt.Errorf("close previous usage database: %w", err))
 		}
@@ -229,16 +232,13 @@ func initializeSQLiteDatabase(database *sql.DB) error {
 		`CREATE INDEX IF NOT EXISTS minute_aggregates_minute ON minute_aggregates(minute_ns)`,
 		`INSERT OR IGNORE INTO store_state(id, storage_schema_version, next_sequence) VALUES (1, ?, 0)`,
 	}
-	for index, statement := range statements {
-		if index == len(statements)-1 {
-			if _, err := database.Exec(statement, usageStorageSchemaVersion); err != nil {
-				return fmt.Errorf("initialize SQLite state: %w", err)
-			}
-			continue
-		}
+	for _, statement := range statements[:len(statements)-1] {
 		if _, err := database.Exec(statement); err != nil {
 			return fmt.Errorf("initialize SQLite schema: %w", err)
 		}
+	}
+	if _, err := database.Exec(statements[len(statements)-1], usageStorageSchemaVersion); err != nil {
+		return fmt.Errorf("initialize SQLite state: %w", err)
 	}
 	var version int
 	if err := database.QueryRow("SELECT storage_schema_version FROM store_state WHERE id = 1").Scan(&version); err != nil {
@@ -249,6 +249,11 @@ func initializeSQLiteDatabase(database *sql.DB) error {
 	}
 	if version < usageStorageSchemaVersion {
 		return fmt.Errorf("usage database storage schema %d requires an unsupported migration", version)
+	}
+	for _, statement := range activitySchema {
+		if _, err := database.Exec(statement); err != nil {
+			return fmt.Errorf("initialize routing activity: %w", err)
+		}
 	}
 	return nil
 }
@@ -263,13 +268,32 @@ func chmodSQLiteSidecars(path string) error {
 }
 
 func (store *usageStore) Record(record storedUsageRecord) error {
+	return store.recordUsage(record, "", 0, nil)
+}
+
+func (store *usageStore) recordUsage(record storedUsageRecord, operation string, attempt int, activity *routeActivity) error {
 	store.mu.RLock()
 	defer store.mu.RUnlock()
 	if store.db == nil {
 		return errors.New("usage database is closed")
 	}
+	database, retentionDays := store.db, store.retentionDays
+	if activity != nil && activity.path != store.path {
+		retentionDays = activity.retentionDays
+		database = activity.owner.db
+		if store.activityOwners[database] == nil {
+			// A delayed callback can arrive after the last operation releases the retired connection.
+			var err error
+			database, err = sql.Open("sqlite3", sqliteDSN(activity.path, "WAL")+"&mode=rw")
+			if err != nil {
+				store.recordError(err)
+				return err
+			}
+			defer database.Close()
+		}
+	}
 	err := func() error {
-		transaction, err := store.db.Begin()
+		transaction, err := database.Begin()
 		if err != nil {
 			return err
 		}
@@ -279,6 +303,15 @@ func (store *usageStore) Record(record storedUsageRecord) error {
 				_ = transaction.Rollback()
 			}
 		}()
+		if activity != nil {
+			var exists bool
+			if err := transaction.QueryRow(`SELECT EXISTS(SELECT 1 FROM route_activity WHERE id = ?)`, operation).Scan(&exists); err != nil {
+				return err
+			}
+			if !exists {
+				return errUsageHistoryCleared
+			}
+		}
 		var sequence int64
 		if err := transaction.QueryRow(`UPDATE store_state SET next_sequence = next_sequence + 1 WHERE id = 1 RETURNING next_sequence`).Scan(&sequence); err != nil {
 			return err
@@ -294,10 +327,15 @@ func (store *usageStore) Record(record storedUsageRecord) error {
 		if _, err := transaction.Exec(`INSERT INTO requests(sequence, requested_at_ns, payload) VALUES (?, ?, ?)`, sequence, record.RequestedAt.UTC().UnixNano(), value); err != nil {
 			return err
 		}
+		if operation != "" && attempt > 0 {
+			if _, err := transaction.Exec(`INSERT INTO route_activity_usage SELECT id, ?, ? FROM route_activity WHERE id = ?`, attempt, sequence, operation); err != nil {
+				return err
+			}
+		}
 		if err := updateMinuteAggregateSQLite(transaction, record); err != nil {
 			return err
 		}
-		if err := pruneSQLiteTransaction(transaction, store.retentionDays, time.Now().UTC(), false); err != nil {
+		if err := pruneSQLiteTransaction(transaction, retentionDays, time.Now().UTC(), false); err != nil {
 			return err
 		}
 		if err := transaction.Commit(); err != nil {
@@ -306,6 +344,9 @@ func (store *usageStore) Record(record storedUsageRecord) error {
 		committed = true
 		return nil
 	}()
+	if errors.Is(err, errUsageHistoryCleared) {
+		return err
+	}
 	if err != nil {
 		store.recordError(err)
 	} else {
@@ -390,6 +431,15 @@ func pruneSQLiteTransaction(transaction *sql.Tx, retentionDays int, now time.Tim
 		return err
 	}
 	if _, err := transaction.Exec(`DELETE FROM minute_aggregates WHERE minute_ns < ?`, cutoff); err != nil {
+		return err
+	}
+	if _, err := transaction.Exec(`DELETE FROM route_activity WHERE start_ns < ? AND
+		(finish_ns IS NOT NULL OR owner_id NOT IN (SELECT id FROM route_activity_owners WHERE heartbeat_ns >= ?))`,
+		cutoff, now.Add(-activityLease).UnixNano()); err != nil {
+		return err
+	}
+	if _, err := transaction.Exec(`DELETE FROM route_activity_owners WHERE heartbeat_ns < ? AND
+		id NOT IN (SELECT owner_id FROM route_activity WHERE finish_ns IS NULL)`, cutoff); err != nil {
 		return err
 	}
 	_, err := transaction.Exec(`UPDATE store_state SET last_prune_day = ? WHERE id = 1`, today)
@@ -483,6 +533,9 @@ func (store *usageStore) ResetUsage() error {
 	}
 	if err == nil {
 		_, err = transaction.Exec(`DELETE FROM minute_aggregates`)
+	}
+	if err == nil {
+		_, err = transaction.Exec(`DELETE FROM route_activity`)
 	}
 	if err == nil {
 		_, err = transaction.Exec(`UPDATE store_state SET next_sequence = 0, last_prune_day = NULL WHERE id = 1`)
@@ -722,8 +775,9 @@ func (store *usageStore) Close() error {
 	store.mu.Lock()
 	database := store.db
 	store.db = nil
+	active := store.activityOwners[database] != nil
 	store.mu.Unlock()
-	if database == nil {
+	if database == nil || active {
 		return nil
 	}
 	return database.Close()

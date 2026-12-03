@@ -2,21 +2,24 @@ package main
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"gopkg.in/yaml.v3"
 )
 
 const (
 	modelRouterDashboardPath  = "/v0/resource/plugins/" + pluginID + "/config"
-	modelRouterValidationPath = "/v0/management/plugins/" + pluginID + "/validate"
-	modelRouterUsageBasePath  = "/v0/management/plugins/" + pluginID + "/usage"
+	modelRouterManagementPath = "/v0/management/plugins/" + pluginID
+	modelRouterValidationPath = modelRouterManagementPath + "/validate"
+	modelRouterUsageBasePath  = modelRouterManagementPath + "/usage"
 	maxManagementRequestBytes = 1 << 20
 )
 
@@ -51,6 +54,9 @@ func modelRouterManagementRegistration() managementRegistrationResponse {
 	return managementRegistrationResponse{
 		Routes: []managementRoute{
 			{Method: http.MethodPost, Path: "/plugins/" + pluginID + "/validate", Description: "Validate Model Router configuration before saving it."},
+			{Method: http.MethodGet, Path: "/plugins/" + pluginID + "/catalog", Description: "Read registered CPA provider and model pairs."},
+			{Method: http.MethodGet, Path: "/plugins/" + pluginID + "/activity", Description: "List live or historical routing activity."},
+			{Method: http.MethodGet, Path: "/plugins/" + pluginID + "/activity/detail", Description: "Read a routing timeline with linked usage."},
 			{Method: http.MethodGet, Path: "/plugins/" + pluginID + "/usage/dashboard", Description: "Read usage summaries and both tables from one snapshot."},
 			{Method: http.MethodGet, Path: "/plugins/" + pluginID + "/usage/overview", Description: "Read usage summaries, trends, costs, and model breakdowns."},
 			{Method: http.MethodGet, Path: "/plugins/" + pluginID + "/usage/groups", Description: "Read paginated usage dimension groups."},
@@ -76,6 +82,21 @@ func handleModelRouterManagement(plugin *modelRouterPlugin, request pluginapi.Ma
 		return handleUsageManagement(plugin, path, request)
 	}
 	switch path {
+	case modelRouterManagementPath + "/catalog":
+		if request.Method != http.MethodGet {
+			return usageMethodNotAllowed(http.MethodGet)
+		}
+		if plugin == nil || plugin.catalog == nil {
+			return catalogUnavailable()
+		}
+		models, err := plugin.catalog()
+		if err != nil {
+			logModelRouterEvent("", "warn", "model_router.route.catalog_failed", diagnosticErrorFields(err))
+			return catalogUnavailable()
+		}
+		return modelRouterJSONResponse(http.StatusOK, map[string]any{"models": models})
+	case modelRouterManagementPath + "/activity", modelRouterManagementPath + "/activity/detail":
+		return handleActivityManagement(plugin, request, path)
 	case modelRouterDashboardPath:
 		if !strings.EqualFold(request.Method, http.MethodGet) {
 			return modelRouterJSONResponse(http.StatusMethodNotAllowed, map[string]any{
@@ -114,6 +135,53 @@ func handleModelRouterManagement(plugin *modelRouterPlugin, request pluginapi.Ma
 			"message": "management resource not found",
 		})
 	}
+}
+
+func catalogUnavailable() pluginapi.ManagementResponse {
+	return modelRouterJSONResponse(http.StatusServiceUnavailable, map[string]string{
+		"error": "catalog_unavailable", "message": "CPA provider models are unavailable",
+	})
+}
+
+func handleActivityManagement(plugin *modelRouterPlugin, request pluginapi.ManagementRequest, path string) pluginapi.ManagementResponse {
+	if request.Method != http.MethodGet {
+		return usageMethodNotAllowed(http.MethodGet)
+	}
+	if plugin == nil || plugin.store == nil {
+		return modelRouterJSONResponse(http.StatusServiceUnavailable, map[string]string{"error": "activity_unavailable", "message": "Routing activity is unavailable"})
+	}
+	now := time.Now().UTC()
+	if path == modelRouterManagementPath+"/activity/detail" {
+		id := request.Query.Get("id")
+		if id == "" || len(id) > 128 {
+			return usageBadRequest(errors.New("a valid activity id is required"))
+		}
+		detail, err := plugin.store.activityDetail(id, now)
+		if errors.Is(err, sql.ErrNoRows) {
+			return modelRouterJSONResponse(http.StatusNotFound, map[string]string{"error": "not_found", "message": "Routing activity was not found"})
+		}
+		if err != nil {
+			fields := diagnosticErrorFields(err)
+			fields["operation_id"] = diagnosticFilterValue(id)
+			logModelRouterEvent("", "error", "model_router.route.activity_query_failed", fields)
+			return usageStorageError(err)
+		}
+		return modelRouterJSONResponse(http.StatusOK, detail)
+	}
+	view, err := validateQueryChoice(request.Query.Get("view"), "history", []string{"live", "history"})
+	if err != nil {
+		return usageBadRequest(err)
+	}
+	offset, limit, err := parsePagination(request.Query.Get("offset"), request.Query.Get("limit"))
+	if err != nil {
+		return usageBadRequest(err)
+	}
+	page, err := plugin.store.listActivity(view == "live", offset, limit, now)
+	if err != nil {
+		logModelRouterEvent("", "error", "model_router.route.activity_query_failed", diagnosticErrorFields(err))
+		return usageStorageError(err)
+	}
+	return modelRouterJSONResponse(http.StatusOK, page)
 }
 
 func validateModelRouterManagementConfig(body []byte) pluginapi.ManagementResponse {

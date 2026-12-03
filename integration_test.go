@@ -135,6 +135,7 @@ api-keys: ["local-test-key"]
 request-retry: 0
 usage-statistics-enabled: true
 debug: true
+request-log: false
 logging-to-file: false
 logs-max-total-size-mb: 100
 remote-management:
@@ -558,25 +559,24 @@ func verifySmokeOverlapDiagnostics(t *testing.T, capture string, rows []usageReq
 				fields["provider_failed"] != false || fields["elapsed_ms"] == nil {
 				t.Fatalf("unexpected overlap storage diagnostic: %v", fields)
 			}
-			reason, _ := fields["reason"].(string)
-			if records[reason] != nil {
-				t.Fatalf("duplicate overlap diagnostic for %q", reason)
+			if fields["reason"] != "route_marker" || records[operation] != nil {
+				t.Fatalf("overlap usage did not uniquely match its CPA trace: %v", fields)
 			}
-			records[reason] = fields
+			records[operation] = fields
 		}
 	}
-	exact, consensus := records["route_marker"], records["route_consensus"]
-	if len(starts) != 2 || starts[0] == starts[1] || len(finished) != 2 || !finished[starts[0]] || !finished[starts[1]] ||
-		len(records) != 2 || exact["operation_id"] != starts[0] || consensus["operation_id"] == nil ||
-		consensus["operation_id"] == starts[0] || consensus["operation_id"] == starts[1] {
-		t.Fatalf("overlap logs did not distinguish exact dispatch and shared route: starts=%v completions=%v records=%v", starts, finished, records)
+	if len(starts) != 2 || starts[0] == starts[1] || len(finished) != 2 ||
+		!finished[starts[0]] || !finished[starts[1]] || len(records) != 2 {
+		t.Fatalf("overlap logs must cover two distinct dispatches: starts=%v completions=%v records=%v", starts, finished, records)
 	}
-	for index, record := range []map[string]any{exact, consensus} {
+	for index, operation := range starts {
+		record := records[operation]
 		requestedAt, err := time.Parse(time.RFC3339Nano, fmt.Sprint(record["requested_at"]))
 		if err != nil || !requestedAt.Equal(rows[index].RequestedAt) {
-			t.Fatalf("usage log requested_at = %v, want %s", record["requested_at"], rows[index].RequestedAt)
+			t.Fatalf("usage log requested_at = %v, want %s for %s", record["requested_at"], rows[index].RequestedAt, operation)
 		}
 	}
+
 	for _, line := range relevant {
 		t.Log(line)
 	}
@@ -678,12 +678,14 @@ func TestNativeUnloadAndAccountingDiagnostics(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(fixtureSource, "cmd", "server", "model_router_stall_fixture.go"), []byte(smokeStallHookSource), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runSmokeCommand(t, fixtureSource, "go", "build", "-o", cpaBinary, "./cmd/server")
+	runSmokeCommand(t, cpaSource, "go", "build", "-o", cpaBinary, "./cmd/server")
+	stallBinary := filepath.Join(buildDir, "cli-proxy-api-stall")
+	runSmokeCommand(t, fixtureSource, "go", "build", "-o", stallBinary, "./cmd/server")
 	for _, test := range []struct {
 		phase string
 		debug bool
 		stall bool
-	}{{"read_stream", true, false}, {"emit", false, false}, {"read_stream", false, true}} {
+	}{{"read_stream", true, false}, {"emit", false, false}, {"dispatch_complete", true, true}} {
 		name := test.phase
 		if test.stall {
 			name = "stalled_log_callback"
@@ -714,6 +716,10 @@ func TestNativeUnloadAndAccountingDiagnostics(t *testing.T) {
 					}
 					response.(http.Flusher).Flush()
 					writes.Add(1)
+					if test.stall {
+						_, _ = io.WriteString(response, "data: [DONE]\n\n")
+						return
+					}
 					if test.phase == "read_stream" {
 						<-request.Context().Done()
 						return
@@ -792,11 +798,13 @@ openai-compatibility:
 			}
 			baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
 			var extraArgs []string
+			selectedBinary := cpaBinary
 			stallFile := filepath.Join(workDir, "release-log-callback")
 			if test.stall {
 				extraArgs = []string{"-model-router-stall-file", stallFile}
+				selectedBinary = stallBinary
 			}
-			cpa := startSmokeCPA(t, cpaBinary, configPath, baseURL, extraArgs...)
+			cpa := startSmokeCPA(t, selectedBinary, configPath, baseURL, extraArgs...)
 			defer cpa.Stop()
 			if !waitForSmokeModel(t, baseURL, "unload-router", 10*time.Second) {
 				t.Fatalf("alias absent\n%s", cpa.logs.String())
@@ -871,6 +879,17 @@ openai-compatibility:
 					}
 				}
 			}
+			if test.stall {
+				for deadline := time.Now().Add(5 * time.Second); ; {
+					if _, err := os.Stat(stallFile + ".entered"); err == nil {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("dispatch log did not enter the stall hook")
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+			}
 			request, err := http.NewRequest(http.MethodDelete, baseURL+"/v0/management/plugins/model-router", nil)
 			if err != nil {
 				t.Fatal(err)
@@ -892,6 +911,28 @@ openai-compatibility:
 				}
 				unloaded <- result
 			}()
+			if test.phase == "emit" {
+				// The test client owns the backpressure. Release it after proving unload is waiting on the emit callback.
+				for deadline := time.Now().Add(8 * time.Second); ; {
+					logs := cpa.logs.String()
+					if strings.Contains(logs, "model_router.shutdown.stalled ") {
+						break
+					}
+					select {
+					case result := <-unloaded:
+						t.Fatalf("unload returned while the client held the stream: %v", result)
+					default:
+					}
+					if time.Now().After(deadline) {
+						t.Fatal("unload did not report a stalled emit callback")
+					}
+					time.Sleep(25 * time.Millisecond)
+				}
+				if err := connection.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+
 			if test.stall {
 				deadline := time.Now().Add(10 * time.Second)
 				for {
@@ -914,7 +955,7 @@ openai-compatibility:
 				var warning *smokeRouterEvent
 				warnLevel := false
 				for _, line := range strings.Split(cpa.logs.String(), "\n") {
-					if strings.Contains(line, "model_router.shutdown.stalled ") && strings.Contains(line, "[warn ]") {
+					if strings.Contains(line, "model_router.shutdown.stalled ") && (strings.Contains(line, "[warn ]") || strings.Contains(line, "[warn]")) {
 						warnLevel = true
 					}
 				}
@@ -927,7 +968,7 @@ openai-compatibility:
 					t.Fatalf("invalid stall warning: %v", warning)
 				}
 				streams := warning.fields["streams"].([]any)
-				if len(streams) != 1 || streams[0].(map[string]any)["phase"] != "log_outcome" || streams[0].(map[string]any)["shutdown_operation_id"] != warning.fields["operation_id"] {
+				if len(streams) != 1 || streams[0].(map[string]any)["phase"] != "dispatch_complete" || streams[0].(map[string]any)["shutdown_operation_id"] != warning.fields["operation_id"] {
 					t.Fatalf("warning lost outstanding phase: %v", warning)
 				}
 				if err := os.WriteFile(stallFile, []byte("release"), 0o600); err != nil {
@@ -1556,7 +1597,7 @@ func verifyModelRouterManagementUI(t *testing.T, baseURL string, logs *smokeSync
 	if resourceResponse.StatusCode != http.StatusOK || !strings.Contains(string(resourceBody), "<title>Model Router</title>") {
 		t.Fatalf("dashboard status=%s body=%q", resourceResponse.Status, resourceBody)
 	}
-	for _, expected := range []string{"/v0/management/api-keys", "/v1/models", "<select data-target-field=\"model\"", "data-target-field=\"weight\"", "data-target-help"} {
+	for _, expected := range []string{modelRouterManagementPath + "/catalog", "activity-panel", "<select data-target-field=\"model\"", "data-target-field=\"weight\"", "data-target-help"} {
 		if !strings.Contains(string(resourceBody), expected) {
 			t.Fatalf("dashboard missing %q", expected)
 		}
@@ -1870,6 +1911,7 @@ func startSmokeCPA(t *testing.T, binary, configPath, baseURL string, extraArgs .
 	t.Helper()
 	logs := &smokeSyncBuffer{}
 	command := exec.Command(binary, append([]string{"--config", configPath}, extraArgs...)...)
+	command.Dir = filepath.Dir(configPath)
 	command.Stdout = logs
 	command.Stderr = logs
 	if err := command.Start(); err != nil {
@@ -1950,11 +1992,11 @@ var modelRouterStallFile=flag.String("model-router-stall-file","","disposable na
 
 type modelRouterStallHook struct{}
 
-func (modelRouterStallHook) Levels() []log.Level {return []log.Level{log.InfoLevel}}
+func (modelRouterStallHook) Levels() []log.Level {return []log.Level{log.DebugLevel}}
 
 func (modelRouterStallHook) Fire(entry *log.Entry) error {
 	path:=*modelRouterStallFile
-	if path=="" || !strings.HasPrefix(entry.Message,"model_router.stream.complete ") {return nil}
+	if path=="" || !strings.HasPrefix(entry.Message,"model_router.usage.dispatch_complete ") {return nil}
 	if err:=os.WriteFile(path+".entered",[]byte("host.log"),0600);err!=nil {return err}
 	for {
 		if _,err:=os.Stat(path);err==nil {return nil} else if !os.IsNotExist(err) {return err}

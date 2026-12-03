@@ -1,0 +1,34 @@
+<section id="activity-panel" class="tab-panel" role="tabpanel" aria-labelledby="activity-tab" hidden>
+  <div class="activity-layout">
+    <section class="activity-surface" aria-labelledby="activity-requests-title">
+      <header class="activity-heading">
+        <h2 id="activity-requests-title">Requests</h2>
+        <div class="activity-controls" aria-label="Request status">
+          <button type="button" class="secondary" data-activity-view="live" aria-pressed="true">Live</button>
+          <button type="button" class="secondary" data-activity-view="history" aria-pressed="false">History</button>
+        </div>
+      </header>
+      <p id="activity-status" class="activity-note" role="status"></p>
+      <ul id="activity-list" class="activity-list" aria-label="Routed requests"></ul>
+      <footer class="activity-heading">
+        <span id="activity-page" class="activity-note"></span>
+        <div class="activity-controls" aria-label="Request pages">
+          <button id="activity-previous" class="secondary" type="button" disabled>Previous</button>
+          <button id="activity-next" class="secondary" type="button" disabled>Next</button>
+        </div>
+      </footer>
+    </section>
+    <section class="activity-surface" aria-labelledby="activity-detail-title">
+      <header class="activity-heading">
+        <h2 id="activity-detail-title">Request details</h2>
+        <span id="activity-outcome"></span>
+      </header>
+      <p id="activity-detail-status" class="activity-note">Select a request to see how it was routed.</p>
+      <ol id="activity-timeline" class="activity-timeline"></ol>
+      <section id="activity-usage" hidden>
+        <h3>CPA usage</h3>
+        <ul id="activity-usage-records" class="activity-list"></ul>
+      </section>
+    </section>
+  </div>
+</section>

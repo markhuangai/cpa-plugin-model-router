@@ -91,33 +91,43 @@ rm -f -- "<data_path>.migration-v1.json" "<data_path>.sqlite-v1.migrating"
 
 The backup is the original bbolt file and must not be overwritten with an unverified copy.
 
-**Reset usage** deletes and recreates only `requests` and `minute_aggregates`. It preserves model pricing and dashboard preferences in `store_state`.
+**Reset usage** clears request records, minute aggregates, routing activity, and activity-to-usage links. The price book and dashboard preferences stay in `store_state`.
+
+### Routing activity
+
+The plugin stores route operations, decision events, and links to CPA usage in additive tables in the existing SQLite database. Existing history, prices, and preferences can be read after upgrading. The same retention setting applies to usage and routing. Route events and uniquely linked usage stay in the database where the route started, even when `data_path` changes before the callback arrives. A late callback cannot recreate a route or its usage after reset. A request is live while it is unfinished and its writer renewed its lease within 20 seconds. After the lease expires, unfinished requests show **Completion unknown**.
+
+The authenticated management prefix is `/v0/management/plugins/model-router`. `GET /catalog` returns registered provider/model pairs. `GET /activity?view=live|history&offset=0&limit=25` lists request summaries. `GET /activity/detail?id=<operation-id>` includes the recorded decisions and uniquely linked CPA usage. A dispatch can produce zero or several usage records. Ambiguous links are left empty.
 
 ### Native unload and accounting diagnostics
 
-Native unload closes admission, cancels routed streams, and drains forwarding and cleanup callbacks before closing SQLite and releasing the host callback table. Upstream and client streams are each closed once, including upstream IDs returned after cancellation. Reconfiguration keeps active streams running. A stuck callback retains ownership and keeps unload pending; no timeout releases live native resources.
+Native unload closes admission, cancels routed streams, and drains forwarding and cleanup callbacks before closing SQLite and releasing the host callback table. CPA cancels the host-owned upstream model stream. On v8.1.12, the client stream can remain open after native shutdown and end at the client's deadline or disconnect. Reconfiguration keeps active streams running. A stuck callback retains ownership and keeps unload pending; no timeout releases live native resources.
 
 CPA's existing `host.log` callback emits `model_router.shutdown.start`, `model_router.stream.complete` with `cancelled_shutdown`, and `model_router.shutdown.complete` at INFO during unload. `model_router.shutdown.stalled` appears at WARN every five seconds while work remains. `model_router.stream.cleanup_failed` and `model_router.shutdown.storage_failed` are ERROR events. These levels remain visible with debug disabled. Stream events include the operation and stream IDs, available host callback/request correlation, version, target, attempt, forwarding phase, cleanup state and elapsed milliseconds. Shutdown warnings list remaining calls and active stream snapshots; inspect the phase and running cleanup before investigating that host operation. Do not force resource release while it is outstanding.
 
-Before reproducing historical accounting in a disposable instance, enable CPA's existing profile:
+Before reproducing routing or usage in a disposable CPA instance, use the diagnostic profile.
 
 ```yaml
-debug: true
-logging-to-file: false
-logs-max-total-size-mb: 100
+observability:
+  logs:
+    debug: true
+    logging-to-file: true
+    logs-max-total-size-mb: 100
+    request-log: false
 ```
 
-Capture CPA stdout/stderr to a file, or use CPA's existing log collection when file logging is enabled. The retention cap applies to CPA-managed files; bound any shell capture separately. Production defaults are unchanged. Filter the capture with:
+Collect the CPA logs and bounded stderr output. The plugin writes sanitized shutdown events to stderr when CPA closes the logging callback. Find the routing operation by alias and filter by its ID.
 
 ```bash
-rg 'model_router\.(usage|stream|shutdown|accounting|query)' <captured-log>
+rg 'model_router\.(route|usage|stream|shutdown)' <collected-logs>
+rg 'model_router\.(route|usage|stream|shutdown)' <collected-logs> | rg -F "$operation_id"
 ```
 
-For a 429 followed by a successful fallback, match `model_router.usage.dispatch_started`, `model_router.usage.dispatch_complete` and `model_router.usage.record` by `operation_id`. The events carry the attempt, target, reported physical and accounting models, status, duration, attribution reason and storage outcome. The same operation shows whether routing advanced to the next target. A pre-dispatch failure records `router_without_provider` and `not_attempted`. The accounting report shows the price key and whether it was qualified, generic, missing, ambiguous or lacked a physical model. Join it by model key and price-book revision.
+For fallback, inspect `route.group` for the effective strategy, weights and cooldown, then read `route.dispatch`, `route.result` and `route.complete`. A 429 and `retryable_failure` explain why the next attempt ran. `route.skip` records skips, including cooldown and missing family members. A stream keeps the same operation ID in `stream.complete` and stall snapshots. `usage.record` uses that ID when the usage has one unambiguous dispatch. DEBUG is required for individual decisions. Recoverable fallbacks, storage degradation and stalls are WARN. Final failures are ERROR and successful outcomes are INFO. The route events omit prompt, response, header and credential data.
 
 For overlap, filter `model_router.usage.dispatch_started`, `model_router.usage.dispatch_complete` and `model_router.usage.record` and compare the record's `requested_at` with the dispatch intervals. With `reason=route_consensus`, candidates agree on the alias and target. An `attempt` of zero means the attempt number is unknown. If the candidates belong to different operations, the usage event has its own `operation_id`. Use the alias, target and interval to explain the stored attribution and keep separate dispatches distinct. With `reason=conflicting_markers`, check for overlapping direct requests or competing routes to the same model.
 
-Each message carries JSON because CPA v7.3.9's text formatter omits arbitrary structured fields. For accounting, correlate by `operation_id` and concatenate the JSON strings in `decision_json` in `chunk` order from 1 through `chunks`, then decode the resulting JSON. Every decision group is retained in batches of at most 32 KiB of decision text; preserve every chunk. The report contains the sanitized range/filters, price-book revision, model/provider/executor identity, explicit override, stored/default/effective accounting modes, request counts and cache overlap totals. `model_router.query.complete` records the outcome and elapsed time under the same operation ID. Query the historical range before and after adding a price without an accounting override: the effective mode and overlap must stay unchanged. The precedence is explicit price override, then stored mode, then provider default. No business-table inspection is needed to explain the decision.
+Each message carries JSON because CPA's text formatter omits arbitrary structured fields. For accounting, correlate by `operation_id` and concatenate the JSON strings in `decision_json` in `chunk` order from 1 through `chunks`, then decode the resulting JSON. Every decision group is retained in batches of at most 32 KiB of decision text; preserve every chunk. The report contains the sanitized range/filters, price-book revision, model/provider/executor identity, explicit override, stored/default/effective accounting modes, request counts and cache overlap totals. `model_router.query.complete` records the outcome and elapsed time under the same operation ID. Query the historical range before and after adding a price without an accounting override: the effective mode and overlap must stay unchanged. The precedence is explicit price override, then stored mode, then provider default. No business-table inspection is needed to explain the decision.
 
 Diagnostics omit credentials, headers, prompts, response bodies and raw provider errors. Every free-form filter omits recognized credential prefixes, unspaced credential-shaped values of 32 bytes or more (including JWT, UUID and base64 forms), credential-bearing URLs and values over 512 bytes; source filters additionally use the conservative stored-source credential heuristic. This conservative policy also omits long model filters while preserving short identities and the accounting groups' model identities. Omitted values are explicitly marked. The native integration fixture captures these events through CPA's real logger, verifies batching and INFO/DEBUG filtering, and checks credential and payload sentinels are absent. A disposable CPA source copy adds a test-only logger hook to hold a native callback across the WARN interval, then verifies drain completion after release; cached source and production builds are unchanged. Timing and strict JSON helper extraction preserve existing responses and add no routine events.
 
@@ -138,9 +148,9 @@ CPA usage.handle callback --> correlate marker and store one request row
 
 Correlation uses CPA's request timestamp, model names, and an in-memory keyed fingerprint of the client credential when available. For routed calls, CPA's timestamp must fall within the actual target dispatch. Asynchronous delivery can arrive after that interval. When overlapping dispatches agree on the router alias and target, the row keeps the alias and records an attempt number only when they also agree on it. A disagreement about the route or between direct and routed candidates leaves the row unattributed. Records without a timestamp require a single candidate and have no retry label. Markers expire after 24 hours and are capped at 50,000 entries.
 
-The accounting key combines the visible namespace in CPA's selected target or provider-facing request with the complete physical model reported by CPA. For example, a request targeting `west/chat` and executed by `vendor/gpt-4.1` uses `west/vendor/gpt-4.1`. An identical target and physical path is kept as reported. CPA v7.3.9 supplies a model name without a separate configured-prefix field, so bare requests and callbacks use the physical name and literal slash aliases follow the same namespace convention. Historical rows recover qualified names when their saved alias contains the full physical model. They keep their original name when that evidence is ambiguous.
+The accounting key combines the visible namespace in CPA's selected target or provider-facing request with the complete physical model reported by CPA. For example, a request targeting `west/chat` and executed by `vendor/gpt-4.1` uses `west/vendor/gpt-4.1`. An identical target and physical path is kept as reported. CPA supplies a model ID without a separate configured-prefix field, so bare requests and callbacks use the physical name and literal slash aliases follow the same namespace convention. Historical rows recover qualified names when their saved alias contains the full physical model. They keep their original name when that evidence is ambiguous.
 
-CPA v7.3.9 or newer is required. That release preserves numeric HTTP statuses returned through native model callbacks, which lets Model Router apply its configured fallback rules. CPA v7.2.143 also detached asynchronous native usage delivery from request cancellation while preserving context values. CPA v7.2.142 and older can cancel `usage.handle` before Model Router receives it; the plugin does not recreate missing records from response bodies.
+CPA v8.1.12 or newer is required. When a routing operation and a usage record both carry a CPA trace ID, the IDs must agree. A forced provider must also agree with the observed provider. Token counts come from CPA. Cost estimates come from the plugin's price book.
 
 Routed stream retry behavior is unchanged: an attempt can fail over only before any upstream payload is emitted. CPA remains responsible for stream timing and usage totals.
 
@@ -283,7 +293,7 @@ CPA_SOURCE=../CLIProxyAPI \
   go test -tags=integration ./... -count=1
 ```
 
-Public CI runs this suite against the exact CPA v7.3.9 commit so the minimum supported delivery contract remains covered.
+Public CI runs this suite against the exact CPA v8.1.12 commit so the minimum supported delivery contract remains covered.
 
 For repeatable query performance comparisons, point the optional benchmark at a representative SQLite database:
 

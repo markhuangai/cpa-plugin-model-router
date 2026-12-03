@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 const (
@@ -30,6 +30,7 @@ type attributionResult struct {
 	RouteAttempt int
 	Operation    string
 	Reason       string
+	activity     *routeActivity
 }
 
 type attributionMarker struct {
@@ -41,6 +42,9 @@ type attributionMarker struct {
 	providerModel string
 	routeAttempt  int
 	operation     string
+	traceID       string
+	provider      string
+	activity      *routeActivity
 	startedAt     time.Time
 	finishedAt    time.Time
 	credential    [sha256.Size]byte
@@ -95,6 +99,7 @@ func (tracker *attributionTracker) MarkDirectRequest(request pluginapi.RequestIn
 	tracker.add(attributionMarker{
 		direct:        true,
 		requestID:     strings.TrimSpace(request.RequestID),
+		traceID:       strings.TrimSpace(request.TraceID),
 		target:        firstNonEmpty(strings.TrimSpace(request.RequestedModel), request.Model),
 		providerModel: strings.TrimSpace(request.Model),
 	}, request.Headers)
@@ -157,7 +162,9 @@ func (tracker *attributionTracker) Match(record pluginapi.UsageRecord) attributi
 	for _, model := range models {
 		key := attributionKey{model: model, credential: fingerprint, hasCredential: hasCredential}
 		for _, candidate := range tracker.byModel[key] {
-			if candidate == marker || (hasRequestedAt && !candidate.includes(requestedAt)) {
+			if candidate == marker || (hasRequestedAt && !candidate.includes(requestedAt)) ||
+				(candidate.traceID != "" && record.TraceID != "" && candidate.traceID != record.TraceID) ||
+				(candidate.provider != "" && !equalFold(candidate.provider, record.Provider)) {
 				continue
 			}
 			if marker == nil {
@@ -191,14 +198,19 @@ func (tracker *attributionTracker) Match(record pluginapi.UsageRecord) attributi
 	if !hasRequestedAt {
 		attempt = 0
 	}
+	var activity *routeActivity
+	if operation != "" && attempt > 0 {
+		activity = marker.activity
+	}
 	return attributionResult{
 		Kind: attributionRouted, RouterModel: marker.routerModel, Target: marker.target,
-		RouteAttempt: attempt, Operation: operation, Reason: reason,
+		RouteAttempt: attempt, Operation: operation, Reason: reason, activity: activity,
 	}
 }
 
 func (marker *attributionMarker) sameRoute(other *attributionMarker) bool {
-	return marker.direct == other.direct && equalFold(marker.routerModel, other.routerModel) && equalFold(marker.target, other.target)
+	return marker.direct == other.direct && equalFold(marker.routerModel, other.routerModel) &&
+		equalFold(marker.target, other.target) && marker.provider == other.provider
 }
 
 func (tracker *attributionTracker) indexMarker(marker *attributionMarker) {

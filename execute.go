@@ -1,13 +1,14 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"net/http"
 	"strings"
 	"time"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 type modelHost interface {
@@ -23,62 +24,35 @@ func (p *modelRouterPlugin) executeWithHost(request pluginapi.ExecutorRequest, h
 	if p == nil || host == nil {
 		return pluginapi.ExecutorResponse{}, statusError{status: http.StatusBadGateway, message: "model router host callback is unavailable"}
 	}
+	request.Model = requestedRouteModel(request)
 	route, ok := p.matchingRoute(request.Model)
 	if !ok {
 		return pluginapi.ExecutorResponse{}, statusError{status: http.StatusBadGateway, message: "no model route matched executor request"}
 	}
 	requestedModel := strings.TrimSpace(request.Model)
-	bodyInfo := bodyForExecution(request)
-	policy := p.config.fallbackPolicy()
-	var lastErr error
-	attempted := make(map[string]struct{}, len(route.Targets))
-	operation := diagnosticOperationID()
-	for attempt := 0; attempt < len(route.Targets); attempt++ {
-		selection := p.runtime.SelectExcluding(route, attempted)
-		if selection.allCooling {
-			return pluginapi.ExecutorResponse{}, cooldownRouteError(route, selection.retryAfter)
-		}
-		if selection.model == "" {
-			break
-		}
-		attempted[routeKey(selection.model)] = struct{}{}
-		target := targetModel(requestedModel, selection.model)
-		nestedRequest := hostRequest(request, bodyInfo, target, false)
-		finish := p.attribution.beginDispatch(operation, route.Alias, nestedRequest, request.Headers, attempt+1)
-		response, err := host.Execute(nestedRequest)
-		status := response.StatusCode
-		if status == 0 && err == nil {
-			status = http.StatusOK
-		}
-		if status == 0 && err != nil {
-			status = statusFromError(err)
-		}
-		finish(status, err)
-		if err == nil && status >= 200 && status < 300 {
-			return pluginapi.ExecutorResponse{
+	var result pluginapi.ExecutorResponse
+	attempt := -1
+	err := p.runRoute(context.Background(), request, route, false, modelHostCallbackID(host),
+		func(request pluginapi.HostModelExecutionRequest, _ func()) (bool, error) {
+			attempt++
+			response, err := host.Execute(request)
+			if err != nil {
+				return false, err
+			}
+			status := response.StatusCode
+			if status != 0 && (status < 200 || status >= 300) {
+				return false, statusError{status: status, message: hostStatusMessage(request.Model, status, response.Body)}
+			}
+			result = pluginapi.ExecutorResponse{
 				Payload: rewriteResponseModel(response.Body, requestedModel),
 				Headers: cloneHeader(response.Headers),
 				Metadata: map[string]any{
-					"route_alias":    route.Alias,
-					"selected_model": target,
-					"selected_index": attempt,
+					"route_alias": route.Alias, "selected_model": request.Model, "selected_index": attempt,
 				},
-			}, nil
-		}
-		if err == nil {
-			err = statusError{status: status, message: hostStatusMessage(target, status, response.Body)}
-		}
-		if !eligibleRouteFailure(err, policy) {
-			return pluginapi.ExecutorResponse{}, err
-		}
-		lastErr = err
-		p.runtime.MarkFailure(route, selection.model)
-	}
-	detail := ""
-	if lastErr != nil {
-		detail = lastErr.Error()
-	}
-	return pluginapi.ExecutorResponse{}, newRouteError(http.StatusServiceUnavailable, "model_route_unavailable", route.Alias, fmt.Sprintf("no available candidate for model route %q", route.Alias), detail)
+			}
+			return false, nil
+		})
+	return result, err
 }
 
 func hostRequest(request pluginapi.ExecutorRequest, bodyInfo executionBody, model string, stream bool) pluginapi.HostModelExecutionRequest {

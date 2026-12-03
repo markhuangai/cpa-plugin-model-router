@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 const (
@@ -17,6 +17,7 @@ var pluginVersion = "0.4.2"
 
 type modelRouterPlugin struct {
 	config           routerConfig
+	catalog          func() ([]catalogModel, error)
 	runtime          *routeRuntime
 	store            *usageStore
 	attribution      *attributionTracker
@@ -64,7 +65,7 @@ func newModelRouterPlugin(configYAML []byte, previous *modelRouterPlugin) (*mode
 			return nil, pluginapi.Metadata{}, err
 		}
 	}
-	plugin := &modelRouterPlugin{config: cfg, runtime: runtime, store: store, attribution: attribution, modelsDevFetcher: fetcher, priceSync: priceSync}
+	plugin := &modelRouterPlugin{config: cfg, catalog: hostModelCatalog, runtime: runtime, store: store, attribution: attribution, modelsDevFetcher: fetcher, priceSync: priceSync}
 	metadata := pluginapi.Metadata{
 		Name:             pluginName,
 		Version:          pluginVersion,
@@ -110,7 +111,7 @@ func (p *modelRouterPlugin) HandleUsage(_ context.Context, record pluginapi.Usag
 		attribution = p.attribution.Match(record)
 	}
 	stored := storedRecordFromUsage(record, attribution)
-	err := p.store.Record(stored)
+	err := p.store.recordUsage(stored, attribution.Operation, attribution.RouteAttempt, attribution.activity)
 	logUsageRecord(record, stored, attribution, started, err)
 }
 

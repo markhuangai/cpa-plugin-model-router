@@ -2,19 +2,20 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginabi"
-	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginapi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 type callbackModelHost struct {
@@ -97,10 +98,39 @@ func (host callbackModelHost) ClosePluginStream(streamID, errorMessage string) {
 	}
 }
 
-var diagnosticSequence atomic.Uint64
-
 func diagnosticOperationID() string {
-	return fmt.Sprintf("%x-%x", time.Now().UTC().UnixNano(), diagnosticSequence.Add(1))
+	return rand.Text()
+}
+
+func modelHostCallbackID(host modelHost) string {
+	if callback, ok := host.(callbackModelHost); ok {
+		return callback.hostCallbackID
+	}
+	return ""
+}
+
+func checkHostRequest(callbackID string) error {
+	if callbackID == "" {
+		return nil
+	}
+	raw, err := callHost(pluginabi.MethodHostContextDone, pluginapi.HostContextDoneRequest{HostCallbackID: callbackID})
+	if err != nil {
+		if strings.Contains(err.Error(), "host plugin callback instance is closed") {
+			return context.Canceled
+		}
+		return err
+	}
+	var response pluginapi.HostContextDoneResponse
+	if err := json.Unmarshal(raw, &response); err != nil {
+		return err
+	}
+	if !response.Done {
+		return nil
+	}
+	if response.Reason == "deadline_exceeded" {
+		return context.DeadlineExceeded
+	}
+	return context.Canceled
 }
 
 func nativeDiagnosticsAvailable() bool {
@@ -140,27 +170,36 @@ func diagnosticFilterValue(value string) string {
 	return value
 }
 
+var diagnosticSecretToken = regexp.MustCompile(`^(eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|[0-9a-fA-F]{32,})$`)
+
 func diagnosticModelName(value, credential string) string {
 	if sameNonemptyValue(value, credential) {
 		return "[omitted: credential-shaped model]"
 	}
 	for _, component := range strings.Split(value, "/") {
-		if hasCredentialPrefix(component) || sameNonemptyValue(component, credential) {
+		if hasCredentialPrefix(component) || sameNonemptyValue(component, credential) || diagnosticSecretToken.MatchString(component) {
 			return "[omitted: credential-shaped model]"
 		}
 	}
-	return diagnosticFilterValue(value)
+	if len(value) > 512 {
+		return "[omitted: model identifier exceeds 512 bytes]"
+	}
+	if parsed, err := url.Parse(value); err == nil && (parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "") {
+		return "[omitted: credential-bearing model]"
+	}
+	return value
 }
 
-func (tracker *attributionTracker) beginDispatch(operation, routerModel string, request pluginapi.HostModelExecutionRequest, headers http.Header, attempt int) func(int, error) {
+func (tracker *attributionTracker) beginDispatch(operation, routerModel string, request pluginapi.HostModelExecutionRequest, headers http.Header, attempt int, traceID, callbackID string, activity *routeActivity) func(int, error) {
 	startedAt := time.Now()
 	credential := clientCredential(headers)
 	fields := map[string]any{
 		"operation_id": operation, "router_model": diagnosticModelName(routerModel, credential),
 		"target": diagnosticModelName(request.Model, credential), "attempt": attempt, "stream": request.Stream,
 	}
-	logModelRouterEvent("", "debug", "model_router.usage.dispatch_started", fields)
-	id := tracker.MarkRouted(routerModel, request.Model, headers, attempt, operation)
+	logModelRouterEvent(callbackID, "debug", "model_router.usage.dispatch_started", fields)
+	id := tracker.add(attributionMarker{routerModel: routerModel, target: request.Model, routeAttempt: attempt,
+		operation: operation, traceID: traceID, provider: request.ForcedProvider, activity: activity}, headers)
 	return func(status int, err error) {
 		tracker.FinishRouted(id)
 		fields["elapsed_ms"] = time.Since(startedAt).Milliseconds()
@@ -174,7 +213,7 @@ func (tracker *attributionTracker) beginDispatch(operation, routerModel string, 
 				}
 			}
 		}
-		logModelRouterEvent("", "debug", "model_router.usage.dispatch_complete", fields)
+		logModelRouterEvent(callbackID, "debug", "model_router.usage.dispatch_complete", fields)
 	}
 }
 
@@ -185,9 +224,12 @@ func logUsageRecord(record pluginapi.UsageRecord, stored storedUsageRecord, attr
 	}
 	level := "debug"
 	fields := diagnosticErrorFields(err)
-	if err == nil {
+	switch {
+	case errors.Is(err, errUsageHistoryCleared):
+		fields["outcome"] = "skipped"
+	case err == nil:
 		fields["outcome"] = "recorded"
-	} else {
+	default:
 		level = "error"
 		fields["outcome"] = "write_failed"
 	}
@@ -199,9 +241,14 @@ func logUsageRecord(record pluginapi.UsageRecord, stored storedUsageRecord, attr
 	fields["attempt"] = stored.RouteAttempt
 	fields["attribution"] = stored.Attribution
 	fields["reason"] = attribution.Reason
+	if errors.Is(err, errUsageHistoryCleared) {
+		fields["reason"] = "history_cleared"
+	}
 	fields["router_model"] = diagnosticModelName(stored.RouterModel, record.APIKey)
 	fields["target"] = diagnosticModelName(firstNonEmpty(attribution.Target, record.Alias), record.APIKey)
 	fields["physical_model"] = diagnosticModelName(stored.PhysicalModel, record.APIKey)
+	fields["provider"] = diagnosticModelName(stored.Provider, record.APIKey)
+	fields["executor_type"] = diagnosticModelName(stored.ExecutorType, record.APIKey)
 	fields["provider_model"] = diagnosticModelName(stored.ProviderModel, record.APIKey)
 	fields["provider_model_state"] = stored.ProviderModelState
 	logModelRouterEvent("", level, "model_router.usage.record", fields)
@@ -218,7 +265,7 @@ func logModelRouterEvent(callbackID, level, event string, fields map[string]any)
 		log.Printf("model-router: diagnostic encoding failed event=%s cause=%T", event, err)
 		return
 	}
-	// CPA v7.3.9's text formatter omits unknown fields, so keep the full event in its message.
+	// CPA's text formatter omits unknown fields, including route and attempt details.
 	_, err = callHost(pluginabi.MethodHostLog, struct {
 		HostCallbackID string         `json:"host_callback_id,omitempty"`
 		Level          string         `json:"level"`
@@ -226,7 +273,9 @@ func logModelRouterEvent(callbackID, level, event string, fields map[string]any)
 		Fields         map[string]any `json:"fields"`
 	}{callbackID, level, event + " " + string(raw), fields})
 	if err != nil {
-		log.Printf("model-router: diagnostic delivery failed event=%s status=%d cause=%T", event, statusFromError(err), err)
+		if strings.HasPrefix(event, "model_router.shutdown.") || strings.HasPrefix(event, "model_router.stream.") || level != "debug" {
+			log.Printf("[%s] %s %s", level, event, raw)
+		}
 	}
 }
 
