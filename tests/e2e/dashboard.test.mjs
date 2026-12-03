@@ -199,6 +199,8 @@ test('dashboard tabs retain their browser interactions after source assembly', {
 
     const modelA = 'east/dashboard-e2e-model-a';
     const modelB = 'west/dashboard-e2e-model-b';
+    const targetA = JSON.stringify({ model: modelA, provider: 'openai-compatible-east' });
+    const targetB = JSON.stringify({ model: modelB, provider: 'openai-compatible-west' });
     for (let index = 0; index < 5; index++) {
       await page.locator('#add-route').click();
       let card = page.locator('.route-card').nth(index);
@@ -208,23 +210,31 @@ test('dashboard tabs retain their browser interactions after source assembly', {
         await card.locator('select[data-field="strategy"]').selectOption('round-robin');
         card = page.locator('.route-card').nth(index);
       }
-      await card.locator('select[data-target-field="model"]').selectOption(JSON.stringify({ model: modelA }));
+      await card.locator('select[data-target-field="model"]').selectOption(targetA);
       if (index === 0) await card.locator('input[data-target-field="weight"]').fill('3');
     }
-    const modelOptions = await page.locator('.route-card').first().locator('select[data-target-field="model"] option').evaluateAll((options) => options.map((option) => option.value));
-    assert.ok(modelOptions.includes(JSON.stringify({ model: modelA })));
-    assert.ok(modelOptions.includes(JSON.stringify({ model: modelB })));
+    const firstSelect = page.locator('.route-card').first().locator('select[data-target-field="model"]');
+    const optgroupLabels = await firstSelect.locator('optgroup').evaluateAll((groups) => groups.map((group) => group.label));
+    assert.ok(optgroupLabels.includes('Router groups'));
+    assert.ok(optgroupLabels.includes('openai-compatible/east'));
+    assert.ok(optgroupLabels.includes('openai-compatible/west'));
+    assert.equal(optgroupLabels.includes('CPA-managed'), false, 'CPA-managed category should not duplicate models');
+    assert.equal(optgroupLabels.includes('Provider families'), false, 'Provider families category should not duplicate models');
+    const modelOptions = await firstSelect.locator('option').evaluateAll((options) => options.map((option) => option.value).filter(Boolean));
+    assert.equal(new Set(modelOptions).size, modelOptions.length, 'each target option should appear once');
+    assert.ok(modelOptions.includes(targetA));
+    assert.ok(modelOptions.includes(targetB));
 
     let firstRoute = page.locator('.route-card').first();
     await firstRoute.locator('button[data-action="add-target"]').click();
     firstRoute = page.locator('.route-card').first();
-    await firstRoute.locator('.target-row').nth(1).locator('select[data-target-field="model"]').selectOption(JSON.stringify({ model: modelB }));
+    await firstRoute.locator('.target-row').nth(1).locator('select[data-target-field="model"]').selectOption(targetB);
     await firstRoute.locator('.target-row').nth(1).locator('input[data-target-field="weight"]').fill('1');
     await firstRoute.locator('.target-row').nth(1).locator('button[data-action="target-up"]').click();
     firstRoute = page.locator('.route-card').first();
     assert.deepEqual(await firstRoute.locator('select[data-target-field="model"]').evaluateAll((selects) => selects.map((select) => select.value)), [
-      JSON.stringify({ model: modelB }),
-      JSON.stringify({ model: modelA }),
+      targetB,
+      targetA,
     ]);
     await firstRoute.locator('.target-row').first().locator('button[data-action="target-down"]').click();
 

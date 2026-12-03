@@ -108,6 +108,9 @@ func TestModelRouterManagementDashboardReusesCPAMCSessionAndTheme(t *testing.T) 
 		"<select data-target-field=\"model\"",
 		"data-target-field=\"weight\"",
 		"data-target-help",
+		"class=\"workspace-sheet\"",
+		"class=\"brand-mark\"",
+		"function formatProviderName(provider)",
 		"targetLabel(selection)+' (unavailable)'",
 		"data-action=\"add-target\"",
 		"role=\"tablist\" aria-label=\"Model Router sections\"",
@@ -208,7 +211,7 @@ func TestModelRouterManagementDashboardReusesCPAMCSessionAndTheme(t *testing.T) 
 			t.Fatalf("dashboard missing async pricing guard %q", required)
 		}
 	}
-	for _, forbidden := range []string{"http://", "https://", "/v0/management/api-keys", "/v1/models", "innerHTML", "<input type=\"text\" data-target-field=\"model\"", "setDirty(true)"} {
+	for _, forbidden := range []string{"http://", "https://", "/v0/management/api-keys", "/v1/models", "innerHTML", "<input type=\"text\" data-target-field=\"model\"", "setDirty(true)", "{label:'CPA-managed'", "{label:'Provider families'"} {
 		if strings.Contains(page, forbidden) {
 			t.Fatalf("dashboard contains forbidden text %q", forbidden)
 		}

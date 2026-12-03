@@ -3,17 +3,17 @@ const chartActive={id:'',index:-1,anchor:null,key:null};
 let chartResizeFrame=0;
 let dashboardResizeObserver=null;
 function chartColor(name){return getComputedStyle(document.documentElement).getPropertyValue(name).trim()}
-function prepareChart(id){
+function prepareChart(id,rightPad=22){
   const canvas=document.getElementById(id);
   const rect=canvas.getBoundingClientRect();
   const width=Math.max(280,Math.floor(rect.width||600));
-  const height=Math.max(220,Math.floor(rect.height||260));
+  const height=Math.max(220,Math.floor(rect.height||248));
   const scale=Math.min(2,window.devicePixelRatio||1);
   canvas.width=Math.floor(width*scale);canvas.height=Math.floor(height*scale);
   const context=canvas.getContext('2d');
   context.setTransform(scale,0,0,scale,0,0);
   context.clearRect(0,0,width,height);
-  return{canvas,context,width,height,left:52,right:18,top:14,bottom:34,plotWidth:width-70,plotHeight:height-48};
+  return{canvas,context,width,height,left:54,right:rightPad,top:14,bottom:32,plotWidth:width-54-rightPad,plotHeight:height-46};
 }
 function visibleChartPoints(kind){
   const points=usageState.overview&&usageState.overview.series||[];
@@ -30,7 +30,7 @@ function chartBucketTitle(value){
 }
 function drawEmptyChart(chart,message){
   chart.context.fillStyle=chartColor('--muted');
-  chart.context.font='600 12px "Segoe UI",sans-serif';
+  chart.context.font='500 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
   chart.context.textAlign='center';chart.context.textBaseline='middle';
   chart.context.fillText(message,chart.width/2,chart.height/2);
 }
@@ -46,22 +46,20 @@ function strokeRoundedRect(context,x,y,width,height,radius){
   if(width<=0||height<=0)return;
   roundedRectPath(context,x,y,width,height,radius);context.stroke();
 }
-function drawPlotBackdrop(chart){
-  const context=chart.context;context.save();context.fillStyle=chartColor('--chart-backdrop');fillRoundedRect(context,chart.left,chart.top,chart.plotWidth,chart.plotHeight,9);context.restore();
-}
 function drawGrid(chart,maxValue,formatter=formatCompact,rightFormatter=null){
   const context=chart.context;
-  drawPlotBackdrop(chart);
-  context.font='10px "Segoe UI",sans-serif';context.textBaseline='middle';
+  context.font='11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+  context.textBaseline='middle';
   for(let index=0;index<=4;index++){
-    const y=chart.top+chart.plotHeight*index/4;
-    context.strokeStyle=chartColor('--chart-grid');context.lineWidth=1;context.setLineDash(index===4?[]:[2,4]);
+    const y=Math.round(chart.top+chart.plotHeight*index/4)+.5;
+    context.strokeStyle=index===4?chartColor('--line-strong'):chartColor('--chart-grid');
+    context.lineWidth=1;
+    context.setLineDash([]);
     context.beginPath();context.moveTo(chart.left,y);context.lineTo(chart.left+chart.plotWidth,y);context.stroke();
     const value=maxValue*(1-index/4);
-    context.fillStyle=chartColor('--muted');context.textAlign='right';context.fillText(formatter(value),chart.left-7,y);
+    context.fillStyle=chartColor('--muted');context.textAlign='right';context.fillText(formatter(value),chart.left-8,y);
     if(rightFormatter){context.textAlign='left';context.fillText(rightFormatter(1-index/4),chart.left+chart.plotWidth+6,y)}
   }
-  context.setLineDash([]);
 }
 function bucketLabel(value){
   const date=new Date(value);
@@ -72,8 +70,16 @@ function bucketLabel(value){
 function drawXLabels(chart,points,centered=true){
   if(!points.length)return;
   const context=chart.context,step=Math.max(1,Math.ceil(points.length/6));
-  context.fillStyle=chartColor('--muted');context.font='10px "Segoe UI",sans-serif';context.textAlign='center';context.textBaseline='top';
-  points.forEach((point,index)=>{if(index%step&&index!==points.length-1)return;const x=centered?chart.left+chart.plotWidth*(index+.5)/points.length:chart.left+chart.plotWidth*(points.length===1?.5:index/(points.length-1));context.fillText(bucketLabel(point.time),x,chart.top+chart.plotHeight+8)});
+  let lastDrawn=-step;
+  context.fillStyle=chartColor('--muted');context.font='11px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';context.textAlign='center';context.textBaseline='top';
+  points.forEach((point,index)=>{
+    const isLast=index===points.length-1;
+    if(index%step!==0&&!isLast)return;
+    if(isLast&&index-lastDrawn<Math.max(1,Math.ceil(step*.65)))return;
+    lastDrawn=index;
+    const x=centered?chart.left+chart.plotWidth*(index+.5)/points.length:chart.left+chart.plotWidth*(points.length===1?.5:index/(points.length-1));
+    context.fillText(bucketLabel(point.time),x,chart.top+chart.plotHeight+9);
+  });
 }
 function tooltipContent(content){
   const title=document.createElement('div'),rows=document.createElement('div');
@@ -200,36 +206,52 @@ function renderTokenChart(){
   if(!points.length){clearChartInteraction('token-chart');drawEmptyChart(chart,'No token usage in this range.');return}
   if(!definitions.length){clearChartInteraction('token-chart');drawEmptyChart(chart,'All token series are hidden.');return}
   const total=point=>definitions.reduce((sum,item)=>sum+tokenChartValue(point,item,definitions),0),max=chartMaximum(points,total,1);
-  const slot=chart.plotWidth/points.length,barWidth=Math.max(4,Math.min(30,slot*.62)),items=points.map((point,index)=>({point,anchor:{x:chart.left+slot*(index+.5),y:chart.top+10}})),active=remapChartActive('token-chart',items);
+  const slot=chart.plotWidth/points.length,barWidth=Math.max(5,Math.min(28,slot*.58)),items=points.map((point,index)=>({point,anchor:{x:chart.left+slot*(index+.5),y:chart.top+10}})),active=remapChartActive('token-chart',items);
   drawGrid(chart,max);
-  if(active>=0){chart.context.save();chart.context.globalAlpha=.9;chart.context.fillStyle=chartColor('--chart-highlight');fillRoundedRect(chart.context,chart.left+slot*active+1,chart.top+1,Math.max(0,slot-2),chart.plotHeight-2,8);chart.context.restore()}
+  if(active>=0){chart.context.save();chart.context.fillStyle=chartColor('--chart-highlight');fillRoundedRect(chart.context,chart.left+slot*active+2,chart.top,Math.max(0,slot-4),chart.plotHeight,4);chart.context.restore()}
   points.forEach((point,index)=>{
-    const activeBucket=index===active,currentBarWidth=activeBucket?Math.min(slot*.84,barWidth*1.2):barWidth,barX=chart.left+slot*index+(slot-currentBarWidth)/2;
+    const activeBucket=index===active,currentBarWidth=activeBucket?Math.min(slot*.76,barWidth*1.12):barWidth,barX=chart.left+slot*index+(slot-currentBarWidth)/2;
     let bottom=chart.top+chart.plotHeight;
     definitions.forEach(item=>{
       const value=tokenChartValue(point,item,definitions),height=value/max*chart.plotHeight;
-      if(height>0){const context=chart.context,gap=Math.min(2,height*.16),segmentHeight=Math.max(1,height-gap);context.save();context.fillStyle=item.resolvedColor;context.globalAlpha=activeBucket?.98:.9;if(activeBucket){context.shadowColor=item.resolvedColor;context.shadowBlur=10}fillRoundedRect(context,barX,bottom-height+gap/2,currentBarWidth,segmentHeight,Math.min(5,currentBarWidth/3,segmentHeight/2));context.restore()}
+      if(height>0){const context=chart.context,gap=Math.min(1.5,height*.15),segmentHeight=Math.max(1,height-gap);context.save();context.fillStyle=item.resolvedColor;context.globalAlpha=active>=0&&!activeBucket?.62:1;fillRoundedRect(context,barX,bottom-height+gap/2,currentBarWidth,segmentHeight,2);context.restore()}
       bottom-=height;
     });
-    if(activeBucket&&total(point)>0){const height=total(point)/max*chart.plotHeight,context=chart.context;context.save();context.strokeStyle=chartColor('--blue');context.lineWidth=1.5;context.shadowColor=chartColor('--blue');context.shadowBlur=8;strokeRoundedRect(context,barX-3,chart.top+chart.plotHeight-height-3,currentBarWidth+6,height+6,6);context.shadowBlur=0;context.fillStyle=chartColor('--blue');context.beginPath();context.arc(barX+currentBarWidth/2,chart.top+chart.plotHeight-height-8,3.5,0,Math.PI*2);context.fill();context.restore()}
+    if(activeBucket&&total(point)>0){const height=total(point)/max*chart.plotHeight,context=chart.context;context.save();context.strokeStyle=chartColor('--blue');context.lineWidth=1.5;strokeRoundedRect(context,barX-2.5,chart.top+chart.plotHeight-height-2.5,currentBarWidth+5,height+5,3);context.restore()}
   });
   drawXLabels(chart,points);
   setChartInteraction('token-chart',{canvas:chart.canvas,width:chart.width,height:chart.height,items,hitTest:(x,y)=>x>=chart.left&&x<=chart.left+chart.plotWidth&&y>=chart.top&&y<=chart.top+chart.plotHeight+18?Math.min(points.length-1,Math.floor((x-chart.left)/slot)):-1,describe:item=>({title:chartBucketTitle(item.point.time),rows:[...definitions.map(definition=>({label:definition.label,value:formatNumber(tokenChartValue(item.point,definition,definitions)),color:definition.color})),{label:'Visible total',value:formatNumber(total(item.point))},{label:'Requests',value:formatNumber(item.point.requests)},{label:'Estimated cost',value:formatUSD(item.point.cost_usd)}]})});
 }
 function linePointX(chart,count,index){return chart.left+chart.plotWidth*(count===1?.5:index/(count-1))}
 function linePointY(chart,point,value,maxValue){return chart.top+chart.plotHeight-Math.max(0,value(point))/maxValue*chart.plotHeight}
-function drawLine(chart,points,value,color,maxValue,activeIndex=-1){
+function drawLine(chart,points,value,color,maxValue,activeIndex=-1,fillArea=false){
   const context=chart.context,coordinates=points.map((point,index)=>({x:linePointX(chart,points.length,index),y:linePointY(chart,point,value,maxValue)}));
   if(!coordinates.length)return;
-  context.save();context.lineJoin='round';context.lineCap='round';context.beginPath();coordinates.forEach((coordinate,index)=>{if(index===0)context.moveTo(coordinate.x,coordinate.y);else context.lineTo(coordinate.x,coordinate.y)});
-  context.strokeStyle=color;context.globalAlpha=.28;context.lineWidth=9;context.shadowColor=color;context.shadowBlur=14;context.stroke();
-  context.globalAlpha=1;context.shadowBlur=0;context.lineWidth=2.5;context.stroke();
-  if(points.length<=24)coordinates.forEach((coordinate,index)=>{const active=index===activeIndex;context.save();context.fillStyle=chartColor('--paper');context.strokeStyle=color;context.lineWidth=active?2.8:2;context.shadowColor=color;context.shadowBlur=active?11:0;context.beginPath();context.arc(coordinate.x,coordinate.y,active?4.8:3.2,0,Math.PI*2);context.fill();context.stroke();context.restore()});
+  context.save();
+  context.lineJoin='round';context.lineCap='round';
+  if(fillArea&&coordinates.length>1){
+    context.beginPath();
+    coordinates.forEach((coordinate,index)=>{if(index===0)context.moveTo(coordinate.x,coordinate.y);else context.lineTo(coordinate.x,coordinate.y)});
+    context.lineTo(coordinates[coordinates.length-1].x,chart.top+chart.plotHeight);
+    context.lineTo(coordinates[0].x,chart.top+chart.plotHeight);
+    context.closePath();
+    context.fillStyle=color;context.globalAlpha=.1;context.fill();
+  }
+  context.globalAlpha=1;
+  context.beginPath();
+  coordinates.forEach((coordinate,index)=>{if(index===0)context.moveTo(coordinate.x,coordinate.y);else context.lineTo(coordinate.x,coordinate.y)});
+  context.strokeStyle=color;context.lineWidth=2;context.stroke();
+  if(points.length===1){
+    context.fillStyle=color;context.beginPath();context.arc(coordinates[0].x,coordinates[0].y,3.5,0,Math.PI*2);context.fill();
+  }else if(activeIndex>=0&&coordinates[activeIndex]){
+    context.fillStyle=chartColor('--paper');context.strokeStyle=color;context.lineWidth=2;
+    context.beginPath();context.arc(coordinates[activeIndex].x,coordinates[activeIndex].y,4.5,0,Math.PI*2);context.fill();context.stroke();
+  }
   context.restore();
 }
 function drawActiveLineGuide(chart,x,markers){
-  const context=chart.context;context.save();context.strokeStyle=chartColor('--blue');context.globalAlpha=.7;context.lineWidth=1.5;context.setLineDash([2,5]);context.beginPath();context.moveTo(x,chart.top);context.lineTo(x,chart.top+chart.plotHeight);context.stroke();context.setLineDash([]);
-  for(const marker of markers){context.save();context.fillStyle=chartColor('--paper');context.strokeStyle=marker.color;context.lineWidth=3;context.shadowColor=marker.color;context.shadowBlur=15;context.beginPath();context.arc(x,marker.y,7,0,Math.PI*2);context.fill();context.stroke();context.shadowBlur=0;context.lineWidth=2;context.beginPath();context.arc(x,marker.y,4,0,Math.PI*2);context.stroke();context.restore()}
+  const context=chart.context;context.save();context.strokeStyle=chartColor('--line-strong');context.lineWidth=1;context.setLineDash([3,3]);context.beginPath();context.moveTo(x,chart.top);context.lineTo(x,chart.top+chart.plotHeight);context.stroke();context.setLineDash([]);
+  for(const marker of markers){context.fillStyle=chartColor('--paper');context.strokeStyle=marker.color;context.lineWidth=2.25;context.beginPath();context.arc(x,marker.y,4.5,0,Math.PI*2);context.fill();context.stroke()}
   context.restore();
 }
 function lineHitIndex(chart,count,x,y){
@@ -241,12 +263,12 @@ function renderCostChart(){
   const chart=prepareChart('cost-chart'),points=visibleChartPoints('cost');
   if(!points.length){clearChartInteraction('cost-chart');drawEmptyChart(chart,'No cost data in this range.');return}
   const value=point=>Number(point.cost_usd||0),max=chartMaximum(points,value,.000001),items=points.map((point,index)=>({point,anchor:{x:linePointX(chart,points.length,index),y:chart.top+chart.plotHeight-value(point)/max*chart.plotHeight}})),active=remapChartActive('cost-chart',items);
-  drawGrid(chart,max,item=>formatUSD(item));drawLine(chart,points,value,chartColor('--chart-cost'),max,active);drawXLabels(chart,points,false);
+  drawGrid(chart,max,item=>formatUSD(item));drawLine(chart,points,value,chartColor('--chart-cost'),max,active,true);drawXLabels(chart,points,false);
   if(active>=0){const x=linePointX(chart,points.length,active),y=chart.top+chart.plotHeight-value(points[active])/max*chart.plotHeight;drawActiveLineGuide(chart,x,[{y,color:chartColor('--chart-cost')}])}
   setChartInteraction('cost-chart',{canvas:chart.canvas,width:chart.width,height:chart.height,items,hitTest:(x,y)=>lineHitIndex(chart,points.length,x,y),describe:item=>({title:chartBucketTitle(item.point.time),rows:[{label:'Estimated cost',value:formatUSD(item.point.cost_usd),color:'--chart-cost'},{label:'Requests',value:formatNumber(item.point.requests)}]})});
 }
 function renderEfficiencyChart(){
-  const chart=prepareChart('efficiency-chart'),points=visibleChartPoints('efficiency');
+  const chart=prepareChart('efficiency-chart',38),points=visibleChartPoints('efficiency');
   if(!points.length){clearChartInteraction('efficiency-chart');drawEmptyChart(chart,'No timing data in this range.');return}
   const latency=point=>Number(point.average_latency_ns||0)/1e6,ttft=point=>Number(point.average_ttft_ns||0)/1e6,tps=point=>Number(point.average_tps||0);
   const timingMax=chartMaximum(points,point=>Math.max(latency(point),ttft(point)),1),tpsMax=chartMaximum(points,tps,1),scaledTPS=point=>tps(point)*timingMax/tpsMax;
@@ -292,14 +314,14 @@ function renderModelLegend(items,total,focusedKey=''){
 function renderModelChart(){
   const previousInteraction=chartInteractions.get('model-chart'),focusedEntry=document.activeElement&&document.activeElement.closest('#model-legend [data-model-index]'),focusedKey=focusedEntry&&previousInteraction?((previousInteraction.items[Number(focusedEntry.dataset.modelIndex)]||{}).key||''):'',chart=prepareChart('model-chart'),source=(usageState.overview&&usageState.overview.provider_models||[]).filter(item=>Number(item.requests||0)>0).sort((left,right)=>Number(right.requests||0)-Number(left.requests||0)),legend=document.getElementById('model-legend');
   if(!source.length){clearChartInteraction('model-chart');drawEmptyChart(chart,'No provider model requests.');legend.replaceChildren();legend.dataset.signature='';return}
-  const palette=['#2d6cdf','#24836b','#a96708','#8657c8','#b83b43','#47a7dc','#70a84f','#b88755'];
+  const palette=[chartColor('--chart-input')||'#0e3f66',chartColor('--chart-output')||'#10b981',chartColor('--chart-cache')||'#d97706',chartColor('--chart-reasoning')||'#2e70a6',chartColor('--chart-cost')||'#c65746','#4c88b5','#6e9b87','#9aa5b1'];
   const items=source.slice(0,7).map((item,index)=>({model:item.model,key:'model:'+item.model,requests:Number(item.requests||0),total_tokens:Number(item.total_tokens||0),cost_usd:Number(item.cost_usd||0),filterable:true,color:palette[index%palette.length]}));
   if(source.length>7){const rest=source.slice(7);items.push({model:'Other',key:'aggregate:other',requests:rest.reduce((sum,item)=>sum+Number(item.requests||0),0),total_tokens:rest.reduce((sum,item)=>sum+Number(item.total_tokens||0),0),cost_usd:rest.reduce((sum,item)=>sum+Number(item.cost_usd||0),0),filterable:false,color:palette[7%palette.length]})}
-  const total=items.reduce((sum,item)=>sum+item.requests,0),context=chart.context,cx=chart.width/2,cy=chart.height/2-4,radius=Math.min(chart.width,chart.height)*.31,lineWidth=Math.max(22,radius*.28),remappedActive=remapChartActive('model-chart',items),gapAngle=Math.min(.07,Math.PI*2/items.length*.24);
-  context.save();context.lineWidth=lineWidth+4;context.strokeStyle=chartColor('--chart-backdrop');context.beginPath();context.arc(cx,cy,radius,0,Math.PI*2);context.stroke();context.restore();
+  const total=items.reduce((sum,item)=>sum+item.requests,0),context=chart.context,cx=chart.width/2,cy=chart.height/2,radius=Math.min(chart.width,chart.height)*.33,lineWidth=Math.max(16,radius*.23),remappedActive=remapChartActive('model-chart',items),gapAngle=Math.min(.05,Math.PI*2/items.length*.2);
+  context.save();context.lineWidth=lineWidth;context.strokeStyle=chartColor('--chart-backdrop');context.beginPath();context.arc(cx,cy,radius,0,Math.PI*2);context.stroke();context.restore();
   let angle=-Math.PI/2;
-  items.forEach((item,index)=>{item.start=angle;item.end=angle+item.requests/total*Math.PI*2;const span=item.end-item.start,segmentGap=Math.min(gapAngle,span*.3);item.drawStart=item.start+segmentGap;item.drawEnd=item.end-segmentGap;const middle=(item.start+item.end)/2;item.anchor={x:cx+Math.cos(middle)*radius,y:cy+Math.sin(middle)*radius};const selected=item.filterable&&usageState.providerModel===item.model,isActive=index===remappedActive||selected,isDimmed=(remappedActive>=0&&remappedActive!==index)||(usageState.providerModel&&!selected);context.save();if(isDimmed)context.globalAlpha=.2;context.lineWidth=isActive?lineWidth+8:lineWidth;context.strokeStyle=item.color;context.lineCap='butt';context.shadowColor=isActive?item.color:'transparent';context.shadowBlur=isActive?14:0;const lift=isActive?5:0,offsetX=Math.cos(middle)*lift,offsetY=Math.sin(middle)*lift;context.beginPath();context.arc(cx+offsetX,cy+offsetY,radius,item.drawStart,item.drawEnd);context.stroke();context.restore();angle=item.end});
-  context.fillStyle=chartColor('--ink');context.textAlign='center';context.textBaseline='middle';context.font='750 23px "Cascadia Code",monospace';context.fillText(formatCompact(total),cx,cy-5);context.fillStyle=chartColor('--muted');context.font='11px "Segoe UI",sans-serif';context.fillText('requests',cx,cy+17);
+  items.forEach((item,index)=>{item.start=angle;item.end=angle+item.requests/total*Math.PI*2;const span=item.end-item.start,segmentGap=Math.min(gapAngle,span*.28);item.drawStart=item.start+segmentGap;item.drawEnd=item.end-segmentGap;const middle=(item.start+item.end)/2;item.anchor={x:cx+Math.cos(middle)*radius,y:cy+Math.sin(middle)*radius};const selected=item.filterable&&usageState.providerModel===item.model,isActive=index===remappedActive||selected,isDimmed=(remappedActive>=0&&remappedActive!==index)||(usageState.providerModel&&!selected);context.save();if(isDimmed)context.globalAlpha=.24;context.lineWidth=isActive?lineWidth+5:lineWidth;context.strokeStyle=item.color;context.lineCap='butt';const lift=isActive?4:0,offsetX=Math.cos(middle)*lift,offsetY=Math.sin(middle)*lift;context.beginPath();context.arc(cx+offsetX,cy+offsetY,radius,item.drawStart,item.drawEnd);context.stroke();context.restore();angle=item.end});
+  context.fillStyle=chartColor('--ink');context.textAlign='center';context.textBaseline='middle';context.font='700 22px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';context.fillText(formatCompact(total),cx,cy-6);context.fillStyle=chartColor('--muted');context.font='12px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';context.fillText('requests',cx,cy+14);
   const hitTest=(x,y)=>{const distance=Math.hypot(x-cx,y-cy);if(distance<radius-lineWidth/2-8||distance>radius+lineWidth/2+12)return-1;let point=Math.atan2(y-cy,x-cx);if(point < -Math.PI/2)point+=Math.PI*2;return items.findIndex(item=>point>=item.drawStart&&point<=item.drawEnd)};
   setChartInteraction('model-chart',{canvas:chart.canvas,width:chart.width,height:chart.height,items,hitTest,describe:item=>modelTooltip(item,total),activate:item=>{if(item.filterable)setProviderModelFilter(item.model)}});
   renderModelLegend(items,total,focusedKey);

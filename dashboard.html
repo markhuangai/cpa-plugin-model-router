@@ -14,10 +14,18 @@
 <body>
 <div class="shell">
   <header id="masthead" class="masthead">
-    <div>
-      <p class="eyebrow">CPA execution map</p>
-      <h1>Model Router</h1>
-      <p class="lede">Map stable client aliases to ordered CPA model targets. Choose priority or round-robin selection and control how long failed targets cool down.</p>
+    <div class="brand-block">
+      <div class="brand-title-row">
+        <svg class="brand-mark" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="5" cy="12" r="2.5"></circle>
+          <circle cx="19" cy="6" r="2.5"></circle>
+          <circle cx="19" cy="18" r="2.5"></circle>
+          <path d="M7.5 12H12L16.5 6.8"></path>
+          <path d="M12 12L16.5 17.2"></path>
+        </svg>
+        <h1>Model Router</h1>
+      </div>
+      <p class="brand-subtitle">Aliases, provider pools, token analytics, and live routing traces for CPA.</p>
     </div>
     <section id="auth-dock" class="auth-dock" aria-labelledby="auth-title" hidden>
       <label id="auth-title" for="management-key">CPAMC session unavailable</label>
@@ -30,15 +38,18 @@
   </header>
 
   <main id="workspace" class="workspace" hidden>
-    <nav class="page-tabs" role="tablist" aria-label="Model Router sections">
-      <button id="configuration-tab" class="page-tab" type="button" role="tab" aria-selected="true" aria-controls="configuration-panel" tabindex="0">Configuration</button>
-      <button id="usage-tab" class="page-tab" type="button" role="tab" aria-selected="false" aria-controls="usage-panel" tabindex="-1">Usage tracking</button>
-      <button id="activity-tab" class="page-tab" type="button" role="tab" aria-selected="false" aria-controls="activity-panel" tabindex="-1">Routing activity</button>
-    </nav>
-
+    <div class="workspace-sheet">
+      <nav class="page-tabs" role="tablist" aria-label="Model Router sections">
+        <button id="configuration-tab" class="page-tab" type="button" role="tab" aria-selected="true" aria-controls="configuration-panel" tabindex="0">Configuration</button>
+        <button id="usage-tab" class="page-tab" type="button" role="tab" aria-selected="false" aria-controls="usage-panel" tabindex="-1">Usage tracking</button>
+        <button id="activity-tab" class="page-tab" type="button" role="tab" aria-selected="false" aria-controls="activity-panel" tabindex="-1">Routing activity</button>
+      </nav>
+      <div class="sheet-body">
 {{include "dashboard/configuration/panel.html"}}
 {{include "dashboard/usage/panel.html"}}
 {{include "dashboard/activity/panel.html"}}
+      </div>
+    </div>
   </main>
 </div>
 
