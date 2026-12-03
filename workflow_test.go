@@ -266,7 +266,7 @@ func TestAIReviewerDirectActionAndTrust(t *testing.T) {
 	}
 	for key, expected := range map[string]string{
 		"executor": "claude", "github-pat": "${{ secrets.PR_REVIEW_PAT }}",
-		"ai-base-url": "${{ secrets.AI_ENDPOINT }}", "ai-secret": "${{ secrets.ORM_PROXY_KEY }}",
+		"ai-base-url": "${{ secrets.AI_ENDPOINT }}", "ai-secret": "${{ secrets.LOCAL_AI_SECRET }}",
 		"model": "${{ vars.CLAUDE_MODEL }}", "effort": "${{ vars.CLAUDE_EFFORT }}", "auto-approve": "false",
 	} {
 		if review.With[key] != expected {

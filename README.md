@@ -237,10 +237,10 @@ it does not run PR build scripts. Reviews use three bounded Claude goals for
 correctness, security, and test assurance, with automatic approval disabled.
 New events cancel an older review for the same PR.
 
-The reviewer uses the available organization secrets `PR_REVIEW_PAT` and
-`AI_ENDPOINT`, the repository secret `ORM_PROXY_KEY`, and the existing
-`CLAUDE_MODEL`/`CLAUDE_EFFORT` variables. The review PAT needs Contents and Pull
-requests read/write permissions for interactive review and thread resolution.
+The reviewer uses the Actions secrets `PR_REVIEW_PAT`, `AI_ENDPOINT`, and
+`LOCAL_AI_SECRET`, plus the `CLAUDE_MODEL` and `CLAUDE_EFFORT` variables. The review
+PAT needs Contents and Pull requests read/write permissions for interactive
+review and thread resolution.
 The repository also uses Codex review.
 
 A maintainer can select a PR through the manual `pull-request-number` input.
