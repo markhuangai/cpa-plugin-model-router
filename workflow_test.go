@@ -388,3 +388,40 @@ func TestWorkflowPinsMinimumCPAIntegration(t *testing.T) {
 		}
 	}
 }
+
+func TestReleaseWorkflowCoversAllStorePlatforms(t *testing.T) {
+	releaseScriptRaw, err := os.ReadFile(".github/xgo/release.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseScript := string(releaseScriptRaw)
+	for _, required := range []string{
+		"TARGETS=linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64",
+		`"windows|arm64|$dist_dir/raw/$plugin_id-windows-*-arm64.dll|dll"`,
+		`"${plugin_id}_${version}_windows_arm64.zip"`,
+		`[[ "${#archives[@]}" -ne 6 ]]`,
+	} {
+		if !strings.Contains(releaseScript, required) {
+			t.Errorf("release script is missing %q", required)
+		}
+	}
+
+	releaseWorkflowRaw, err := os.ReadFile(".github/workflows/release.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseWorkflow := string(releaseWorkflowRaw)
+	for _, required := range []string{
+		`"model-router_${version}_linux_amd64.zip"`,
+		`"model-router_${version}_linux_arm64.zip"`,
+		`"model-router_${version}_darwin_amd64.zip"`,
+		`"model-router_${version}_darwin_arm64.zip"`,
+		`"model-router_${version}_windows_amd64.zip"`,
+		`"model-router_${version}_windows_arm64.zip"`,
+		`[[ "${#archives[@]}" -eq 6 ]]`,
+	} {
+		if !strings.Contains(releaseWorkflow, required) {
+			t.Errorf("release workflow is missing %q", required)
+		}
+	}
+}
