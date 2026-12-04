@@ -21,10 +21,8 @@ func storedRecordFromUsage(record pluginapi.UsageRecord, attribution attribution
 		requestedAt = time.Now().UTC()
 	}
 	detail := record.Detail
-	if detail.TotalTokens == 0 {
-		detail.TotalTokens = synthesizedOfficialUsageTotal(record, detail)
-	}
 	accountingMode, reasoningMode := usageAccountingModes(record.Provider, record.ExecutorType)
+	accountingMode, accountingReason := callbackAccountingMode(record, accountingMode)
 	physicalModel := strings.TrimSpace(record.Model)
 	providerModel, modelState := physicalModel, ""
 	if isRouterOnlyRecord(record) {
@@ -35,36 +33,47 @@ func storedRecordFromUsage(record pluginapi.UsageRecord, attribution attribution
 	} else {
 		providerModel = qualifyProviderModel(physicalModel, firstNonEmpty(attribution.Target, record.Alias))
 	}
-	return storedUsageRecord{
-		RequestedAt:         requestedAt,
-		Attribution:         attribution.Kind,
-		RouterModel:         attribution.RouterModel,
-		RouteAttempt:        attribution.RouteAttempt,
-		Provider:            strings.TrimSpace(record.Provider),
-		ExecutorType:        strings.TrimSpace(record.ExecutorType),
-		AccountingMode:      accountingMode,
-		ReasoningMode:       reasoningMode,
-		ProviderModel:       providerModel,
-		PhysicalModel:       physicalModel,
-		ProviderModelState:  modelState,
-		ProviderAlias:       strings.TrimSpace(record.Alias),
-		Source:              safeStoredUsageSource(record),
-		ReasoningEffort:     strings.TrimSpace(record.ReasoningEffort),
-		ServiceTier:         strings.TrimSpace(record.ServiceTier),
-		MaskedAPIKey:        maskAPIKey(record.APIKey),
-		Generate:            record.Generate,
-		Failed:              record.Failed,
-		StatusCode:          record.Failure.StatusCode,
-		LatencyNS:           durationUint64(record.Latency),
-		TTFTNS:              durationUint64(record.TTFT),
-		InputTokens:         nonnegativeUint64(detail.InputTokens),
-		OutputTokens:        nonnegativeUint64(detail.OutputTokens),
-		ReasoningTokens:     nonnegativeUint64(detail.ReasoningTokens),
-		CachedTokens:        nonnegativeUint64(detail.CachedTokens),
-		CacheReadTokens:     nonnegativeUint64(detail.CacheReadTokens),
-		CacheCreationTokens: nonnegativeUint64(detail.CacheCreationTokens),
-		TotalTokens:         nonnegativeUint64(detail.TotalTokens),
+	stored := storedUsageRecord{
+		RequestedAt:           requestedAt,
+		Attribution:           attribution.Kind,
+		RouterModel:           attribution.RouterModel,
+		RouteAttempt:          attribution.RouteAttempt,
+		Provider:              strings.TrimSpace(record.Provider),
+		ExecutorType:          strings.TrimSpace(record.ExecutorType),
+		AccountingMode:        accountingMode,
+		accountingModeReason:  accountingReason,
+		ReasoningMode:         reasoningMode,
+		ProviderModel:         providerModel,
+		PhysicalModel:         physicalModel,
+		ProviderModelState:    modelState,
+		ProviderAlias:         strings.TrimSpace(record.Alias),
+		Source:                safeStoredUsageSource(record),
+		ReasoningEffort:       strings.TrimSpace(record.ReasoningEffort),
+		ServiceTier:           strings.TrimSpace(record.ServiceTier),
+		MaskedAPIKey:          maskAPIKey(record.APIKey),
+		Generate:              record.Generate,
+		Failed:                record.Failed,
+		StatusCode:            record.Failure.StatusCode,
+		LatencyNS:             durationUint64(record.Latency),
+		TTFTNS:                durationUint64(record.TTFT),
+		InputTokens:           nonnegativeUint64(detail.InputTokens),
+		OutputTokens:          nonnegativeUint64(detail.OutputTokens),
+		ReasoningTokens:       nonnegativeUint64(detail.ReasoningTokens),
+		CachedTokens:          nonnegativeUint64(detail.CachedTokens),
+		CacheReadTokens:       nonnegativeUint64(detail.CacheReadTokens),
+		CacheCreationTokens:   nonnegativeUint64(detail.CacheCreationTokens),
+		CacheCreation5mTokens: detail.CacheCreation5mTokens,
+		CacheCreation1hTokens: detail.CacheCreation1hTokens,
+		TotalTokens:           nonnegativeUint64(detail.TotalTokens),
 	}
+	short, long, reason := stored.cacheWriteLifetimes()
+	if detail.CacheCreationTokens == 0 && reason == "lifetime_counts" {
+		stored.CacheCreationTokens = short + long
+	}
+	if detail.TotalTokens == 0 {
+		stored.TotalTokens = synthesizedOfficialUsageTotal(stored)
+	}
+	return stored
 }
 
 func routerOnlyUsage(provider, executor string) bool {
@@ -135,30 +144,42 @@ func (record storedUsageRecord) providerModelLabel() string {
 	}
 }
 
-func synthesizedOfficialUsageTotal(record pluginapi.UsageRecord, detail pluginapi.UsageDetail) int64 {
-	accountingMode, reasoningMode := usageAccountingModes(record.Provider, record.ExecutorType)
-	values := []int64{detail.InputTokens, detail.OutputTokens}
-	if accountingMode == accountingModeInputExcludesCache {
-		values = append(values, detail.CacheReadTokens, detail.CacheCreationTokens)
+// Copilot parses both Chat and Messages usage under the same executor identity.
+func callbackAccountingMode(record pluginapi.UsageRecord, fallback string) (mode, reason string) {
+	if !equalFold(record.Provider, "copilot") && !equalFold(record.ExecutorType, "CopilotExecutor") {
+		return fallback, "provider_default"
 	}
-	if reasoningMode == reasoningModeSeparate {
-		values = append(values, detail.ReasoningTokens)
+	detail := record.Detail
+	input, output, total := detail.InputTokens, detail.OutputTokens, detail.TotalTokens
+	read, write := detail.CacheReadTokens, detail.CacheCreationTokens
+	if total <= 0 || input < 0 || output < 0 || read < 0 || write < 0 ||
+		detail.ReasoningTokens < 0 || detail.ReasoningTokens > output ||
+		(read == 0 && write == 0) ||
+		(write == 0 && (optionalTokenCount(detail.CacheCreation5mTokens) > 0 || optionalTokenCount(detail.CacheCreation1hTokens) > 0)) ||
+		input > total || output > total-input {
+		return fallback, "copilot_ambiguous_total"
 	}
-	return saturatingTokenSum(values...)
+	remainder := total - input - output
+	switch {
+	case remainder == 0 && read <= input && write <= input-read:
+		return accountingModeInputIncludesCache, "copilot_total_includes_cache"
+	case remainder > 0 && read <= remainder && write == remainder-read:
+		return accountingModeInputExcludesCache, "copilot_total_excludes_cache"
+	default:
+		return fallback, "copilot_ambiguous_total"
+	}
 }
 
-func saturatingTokenSum(values ...int64) int64 {
-	var total int64
-	for _, value := range values {
-		if value <= 0 {
-			continue
-		}
-		if total > math.MaxInt64-value {
-			return math.MaxInt64
-		}
-		total += value
+func synthesizedOfficialUsageTotal(record storedUsageRecord) uint64 {
+	total := saturatingAdd(record.InputTokens, record.OutputTokens)
+	if record.AccountingMode == accountingModeInputExcludesCache {
+		total = saturatingAdd(total, effectiveCacheReadTokens(record))
+		total = saturatingAdd(total, record.CacheCreationTokens)
 	}
-	return total
+	if record.ReasoningMode == reasoningModeSeparate {
+		total = saturatingAdd(total, record.ReasoningTokens)
+	}
+	return min(total, math.MaxInt64)
 }
 
 func safeStoredUsageSource(record pluginapi.UsageRecord) string {

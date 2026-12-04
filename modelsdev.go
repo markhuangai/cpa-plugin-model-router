@@ -19,6 +19,7 @@ import (
 
 const (
 	modelsDevCatalogURL      = "https://models.dev/api.json"
+	modelsDevLifetimeURL     = "https://models.dev/experimental/v2.0/api.json"
 	modelsDevRequestTimeout  = 15 * time.Second
 	modelsDevMaxResponseSize = 16 << 20
 	modelsDevMaxModels       = 20_000
@@ -26,6 +27,7 @@ const (
 
 type modelsDevCatalogFetcher interface {
 	fetch(context.Context) (map[string]modelsDevProvider, error)
+	fetchLifetimes(context.Context) (map[string]modelsDevLifetimeProvider, error)
 }
 
 type priceSyncState struct {
@@ -33,8 +35,9 @@ type priceSyncState struct {
 }
 
 type modelsDevFetcher struct {
-	client *http.Client
-	url    string
+	client      *http.Client
+	url         string
+	lifetimeURL string
 }
 
 type modelsDevProvider struct {
@@ -90,14 +93,17 @@ type modelsDevTierKind struct {
 }
 
 type modelsDevCandidate struct {
-	provider string
-	model    string
-	price    modelPrice
-	rank     int
+	provider    string
+	model       string
+	price       modelPrice
+	rank        int
+	providerKey string
+	modelKey    string
 }
 
 type modelsDevMatchResult struct {
 	Prices    map[string]modelPrice
+	Matches   map[string]modelsDevCandidate
 	Observed  int
 	Matched   int
 	Unmatched int
@@ -154,6 +160,19 @@ func (plugin *modelRouterPlugin) syncModelsDev(request syncModelPricesRequest) (
 	if err != nil {
 		return modelPriceBook{}, err
 	}
+	if len(matched.Matches) > 0 {
+		lifetimes, err := fetcher.fetchLifetimes(ctx)
+		if err != nil {
+			return modelPriceBook{}, fmt.Errorf("import models.dev cache write lifetimes: %w", err)
+		}
+		for model, match := range matched.Matches {
+			price := matched.Prices[model]
+			if err := enrichModelsDevPrice(&price, match, catalog, lifetimes); err != nil {
+				return modelPriceBook{}, fmt.Errorf("import models.dev cache write lifetimes for %q: %w", model, err)
+			}
+			matched.Prices[model] = price
+		}
+	}
 	metadata := priceSyncMetadata{Source: priceSourceModelsDev, CompletedAt: now, Observed: matched.Observed, Matched: matched.Matched, Unmatched: matched.Unmatched}
 	return plugin.store.ApplyPriceSync(matched.Prices, settings, metadata, request.Revision)
 }
@@ -199,20 +218,28 @@ func newModelsDevFetcher() *modelsDevFetcher {
 			return nil
 		},
 	}
-	return &modelsDevFetcher{client: client, url: modelsDevCatalogURL}
+	return &modelsDevFetcher{client: client, url: modelsDevCatalogURL, lifetimeURL: modelsDevLifetimeURL}
 }
 
 func (fetcher *modelsDevFetcher) fetch(ctx context.Context) (map[string]modelsDevProvider, error) {
-	if fetcher == nil || fetcher.client == nil {
+	return fetchModelsDevCatalog(ctx, fetcher.client, fetcher.url, func(provider modelsDevProvider) int { return len(provider.Models) })
+}
+
+func (fetcher *modelsDevFetcher) fetchLifetimes(ctx context.Context) (map[string]modelsDevLifetimeProvider, error) {
+	return fetchModelsDevCatalog(ctx, fetcher.client, fetcher.lifetimeURL, func(provider modelsDevLifetimeProvider) int { return len(provider.Models) })
+}
+
+func fetchModelsDevCatalog[Provider any](ctx context.Context, client *http.Client, endpoint string, modelCount func(Provider) int) (map[string]Provider, error) {
+	if client == nil {
 		return nil, errors.New("models.dev HTTP client is unavailable")
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, fetcher.url, nil)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create models.dev request: %w", err)
 	}
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("User-Agent", "cpa-plugin-model-router/"+pluginVersion)
-	response, err := fetcher.client.Do(request)
+	response, err := client.Do(request)
 	if err != nil {
 		return nil, fmt.Errorf("fetch models.dev catalog: %w", err)
 	}
@@ -232,7 +259,7 @@ func (fetcher *modelsDevFetcher) fetch(ctx context.Context) (map[string]modelsDe
 		return nil, fmt.Errorf("read models.dev catalog: response exceeds %d bytes", modelsDevMaxResponseSize)
 	}
 	decoder := json.NewDecoder(bytes.NewReader(body))
-	var catalog map[string]modelsDevProvider
+	var catalog map[string]Provider
 	if err := decoder.Decode(&catalog); err != nil {
 		return nil, fmt.Errorf("decode models.dev catalog: %w", err)
 	}
@@ -245,10 +272,13 @@ func (fetcher *modelsDevFetcher) fetch(ctx context.Context) (map[string]modelsDe
 	}
 	count := 0
 	for _, provider := range catalog {
-		count += len(provider.Models)
+		count += modelCount(provider)
 		if count > modelsDevMaxModels {
 			return nil, fmt.Errorf("decode models.dev catalog: more than %d models", modelsDevMaxModels)
 		}
+	}
+	if count == 0 {
+		return nil, errors.New("decode models.dev catalog: no models found")
 	}
 	return catalog, nil
 }
@@ -279,14 +309,14 @@ func matchModelsDevPrices(catalog map[string]modelsDevProvider, observed []strin
 			if comparison == "" {
 				continue
 			}
-			candidate := modelsDevCandidate{provider: normalizedProvider, model: catalogModel, price: modelPriceFromModelsDev(model, normalizedProvider, catalogModel, now), rank: rank}
+			candidate := modelsDevCandidate{provider: normalizedProvider, model: catalogModel, price: modelPriceFromModelsDev(model, normalizedProvider, catalogModel, now), rank: rank, providerKey: providerKey, modelKey: modelKey}
 			current, exists := candidates[comparison]
 			if !exists || candidateLess(candidate, current) {
 				candidates[comparison] = candidate
 			}
 		}
 	}
-	result := modelsDevMatchResult{Prices: make(map[string]modelPrice), Observed: len(observed)}
+	result := modelsDevMatchResult{Prices: make(map[string]modelPrice), Matches: make(map[string]modelsDevCandidate), Observed: len(observed)}
 	for _, model := range observed {
 		candidate, ok := candidates[comparisonModelName(model, normalizedSettings)]
 		if !ok {
@@ -294,6 +324,7 @@ func matchModelsDevPrices(catalog map[string]modelsDevProvider, observed []strin
 			continue
 		}
 		result.Prices[model] = candidate.price
+		result.Matches[model] = candidate
 		result.Matched++
 	}
 	result.Prices, err = normalizeModelPrices(result.Prices, now)
@@ -354,5 +385,11 @@ func candidateLess(left, right modelsDevCandidate) bool {
 	if left.provider != right.provider {
 		return left.provider < right.provider
 	}
-	return left.model < right.model
+	if left.model != right.model {
+		return left.model < right.model
+	}
+	if left.providerKey != right.providerKey {
+		return left.providerKey < right.providerKey
+	}
+	return left.modelKey < right.modelKey
 }

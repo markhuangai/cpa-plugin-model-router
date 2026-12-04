@@ -191,7 +191,11 @@ function initializeChartInteractions(){
 }
 function tokenChartValue(point,item,definitions){
   let value=item.key==='cache_read'?effectiveCacheReadValue(point):Number(point[item.field]||(item.fallback&&point[item.fallback])||0);
-  if(item.key==='input'&&definitions.some(definition=>definition.key==='cache_read'))value=Math.max(0,value-Number(point.cache_read_included_tokens||0));
+  if(item.key==='input'){
+    if(definitions.some(definition=>definition.key==='cache_read'))value-=Number(point.cache_read_included_tokens||0);
+    if(definitions.some(definition=>definition.key==='cache_creation'))value-=Number(point.cache_creation_included_tokens||0);
+    value=Math.max(0,value);
+  }
   if(item.key==='output'&&definitions.some(definition=>definition.key==='reasoning'))value=Math.max(0,value-Number(point.reasoning_included_tokens||0));
   return value;
 }
@@ -201,6 +205,7 @@ function renderTokenChart(){
     {key:'input',label:'Input',field:'input_tokens',color:'--chart-input'},
     {key:'output',label:'Output',field:'output_tokens',color:'--chart-output'},
     {key:'cache_read',label:'Cache read',field:'effective_cache_read_tokens',color:'--chart-cache'},
+    {key:'cache_creation',label:'Cache write',field:'cache_creation_tokens',color:'--chart-cache-write'},
     {key:'reasoning',label:'Reasoning',field:'reasoning_tokens',color:'--chart-reasoning'}
   ].filter(item=>!usageState.hiddenTokenSeries.has(item.key)).map(item=>({...item,resolvedColor:chartColor(item.color)}));
   if(!points.length){clearChartInteraction('token-chart');drawEmptyChart(chart,'No token usage in this range.');return}

@@ -24,10 +24,12 @@ const (
 )
 
 type tokenRates struct {
-	Input         float64 `json:"input"`
-	Output        float64 `json:"output"`
-	CacheRead     float64 `json:"cache_read"`
-	CacheCreation float64 `json:"cache_creation"`
+	Input           float64  `json:"input"`
+	Output          float64  `json:"output"`
+	CacheRead       float64  `json:"cache_read"`
+	CacheCreation   float64  `json:"cache_creation"`
+	CacheCreation5m *float64 `json:"cache_creation_5m,omitempty"`
+	CacheCreation1h *float64 `json:"cache_creation_1h,omitempty"`
 }
 
 type contextPriceTier struct {
@@ -104,6 +106,48 @@ type estimatedCost struct {
 	priceAccountingMode   string
 	priceKey              string
 	priceDecision         string
+	writePricing          cacheWritePricing
+	cacheReadRate         float64
+}
+
+type cacheWritePricing struct {
+	Rates       cacheWriteRates
+	ShortTokens uint64
+	LongTokens  uint64
+	OtherTokens uint64
+	Reason      string
+}
+
+type cacheWriteRates struct {
+	Generic  float64 `json:"generic"`
+	Short    float64 `json:"5m"`
+	Long     float64 `json:"1h"`
+	HasShort bool    `json:"has_5m_rate"`
+	HasLong  bool    `json:"has_1h_rate"`
+}
+
+func priceCacheWrites(record storedUsageRecord, rates tokenRates) cacheWritePricing {
+	short, long, reason := record.cacheWriteLifetimes()
+	if short+long > record.CacheCreationTokens {
+		short, long, reason = 0, 0, "lifetime_counts_exceed_writes"
+	}
+	writeRates := cacheWriteRates{Generic: rates.CacheCreation, Short: rates.CacheCreation, Long: rates.CacheCreation}
+	if rates.CacheCreation5m != nil {
+		writeRates.Short, writeRates.HasShort = *rates.CacheCreation5m, true
+	}
+	if rates.CacheCreation1h != nil {
+		writeRates.Long, writeRates.HasLong = *rates.CacheCreation1h, true
+	}
+	return cacheWritePricing{
+		Rates: writeRates, ShortTokens: short, LongTokens: long,
+		OtherTokens: record.CacheCreationTokens - short - long, Reason: reason,
+	}
+}
+
+func (pricing cacheWritePricing) totalUSD() float64 {
+	return tokenCostUSD(pricing.ShortTokens, pricing.Rates.Short) +
+		tokenCostUSD(pricing.LongTokens, pricing.Rates.Long) +
+		tokenCostUSD(pricing.OtherTokens, pricing.Rates.Generic)
 }
 
 func defaultPriceSyncSettings() priceSyncSettings {
@@ -271,6 +315,11 @@ func normalizeContextTiers(model string, tiers []contextPriceTier) ([]contextPri
 }
 
 func validateRates(model string, rates tokenRates) error {
+	for name, value := range map[string]*float64{"cache_creation_5m": rates.CacheCreation5m, "cache_creation_1h": rates.CacheCreation1h} {
+		if value != nil && (math.IsNaN(*value) || *value < 0 || *value > maxTokenPricePerMillion) {
+			return fmt.Errorf("model price %q %s must be between 0 and %.0f", model, name, maxTokenPricePerMillion)
+		}
+	}
 	for name, value := range map[string]float64{"input": rates.Input, "output": rates.Output, "cache_read": rates.CacheRead, "cache_creation": rates.CacheCreation} {
 		if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 || value > maxTokenPricePerMillion {
 			return fmt.Errorf("model price %q %s must be between 0 and %.0f", model, name, maxTokenPricePerMillion)
@@ -418,6 +467,7 @@ func estimateUsageCost(record storedUsageRecord, resolver modelPriceResolver) es
 	if !reasoningIncludedInOutput(record) {
 		outputTokens = saturatingAdd(outputTokens, record.ReasoningTokens)
 	}
+	writePricing := priceCacheWrites(record, rates)
 	result := estimatedCost{
 		Priced:                true,
 		priceAccountingMode:   price.AccountingMode,
@@ -433,7 +483,9 @@ func estimateUsageCost(record storedUsageRecord, resolver modelPriceResolver) es
 		InputUSD:              tokenCostUSD(billableInput, rates.Input),
 		OutputUSD:             tokenCostUSD(outputTokens, rates.Output),
 		CacheReadUSD:          tokenCostUSD(cacheRead, rates.CacheRead),
-		CacheCreationUSD:      tokenCostUSD(cacheCreation, rates.CacheCreation),
+		CacheCreationUSD:      writePricing.totalUSD(),
+		writePricing:          writePricing,
+		cacheReadRate:         rates.CacheRead,
 	}
 	result.TotalUSD = result.InputUSD + result.OutputUSD + result.CacheReadUSD + result.CacheCreationUSD
 	return result

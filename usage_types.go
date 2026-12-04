@@ -1,6 +1,9 @@
 package main
 
-import "time"
+import (
+	"math"
+	"time"
+)
 
 const usageSchemaVersion = 1
 
@@ -33,35 +36,38 @@ func (counters *usageCounters) add(record storedUsageRecord) {
 }
 
 type storedUsageRecord struct {
-	Sequence            uint64    `json:"sequence"`
-	RequestedAt         time.Time `json:"requested_at"`
-	Attribution         string    `json:"attribution"`
-	RouterModel         string    `json:"router_model,omitempty"`
-	RouteAttempt        int       `json:"route_attempt,omitempty"`
-	Provider            string    `json:"provider,omitempty"`
-	ExecutorType        string    `json:"executor_type,omitempty"`
-	AccountingMode      string    `json:"accounting_mode,omitempty"`
-	ReasoningMode       string    `json:"reasoning_mode,omitempty"`
-	ProviderModel       string    `json:"provider_model"`
-	PhysicalModel       string    `json:"physical_model,omitempty"`
-	ProviderModelState  string    `json:"provider_model_state,omitempty"`
-	ProviderAlias       string    `json:"provider_alias,omitempty"`
-	Source              string    `json:"source,omitempty"`
-	ReasoningEffort     string    `json:"reasoning_effort,omitempty"`
-	ServiceTier         string    `json:"service_tier,omitempty"`
-	MaskedAPIKey        string    `json:"masked_api_key,omitempty"`
-	Generate            bool      `json:"generate"`
-	Failed              bool      `json:"failed"`
-	StatusCode          int       `json:"status_code,omitempty"`
-	LatencyNS           uint64    `json:"latency_ns"`
-	TTFTNS              uint64    `json:"ttft_ns"`
-	InputTokens         uint64    `json:"input_tokens"`
-	OutputTokens        uint64    `json:"output_tokens"`
-	ReasoningTokens     uint64    `json:"reasoning_tokens"`
-	CachedTokens        uint64    `json:"cached_tokens"`
-	CacheReadTokens     uint64    `json:"cache_read_tokens"`
-	CacheCreationTokens uint64    `json:"cache_creation_tokens"`
-	TotalTokens         uint64    `json:"total_tokens"`
+	Sequence              uint64    `json:"sequence"`
+	RequestedAt           time.Time `json:"requested_at"`
+	Attribution           string    `json:"attribution"`
+	RouterModel           string    `json:"router_model,omitempty"`
+	RouteAttempt          int       `json:"route_attempt,omitempty"`
+	Provider              string    `json:"provider,omitempty"`
+	ExecutorType          string    `json:"executor_type,omitempty"`
+	AccountingMode        string    `json:"accounting_mode,omitempty"`
+	ReasoningMode         string    `json:"reasoning_mode,omitempty"`
+	ProviderModel         string    `json:"provider_model"`
+	PhysicalModel         string    `json:"physical_model,omitempty"`
+	ProviderModelState    string    `json:"provider_model_state,omitempty"`
+	ProviderAlias         string    `json:"provider_alias,omitempty"`
+	Source                string    `json:"source,omitempty"`
+	ReasoningEffort       string    `json:"reasoning_effort,omitempty"`
+	ServiceTier           string    `json:"service_tier,omitempty"`
+	MaskedAPIKey          string    `json:"masked_api_key,omitempty"`
+	Generate              bool      `json:"generate"`
+	Failed                bool      `json:"failed"`
+	StatusCode            int       `json:"status_code,omitempty"`
+	LatencyNS             uint64    `json:"latency_ns"`
+	TTFTNS                uint64    `json:"ttft_ns"`
+	InputTokens           uint64    `json:"input_tokens"`
+	OutputTokens          uint64    `json:"output_tokens"`
+	ReasoningTokens       uint64    `json:"reasoning_tokens"`
+	CachedTokens          uint64    `json:"cached_tokens"`
+	CacheReadTokens       uint64    `json:"cache_read_tokens"`
+	CacheCreationTokens   uint64    `json:"cache_creation_tokens"`
+	CacheCreation5mTokens *int64    `json:"cache_creation_5m_tokens,omitempty"`
+	CacheCreation1hTokens *int64    `json:"cache_creation_1h_tokens,omitempty"`
+	accountingModeReason  string
+	TotalTokens           uint64 `json:"total_tokens"`
 }
 
 func (record storedUsageRecord) result() string {
@@ -149,10 +155,42 @@ func effectiveCacheReadTokens(record storedUsageRecord) uint64 {
 	if record.CacheReadTokens > 0 {
 		return record.CacheReadTokens
 	}
-	if record.CacheCreationTokens == 0 {
+	if record.CacheCreationTokens == 0 && optionalTokenCount(record.CacheCreation5mTokens) <= 0 && optionalTokenCount(record.CacheCreation1hTokens) <= 0 {
 		return record.CachedTokens
 	}
 	return 0
+}
+
+func optionalTokenCount(count *int64) int64 {
+	if count == nil {
+		return 0
+	}
+	return *count
+}
+
+func (record storedUsageRecord) cacheWriteLifetimes() (uint64, uint64, string) {
+	if record.CacheCreation5mTokens == nil && record.CacheCreation1hTokens == nil {
+		return 0, 0, "lifetime_unreported"
+	}
+	short := optionalTokenCount(record.CacheCreation5mTokens)
+	long := optionalTokenCount(record.CacheCreation1hTokens)
+	if short < 0 || long < 0 || short > math.MaxInt64-long {
+		return 0, 0, "invalid_lifetime_counts"
+	}
+	if record.CacheCreationTokens > 0 && uint64(short+long) > record.CacheCreationTokens {
+		return 0, 0, "lifetime_counts_exceed_writes"
+	}
+	return uint64(short), uint64(long), "lifetime_counts"
+}
+
+// Bound overlap per request so inconsistent counters cannot consume another request's input.
+func cacheInputOverlap(record storedUsageRecord, mode string) (read, write uint64) {
+	if mode != accountingModeInputIncludesCache {
+		return 0, 0
+	}
+	read = min(record.InputTokens, effectiveCacheReadTokens(record))
+	write = min(record.InputTokens-read, record.CacheCreationTokens)
+	return read, write
 }
 
 type usageFilter struct {
@@ -188,12 +226,13 @@ func (filter usageFilter) matches(record storedUsageRecord) bool {
 type usageSeriesPoint struct {
 	Time string `json:"time"`
 	usageCounters
-	CacheReadIncludedTokens uint64  `json:"cache_read_included_tokens,omitempty"`
-	ReasoningIncludedTokens uint64  `json:"reasoning_included_tokens,omitempty"`
-	AverageLatencyNS        uint64  `json:"average_latency_ns"`
-	AverageTTFTNS           uint64  `json:"average_ttft_ns"`
-	AverageTPS              float64 `json:"average_tps"`
-	CostUSD                 float64 `json:"cost_usd"`
+	CacheReadIncludedTokens     uint64  `json:"cache_read_included_tokens,omitempty"`
+	CacheCreationIncludedTokens uint64  `json:"cache_creation_included_tokens,omitempty"`
+	ReasoningIncludedTokens     uint64  `json:"reasoning_included_tokens,omitempty"`
+	AverageLatencyNS            uint64  `json:"average_latency_ns"`
+	AverageTTFTNS               uint64  `json:"average_ttft_ns"`
+	AverageTPS                  float64 `json:"average_tps"`
+	CostUSD                     float64 `json:"cost_usd"`
 
 	usageTimingTotals
 }

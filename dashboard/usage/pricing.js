@@ -23,6 +23,7 @@ function applyPriceBook(book){
   usageState.priceCollectionDirty=false;
   usageState.priceDraft=Object.entries(usageState.priceBook.prices||{}).sort((left,right)=>left[0].localeCompare(right[0])).map(([name,value])=>({
     originalName:name,name,input:String(Number(value.input||0)),output:String(Number(value.output||0)),cache_read:String(Number(value.cache_read||0)),cache_creation:String(Number(value.cache_creation||0)),
+    cache_creation_5m:String(value.cache_creation_5m??''),cache_creation_1h:String(value.cache_creation_1h??''),
     accounting_mode:String(value.accounting_mode||''),context_tiers:JSON.stringify(value.context_tiers||[],null,2),service_tiers:JSON.stringify(value.service_tiers||{},null,2),
     source:String(value.source||'manual'),catalog_provider:String(value.catalog_provider||''),catalog_model:String(value.catalog_model||''),updated_at:String(value.updated_at||''),dirty:false
   }));
@@ -48,13 +49,17 @@ function renderPriceDraft(){
     const grid=document.createElement('div');grid.className='price-grid';
     const model=priceInput('Provider model','name',price.name,'text');model.classList.add('price-model-field');
     const source=document.createElement('small');source.className='price-source';source.textContent=(price.dirty?'manual draft':price.source)+(price.catalog_provider?' · '+price.catalog_provider+'/'+price.catalog_model:'');source.title=source.textContent;model.appendChild(source);grid.appendChild(model);
-    grid.appendChild(priceInput('Input','input',price.input));grid.appendChild(priceInput('Output','output',price.output));grid.appendChild(priceInput('Cache read','cache_read',price.cache_read));grid.appendChild(priceInput('Cache create','cache_creation',price.cache_creation));
+    grid.appendChild(priceInput('Input','input',price.input));grid.appendChild(priceInput('Output','output',price.output));grid.appendChild(priceInput('Cache read','cache_read',price.cache_read));grid.appendChild(priceInput('Cache write','cache_creation',price.cache_creation));
     const accounting=document.createElement('label'),accountingCaption=document.createElement('span'),select=document.createElement('select');accountingCaption.textContent='Input accounting';select.dataset.priceField='accounting_mode';
     for(const [value,label] of [['','Provider default'],['input_includes_cache','Input includes cache'],['input_excludes_cache','Input excludes cache']]){const option=document.createElement('option');option.value=value;option.textContent=label;select.appendChild(option)}
     select.value=price.accounting_mode;accounting.appendChild(accountingCaption);accounting.appendChild(select);grid.appendChild(accounting);
     const remove=document.createElement('button');remove.type='button';remove.className='danger-button';remove.dataset.priceRemove=String(index);remove.textContent='Remove';grid.appendChild(remove);row.appendChild(grid);
-    const advanced=document.createElement('details');advanced.className='price-advanced';const summary=document.createElement('summary');summary.textContent='Context and service-tier pricing';advanced.appendChild(summary);
-    const advancedGrid=document.createElement('div');advancedGrid.className='price-advanced-grid';advancedGrid.appendChild(priceTextarea('Context tiers as JSON','context_tiers',price.context_tiers));advancedGrid.appendChild(priceTextarea('Service tiers as JSON','service_tiers',price.service_tiers));advanced.appendChild(advancedGrid);row.appendChild(advanced);fragment.appendChild(row);
+    const advanced=document.createElement('details');advanced.className='price-advanced';const summary=document.createElement('summary');summary.textContent='Cache lifetime, context and service-tier pricing';advanced.appendChild(summary);
+    const advancedGrid=document.createElement('div');advancedGrid.className='price-advanced-grid';
+    advancedGrid.appendChild(priceInput('5-minute cache write','cache_creation_5m',price.cache_creation_5m));
+    advancedGrid.appendChild(priceInput('1-hour cache write','cache_creation_1h',price.cache_creation_1h));
+    for(const input of advancedGrid.querySelectorAll('input'))input.placeholder='Use cache write rate';
+    advancedGrid.appendChild(priceTextarea('Context tiers as JSON','context_tiers',price.context_tiers));advancedGrid.appendChild(priceTextarea('Service tiers as JSON','service_tiers',price.service_tiers));advanced.appendChild(advancedGrid);row.appendChild(advanced);fragment.appendChild(row);
   });
   list.replaceChildren(fragment);
 }
@@ -90,6 +95,9 @@ function buildPriceSaveRequest(){
       accounting_mode:draft.accounting_mode,context_tiers:parsePriceJSON(draft.context_tiers,name,'context tiers','array'),service_tiers:parsePriceJSON(draft.service_tiers,name,'service tiers','object'),
       source:dirty?'manual':draft.source,catalog_provider:dirty?'':draft.catalog_provider,catalog_model:dirty?'':draft.catalog_model
     };
+    for(const [field,label] of [['cache_creation_5m','5-minute cache write price'],['cache_creation_1h','1-hour cache write price']]){
+      if(draft[field]!=='')prices[name][field]=parsedRate(draft[field],name,label);
+    }
   }
   return{revision:Number(usageState.priceBook&&usageState.priceBook.revision||0),prices,sync_settings:pricingSyncSettings()};
 }
@@ -115,7 +123,7 @@ function addPriceModel(){
   if(!name){setPricingError('Enter a provider model name.');input.focus();return}
   if((usageState.priceDraft||[]).some(item=>item.name.toLowerCase()===name.toLowerCase())){setPricingError(name+' already has a price row.');return}
   if(!usageState.priceDraft)usageState.priceDraft=[];
-  usageState.priceDraft.push({originalName:'',name,input:'0',output:'0',cache_read:'0',cache_creation:'0',accounting_mode:'',context_tiers:'[]',service_tiers:'{}',source:'manual',catalog_provider:'',catalog_model:'',updated_at:'',dirty:true});
+  usageState.priceDraft.push({originalName:'',name,input:'0',output:'0',cache_read:'0',cache_creation:'0',cache_creation_5m:'',cache_creation_1h:'',accounting_mode:'',context_tiers:'[]',service_tiers:'{}',source:'manual',catalog_provider:'',catalog_model:'',updated_at:'',dirty:true});
   input.value='';setPricingError();renderPriceDraft();
   const rows=document.querySelectorAll('.price-row');const last=rows[rows.length-1];if(last)last.querySelector('[data-price-field="input"]').focus();
 }

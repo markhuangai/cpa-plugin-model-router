@@ -251,7 +251,45 @@ func logUsageRecord(record pluginapi.UsageRecord, stored storedUsageRecord, attr
 	fields["executor_type"] = diagnosticModelName(stored.ExecutorType, record.APIKey)
 	fields["provider_model"] = diagnosticModelName(stored.ProviderModel, record.APIKey)
 	fields["provider_model_state"] = stored.ProviderModelState
+	detail := record.Detail
+	fields["stream"] = record.Stream
+	fields["host_request_id"] = diagnosticUsageID(record.RequestID, 36)
+	fields["host_trace_id"] = diagnosticUsageID(record.TraceID, 8)
+	fields["callback_tokens"] = map[string]any{
+		"input": detail.InputTokens, "output": detail.OutputTokens, "reasoning": detail.ReasoningTokens,
+		"cached": detail.CachedTokens, "read": detail.CacheReadTokens, "write": detail.CacheCreationTokens,
+		"write_5m": detail.CacheCreation5mTokens, "write_1h": detail.CacheCreation1hTokens, "total": detail.TotalTokens,
+	}
+	short, long, splitReason := stored.cacheWriteLifetimes()
+	if short+long > stored.CacheCreationTokens {
+		short, long, splitReason = 0, 0, "lifetime_counts_exceed_writes"
+	}
+	fields["recorded_tokens"] = map[string]any{
+		"input": stored.InputTokens, "output": stored.OutputTokens, "reasoning": stored.ReasoningTokens,
+		"read": effectiveCacheReadTokens(stored), "write": stored.CacheCreationTokens,
+		"write_5m": short, "write_1h": long, "total": stored.TotalTokens,
+	}
+	fields["write_split_reason"] = splitReason
+	fields["accounting_mode"] = stored.AccountingMode
+	fields["accounting_mode_reason"] = stored.accountingModeReason
+	fields["reasoning_mode"] = stored.ReasoningMode
 	logModelRouterEvent("", level, "model_router.usage.record", fields)
+}
+
+func diagnosticUsageID(value string, length int) string {
+	if len(value) != length {
+		return ""
+	}
+	for i, character := range value {
+		if length == 36 && (i == 8 || i == 13 || i == 18 || i == 23) {
+			if character != '-' {
+				return ""
+			}
+		} else if !strings.ContainsRune("0123456789abcdefABCDEF", character) {
+			return ""
+		}
+	}
+	return value
 }
 
 func logModelRouterEvent(callbackID, level, event string, fields map[string]any) {

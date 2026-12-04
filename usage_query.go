@@ -216,9 +216,9 @@ func (acc *usageOverviewAccumulator) add(record storedUsageRecord, cost estimate
 	}
 	point.usageCounters.add(record)
 	mode := effectiveAccountingMode(record, cost.AccountingMode)
-	if mode == accountingModeInputIncludesCache {
-		point.CacheReadIncludedTokens += effectiveCacheReadTokens(record)
-	}
+	includedRead, includedWrite := cacheInputOverlap(record, mode)
+	point.CacheReadIncludedTokens += includedRead
+	point.CacheCreationIncludedTokens += includedWrite
 	if reasoningIncludedInOutput(record) {
 		point.ReasoningIncludedTokens += record.ReasoningTokens
 	}
@@ -633,27 +633,38 @@ func validateQueryChoice(value, fallback string, allowed []string) (string, erro
 }
 
 type accountingDiagnosticKey struct {
-	Model         string `json:"model"`
-	PhysicalModel string `json:"physical_model"`
-	ModelState    string `json:"provider_model_state"`
-	PriceKey      string `json:"price_key"`
-	PriceDecision string `json:"price_decision"`
-	Provider      string `json:"provider"`
-	Executor      string `json:"executor"`
-	Override      string `json:"price_override"`
-	Stored        string `json:"stored_mode"`
-	Default       string `json:"default_mode"`
-	Effective     string `json:"effective_mode"`
-	Priced        bool   `json:"priced"`
+	Model            string          `json:"model"`
+	PhysicalModel    string          `json:"physical_model"`
+	ModelState       string          `json:"provider_model_state"`
+	PriceKey         string          `json:"price_key"`
+	PriceDecision    string          `json:"price_decision"`
+	Provider         string          `json:"provider"`
+	Executor         string          `json:"executor"`
+	Override         string          `json:"price_override"`
+	Stored           string          `json:"stored_mode"`
+	Default          string          `json:"default_mode"`
+	Effective        string          `json:"effective_mode"`
+	Priced           bool            `json:"priced"`
+	PriceServiceTier string          `json:"price_service_tier,omitempty"`
+	TierThreshold    uint64          `json:"tier_threshold,omitempty"`
+	CacheReadRate    float64         `json:"cache_read_rate"`
+	WriteRates       cacheWriteRates `json:"cache_write_rates"`
+	WriteDecision    string          `json:"cache_write_decision"`
 }
 
 type accountingDiagnosticTotals struct {
-	Requests      uint64  `json:"requests"`
-	Input         uint64  `json:"input_tokens"`
-	CacheRead     uint64  `json:"cache_read_tokens"`
-	CacheCreation uint64  `json:"cache_creation_tokens"`
-	Included      uint64  `json:"cache_read_included_tokens"`
-	CostUSD       float64 `json:"cost_usd"`
+	Requests         uint64  `json:"requests"`
+	Input            uint64  `json:"input_tokens"`
+	CacheRead        uint64  `json:"cache_read_tokens"`
+	CacheCreation    uint64  `json:"cache_creation_tokens"`
+	Included         uint64  `json:"cache_read_included_tokens"`
+	IncludedWrite    uint64  `json:"cache_creation_included_tokens"`
+	ShortWrites      uint64  `json:"cache_creation_5m_tokens"`
+	LongWrites       uint64  `json:"cache_creation_1h_tokens"`
+	OtherWrites      uint64  `json:"cache_creation_other_tokens"`
+	CacheReadUSD     float64 `json:"cache_read_usd"`
+	CacheCreationUSD float64 `json:"cache_creation_usd"`
+	CostUSD          float64 `json:"cost_usd"`
 }
 
 type usageAccountingDiagnostics struct {
@@ -667,8 +678,16 @@ func (diagnostics *usageAccountingDiagnostics) add(record storedUsageRecord, cos
 	key := accountingDiagnosticKey{
 		Model: diagnosticModelName(record.ProviderModel, ""), PhysicalModel: diagnosticModelName(record.PhysicalModel, ""),
 		ModelState: record.ProviderModelState, PriceKey: diagnosticModelName(cost.priceKey, ""), PriceDecision: cost.priceDecision,
-		Provider: record.Provider, Executor: record.ExecutorType, Override: cost.priceAccountingMode, Stored: record.AccountingMode,
+		Provider: diagnosticModelName(record.Provider, ""), Executor: diagnosticModelName(record.ExecutorType, ""), Override: cost.priceAccountingMode, Stored: record.AccountingMode,
 		Default: defaultAccountingMode(record.Provider, record.ExecutorType), Effective: effectiveAccountingMode(record, cost.AccountingMode), Priced: cost.Priced,
+	}
+	key.PriceServiceTier = diagnosticFilterValue(cost.PriceServiceTier)
+	key.TierThreshold = cost.TierThreshold
+	key.CacheReadRate = cost.cacheReadRate
+	key.WriteRates = cost.writePricing.Rates
+	key.WriteDecision = cost.writePricing.Reason
+	if !cost.Priced {
+		key.WriteDecision = cost.priceDecision
 	}
 	totals := diagnostics.groups[key]
 	totals.Requests++
@@ -676,9 +695,14 @@ func (diagnostics *usageAccountingDiagnostics) add(record storedUsageRecord, cos
 	totals.CacheRead += effectiveCacheReadTokens(record)
 	totals.CacheCreation += record.CacheCreationTokens
 	totals.CostUSD += cost.TotalUSD
-	if key.Effective == accountingModeInputIncludesCache {
-		totals.Included += effectiveCacheReadTokens(record)
-	}
+	includedRead, includedWrite := cacheInputOverlap(record, key.Effective)
+	totals.Included += includedRead
+	totals.IncludedWrite += includedWrite
+	totals.ShortWrites += cost.writePricing.ShortTokens
+	totals.LongWrites += cost.writePricing.LongTokens
+	totals.OtherWrites += cost.writePricing.OtherTokens
+	totals.CacheReadUSD += cost.CacheReadUSD
+	totals.CacheCreationUSD += cost.CacheCreationUSD
 	diagnostics.groups[key] = totals
 }
 

@@ -336,6 +336,22 @@ test('dashboard tabs retain their browser interactions after source assembly', {
     assert.equal(await page.locator(`#group-table th[data-column="${columnKey}"]`).count(), 0);
     await page.locator(`#group-column-options input[data-column-kind="group"][data-column-key="${columnKey}"]`).check();
 
+    assert.match(await page.locator('#metric-token-detail').innerText(), /160 cache read · 80 cache write/);
+    const writeLegend = page.locator('[data-token-series="cache_creation"]');
+    const tokenChart = page.locator('#token-chart');
+    const tooltip = page.locator('#chart-tooltip');
+    await tokenChart.focus();
+    await page.keyboard.press('End');
+    await tooltip.waitFor({ state: 'visible' });
+    assert.match(await tooltip.innerText(), /Cache write\s+[1-9]\d*/);
+    await writeLegend.click();
+    assert.equal(await writeLegend.getAttribute('aria-pressed'), 'false');
+    await tokenChart.focus();
+    await page.keyboard.press('End');
+    assert.doesNotMatch(await tooltip.innerText(), /Cache write/);
+    await writeLegend.click();
+    assert.equal(await writeLegend.getAttribute('aria-pressed'), 'true');
+
     const tokenLegend = page.locator('[data-token-series="input"]');
     await tokenLegend.click();
     assert.equal(await tokenLegend.getAttribute('aria-pressed'), 'false');
@@ -354,6 +370,9 @@ test('dashboard tabs retain their browser interactions after source assembly', {
     await priceRow.locator('[data-price-field="output"]').fill('2.5');
     await priceRow.locator('[data-price-field="cache_read"]').fill('0.1');
     await priceRow.locator('[data-price-field="cache_creation"]').fill('0.2');
+    await priceRow.locator('.price-advanced summary').click();
+    await priceRow.locator('[data-price-field="cache_creation_5m"]').fill('0');
+    assert.equal(await priceRow.locator('[data-price-field="cache_creation_1h"]').inputValue(), '');
     await priceRow.locator('[data-price-field="accounting_mode"]').selectOption('input_excludes_cache');
     await page.locator('#pricing-save').click();
     await page.locator('#pricing-dialog[open]').waitFor({ state: 'detached' });
@@ -363,6 +382,9 @@ test('dashboard tabs retain their browser interactions after source assembly', {
     assert.equal(await savedPrice.locator('[data-price-field="name"]').inputValue(), 'dashboard-e2e-price-model');
     assert.equal(await savedPrice.locator('[data-price-field="input"]').inputValue(), '1.25');
     assert.equal(await savedPrice.locator('[data-price-field="accounting_mode"]').inputValue(), 'input_excludes_cache');
+    await savedPrice.locator('.price-advanced summary').click();
+    assert.equal(await savedPrice.locator('[data-price-field="cache_creation_5m"]').inputValue(), '0');
+    assert.equal(await savedPrice.locator('[data-price-field="cache_creation_1h"]').inputValue(), '');
     const syncPath = '**/model-router/usage/prices/sync';
     await page.route(syncPath, route => route.abort());
     const syncRequest = page.waitForRequest(request => request.url().endsWith('/usage/prices/sync'));
@@ -436,7 +458,7 @@ test('dashboard tabs retain their browser interactions after source assembly', {
     await page.getByRole('button', { name: 'History', exact: true }).click();
     await row.waitFor();
     assert.equal(await row.getAttribute('aria-current'), 'true');
-    await page.locator('#activity-usage-records').getByText(/Attempt 1 · 2 tokens/).waitFor();
+    await page.locator('#activity-usage-records').getByText(/Attempt 1 · 110 tokens/).waitFor();
     if (process.env.MODEL_ROUTER_SCREENSHOT_DIR) {
       for (const width of [1440, 800, 390]) {
         await page.setViewportSize({ width, height: 900 });
