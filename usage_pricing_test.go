@@ -236,3 +236,68 @@ func TestApplyPriceSyncRejectsNormalizedIncomingDuplicates(t *testing.T) {
 func near(left, right float64) bool {
 	return math.Abs(left-right) < 1e-12
 }
+
+func TestCacheWriteLifetimePricing(t *testing.T) {
+	shortRate, longRate, freeRate := 3.75, 6.0, 0.0
+	shortCount, longCount, invalidCount := int64(250_000), int64(500_000), int64(2_000_000)
+	rates := tokenRates{Input: 4, Output: 8, CacheRead: 0.5, CacheCreation: 4,
+		CacheCreation5m: &shortRate, CacheCreation1h: &longRate}
+	base := storedUsageRecord{
+		Provider: "openai", ProviderModel: "model", InputTokens: 2_000_000, CacheReadTokens: 500_000,
+		CacheCreationTokens: 1_000_000, CacheCreation5mTokens: &shortCount, CacheCreation1hTokens: &longCount,
+	}
+	for _, tc := range []struct {
+		name      string
+		change    func(*storedUsageRecord, *modelPrice)
+		wantWrite float64
+		wantInput uint64
+	}{
+		{"partial lifetime split", func(*storedUsageRecord, *modelPrice) {}, 4.9375, 500_000},
+		{"historical generic", func(r *storedUsageRecord, _ *modelPrice) {
+			r.CacheCreation5mTokens, r.CacheCreation1hTokens = nil, nil
+		}, 4, 500_000},
+		{"contradictory split", func(r *storedUsageRecord, _ *modelPrice) {
+			r.CacheCreation1hTokens = &invalidCount
+		}, 4, 500_000},
+		{"context override and explicit free rate", func(_ *storedUsageRecord, p *modelPrice) {
+			p.ContextTiers = []contextPriceTier{{Threshold: 1_999_999, tokenRates: tokenRates{CacheCreation: 8, CacheCreation1h: &freeRate}}}
+		}, 4, 500_000},
+		{"service plus context and accounting overrides", func(r *storedUsageRecord, p *modelPrice) {
+			r.ServiceTier = "priority"
+			p.AccountingMode = accountingModeInputExcludesCache
+			p.ServiceTiers = map[string]serviceTierPrice{"priority": {
+				tokenRates:   tokenRates{CacheCreation: 9},
+				ContextTiers: []contextPriceTier{{Threshold: 3_000_000, tokenRates: tokenRates{CacheCreation: 10, CacheCreation5m: &shortRate}}},
+			}}
+		}, 8.4375, 2_000_000},
+		{"published one hour", func(r *storedUsageRecord, p *modelPrice) {
+			allWrites := int64(r.CacheCreationTokens)
+			r.CacheCreation5mTokens, r.CacheCreation1hTokens = nil, &allWrites
+			p.CacheCreation = 3.75
+		}, 6, 500_000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row, price := base, modelPrice{tokenRates: rates}
+			tc.change(&row, &price)
+			cost := estimateUsageCost(row, newModelPriceResolver(map[string]modelPrice{"model": price}, defaultPriceSyncSettings()))
+			if !cost.Priced || cost.CacheCreationUSD != tc.wantWrite || cost.BillableInputTokens != tc.wantInput ||
+				cost.TotalUSD != cost.InputUSD+cost.OutputUSD+cost.CacheReadUSD+cost.CacheCreationUSD {
+				t.Fatalf("unexpected estimate: %+v", cost)
+			}
+		})
+	}
+}
+
+func TestNormalizeCacheWriteLifetimeRates(t *testing.T) {
+	bad := -1.0
+	for _, price := range []modelPrice{
+		{tokenRates: tokenRates{CacheCreation5m: &bad}},
+		{ContextTiers: []contextPriceTier{{Threshold: 1, tokenRates: tokenRates{CacheCreation1h: &bad}}}},
+		{ServiceTiers: map[string]serviceTierPrice{"priority": {tokenRates: tokenRates{CacheCreation5m: &bad}}}},
+		{ServiceTiers: map[string]serviceTierPrice{"priority": {ContextTiers: []contextPriceTier{{Threshold: 1, tokenRates: tokenRates{CacheCreation1h: &bad}}}}}},
+	} {
+		if _, err := normalizeModelPrice("model", price, time.Now()); err == nil {
+			t.Fatalf("accepted invalid lifetime rate: %+v", price)
+		}
+	}
+}

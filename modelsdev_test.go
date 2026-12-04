@@ -19,6 +19,10 @@ func (fetcher staticModelsDevFetcher) fetch(context.Context) (map[string]modelsD
 	return fetcher.catalog, fetcher.err
 }
 
+func (fetcher staticModelsDevFetcher) fetchLifetimes(context.Context) (map[string]modelsDevLifetimeProvider, error) {
+	return nil, fetcher.err
+}
+
 func TestModelsDevFetcherDecodesTLSCatalog(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 		if request.Header.Get("Accept") != "application/json" || request.Header.Get("User-Agent") == "" {
@@ -122,5 +126,85 @@ func TestNormalizeSyncModelsDeduplicatesNormalizedNames(t *testing.T) {
 	}
 	if len(models) != 2 || models[0] != "GPT-5" || models[1] != "claude-3" {
 		t.Fatalf("normalized sync models = %#v", models)
+	}
+}
+
+func TestModelsDevSyncImportsMatchingCacheWriteLifetimes(t *testing.T) {
+	stable := `{"anthropic":{"id":"anthropic","models":{"claude-sonnet-4-6":{
+		"id":"claude-sonnet-4-6","cost":{"input":3,"output":15,"cache_write":3.75,"tiers":[
+		{"input":4,"output":15,"cache_write":5,"tier":{"type":"context","size":100000}},
+		{"input":6,"output":15,"cache_write":7.5,"tier":{"type":"context","size":200000}}]},
+		"experimental":{"modes":{"priority":{"cost":{"input":5,"output":20,"cache_write":8},
+			"provider":{"body":{"service_tier":"priority"}}}}}
+	},"collision":{"id":"vendor/collision","cost":{"input":3,"output":15,"cache_write":3.75}}}}}`
+	extended := `{"anthropic":{"id":"anthropic","models":{"claude-sonnet-4-6":{
+		"id":"claude-sonnet-4-6","cost":{"text":{"input":{"cache":{"write":{"5m":3.75,"1h":6}},
+		"overrides":[{"when":{"context":{"gt":100000}},"cache":{"write":{"5m":5,"1h":0}}},
+		{"when":{"context":{"gt":200000},"region":{"equals":"us"}},"cache":{"write":{"5m":7.5,"1h":12}}}]}}},
+		"experimental":{"modes":{"priority":{"body":{"service_tier":"priority"},"cost":{"text":{"input":{
+			"cache":{"explicit":{"write":{"5m":8,"1h":12}}}}}}}}}
+	},"collision":{"id":"other/collision","cost":{"text":{"input":{"cache":{"write":{"5m":3.75,"1h":50}}}}}}
+	}}}`
+	failure := make(chan string, 1)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api.json" {
+			_, _ = w.Write([]byte(stable))
+			return
+		}
+		select {
+		case mode := <-failure:
+			switch mode {
+			case "unavailable":
+				w.WriteHeader(http.StatusServiceUnavailable)
+			case "malformed":
+				_, _ = w.Write([]byte(`{"wrong":`))
+			case "empty":
+				_, _ = w.Write([]byte(`{"provider":{"models":{}}}`))
+			}
+		default:
+			_, _ = w.Write([]byte(extended))
+		}
+	}))
+	defer server.Close()
+	store, err := openUsageStore(filepath.Join(t.TempDir(), "usage.db"), 365)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	overridden := 9.0
+	book, err := store.SavePriceBook(saveModelPricesRequest{Prices: map[string]modelPrice{
+		"manual": {tokenRates: tokenRates{CacheCreation1h: &overridden}},
+	}}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	plugin := &modelRouterPlugin{store: store, priceSync: &priceSyncState{}, modelsDevFetcher: &modelsDevFetcher{
+		client: server.Client(), url: server.URL + "/api.json", lifetimeURL: server.URL + "/experimental/v2.0/api.json",
+	}}
+	request := syncModelPricesRequest{Revision: book.Revision, Models: []string{"claude-sonnet-4-6", "collision", "manual"}}
+	synced, err := plugin.syncModelsDev(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	price := synced.Prices["claude-sonnet-4-6"]
+	if price.CacheCreation1h == nil || *price.CacheCreation1h != 6 ||
+		price.ContextTiers[0].CacheCreation1h == nil || *price.ContextTiers[0].CacheCreation1h != 0 ||
+		price.ContextTiers[1].CacheCreation1h != nil ||
+		price.ServiceTiers["priority"].CacheCreation1h == nil || *price.ServiceTiers["priority"].CacheCreation1h != 12 ||
+		synced.Prices["collision"].CacheCreation1h != nil ||
+		synced.Prices["manual"].CacheCreation1h == nil || *synced.Prices["manual"].CacheCreation1h != overridden {
+		t.Fatalf("unexpected synced prices: %+v", synced.Prices)
+	}
+	request.Revision = synced.Revision
+	for _, mode := range []string{"unavailable", "malformed", "empty"} {
+		failure <- mode
+		if _, err := plugin.syncModelsDev(request); err == nil {
+			t.Fatalf("accepted %s lifetime catalog", mode)
+		}
+		reloaded, err := store.QueryPriceBook()
+		if err != nil || reloaded.Revision != synced.Revision || !sameBillablePrice(reloaded.Prices["claude-sonnet-4-6"], price) {
+			t.Fatalf("failed sync changed the price book: %+v %v", reloaded, err)
+		}
 	}
 }

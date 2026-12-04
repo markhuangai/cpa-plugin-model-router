@@ -172,6 +172,7 @@
 .legend-swatch[data-color="input"] { background: var(--chart-input); }
 .legend-swatch[data-color="output"] { background: var(--chart-output); }
 .legend-swatch[data-color="cache"] { background: var(--chart-cache); }
+.legend-swatch[data-color="cache-write"] { background: var(--chart-cache-write); }
 .legend-swatch[data-color="reasoning"] { background: var(--chart-reasoning); }
 .legend-swatch[data-color="cost"] { background: var(--chart-cost); }
 .legend-toggle {

@@ -26,14 +26,14 @@ const requestColumns=[
   {key:'provider',label:'Provider',text:true},{key:'source',label:'Source',sort:'source',text:true},{key:'service_tier',label:'Service tier',sort:'service_tier',text:true},
   {key:'result',label:'Result',sort:'result',text:true},{key:'latency',label:'Latency',sort:'latency'},{key:'ttft',label:'TTFT',sort:'ttft'},{key:'tps',label:'Tokens/sec',sort:'tps'},
   {key:'input_tokens',label:'Input'},{key:'output_tokens',label:'Output'},{key:'reasoning_tokens',label:'Reasoning'},{key:'cache_read_tokens',label:'Cache read'},
-  {key:'cache_creation_tokens',label:'Cache create'},{key:'total_tokens',label:'Total tokens',sort:'total_tokens'},{key:'cost',label:'Cost',sort:'cost'},{key:'api_key',label:'API key',text:true}
+  {key:'cache_creation_tokens',label:'Cache write'},{key:'total_tokens',label:'Total tokens',sort:'total_tokens'},{key:'cost',label:'Cost',sort:'cost'},{key:'api_key',label:'API key',text:true}
 ];
 const groupColumns=[
   {key:'key',label:'Group',sort:'key',text:true},{key:'router_model',label:'Router model',text:true},{key:'provider_model',label:'Provider model',text:true},
   {key:'provider',label:'Provider',text:true},{key:'source',label:'Source',text:true},{key:'service_tier',label:'Service tier',text:true},{key:'result',label:'Result',text:true},
   {key:'requests',label:'Requests',sort:'requests'},{key:'failed_requests',label:'Failed',sort:'failed_requests'},{key:'input_tokens',label:'Input',sort:'input_tokens'},
   {key:'output_tokens',label:'Output',sort:'output_tokens'},{key:'reasoning_tokens',label:'Reasoning'},{key:'cache_read_tokens',label:'Cache read'},
-  {key:'cache_creation_tokens',label:'Cache create'},{key:'total_tokens',label:'Total tokens',sort:'total_tokens'},{key:'latency',label:'Avg latency',sort:'latency'},
+  {key:'cache_creation_tokens',label:'Cache write'},{key:'total_tokens',label:'Total tokens',sort:'total_tokens'},{key:'latency',label:'Avg latency',sort:'latency'},
   {key:'ttft',label:'Avg TTFT',sort:'ttft'},{key:'tps',label:'Avg tokens/sec',sort:'tps'},{key:'cost',label:'Cost',sort:'cost'}
 ];
 const mastheadEl=document.getElementById('masthead');

@@ -202,7 +202,7 @@ function applyUsagePreferences(preferences){
   usageState.customTo=String(preferences.custom_to||'');
   usageState.hiddenRequestColumns=validHiddenColumns(preferences.hidden_request_columns,requestColumns);
   usageState.hiddenGroupColumns=validHiddenColumns(Array.isArray(preferences.hidden_group_columns)?preferences.hidden_group_columns:DEFAULT_HIDDEN_GROUP_COLUMNS,groupColumns);
-  usageState.hiddenTokenSeries=new Set((Array.isArray(preferences.hidden_token_series)?preferences.hidden_token_series:[]).filter(value=>['input','output','cache_read','reasoning'].includes(value)));
+  usageState.hiddenTokenSeries=new Set((Array.isArray(preferences.hidden_token_series)?preferences.hidden_token_series:[]).filter(value=>['input','output','cache_read','cache_creation','reasoning'].includes(value)));
   usageRangeEl.value=usageState.range;
   usageGranularityEl.value=usageState.granularity;
   document.getElementById('request-page-size').value=String(usageState.request.limit);
@@ -313,14 +313,14 @@ function setMetric(id,value,detailID,detail){
 function effectiveCacheReadValue(value){
   if(!value)return 0;
   if(Object.prototype.hasOwnProperty.call(value,'effective_cache_read_tokens'))return Number(value.effective_cache_read_tokens||0);
-  return Number(value.cache_read_tokens||value.cached_tokens||0);
+  return Number(value.cache_read_tokens||(!value.cache_creation_tokens&&value.cached_tokens)||0);
 }
 function renderUsageSummary(){
   const overview=usageState.overview;
   if(!overview)return;
   const summary=overview.summary||{};
   const costs=overview.costs||{};
-  setMetric('metric-tokens',formatCompact(summary.total_tokens),'metric-token-detail',formatNumber(summary.input_tokens)+' input · '+formatNumber(summary.output_tokens)+' output · '+formatNumber(effectiveCacheReadValue(summary))+' cache');
+  setMetric('metric-tokens',formatCompact(summary.total_tokens),'metric-token-detail',formatNumber(summary.input_tokens)+' input · '+formatNumber(summary.output_tokens)+' output · '+formatNumber(effectiveCacheReadValue(summary))+' cache read · '+formatNumber(summary.cache_creation_tokens)+' cache write');
   setMetric('metric-cost',formatUSD(costs.total_usd),'metric-cost-detail',formatNumber(costs.priced_requests)+' of '+formatNumber(costs.requests)+' requests priced');
   const success=Math.max(0,Number(summary.requests||0)-Number(summary.failed_requests||0));
   const rate=Number(summary.requests||0)?success/Number(summary.requests)*100:0;

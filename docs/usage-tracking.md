@@ -129,6 +129,15 @@ For overlap, filter `model_router.usage.dispatch_started`, `model_router.usage.d
 
 Each message carries JSON because CPA's text formatter omits arbitrary structured fields. For accounting, correlate by `operation_id` and concatenate the JSON strings in `decision_json` in `chunk` order from 1 through `chunks`, then decode the resulting JSON. Every decision group is retained in batches of at most 32 KiB of decision text; preserve every chunk. The report contains the sanitized range/filters, price-book revision, model/provider/executor identity, explicit override, stored/default/effective accounting modes, request counts and cache overlap totals. `model_router.query.complete` records the outcome and elapsed time under the same operation ID. Query the historical range before and after adding a price without an accounting override: the effective mode and overlap must stay unchanged. The precedence is explicit price override, then stored mode, then provider default. No business-table inspection is needed to explain the decision.
 
+For a cache discrepancy, isolate an affected request and inspect only its numeric usage fields at the upstream boundary. Filter the same CPA logs for the callback and pricing events:
+
+```bash
+rg 'model_router\.(usage\.record|accounting\.decisions|query\.complete)' "$log"
+```
+
+Find the callback by CPA request or trace ID when available, or by its model, request time and route operation. The callback event includes the original and recorded counts, whether the request streamed, the accounting convention and the write split decision. The query uses its own operation ID. Query an isolated time range and model, then join the accounting chunks in order by query operation ID. The report shows the selected tier, effective read and write rates, overlap and allocations, and estimated cache cost at the logged price book revision. For a reported write without a usable lifetime split, the whole write count appears in the generic allocation. If CPA's callback contains zeros, inspect the numeric usage object or terminal usage event it received. CPA v8.1.12 understands nested OpenAI-compatible cache fields but skips top-level Anthropic cache aliases in Chat responses. LiteLLM can show those aliases independently. Existing history contains counts that reached the plugin. A count dropped earlier cannot be recovered from that history.
+
+
 Diagnostics omit credentials, headers, prompts, response bodies and raw provider errors. Every free-form filter omits recognized credential prefixes, unspaced credential-shaped values of 32 bytes or more (including JWT, UUID and base64 forms), credential-bearing URLs and values over 512 bytes; source filters additionally use the conservative stored-source credential heuristic. This conservative policy also omits long model filters while preserving short identities and the accounting groups' model identities. Omitted values are explicitly marked. The native integration fixture captures these events through CPA's real logger, verifies batching and INFO/DEBUG filtering, and checks credential and payload sentinels are absent. A disposable CPA source copy adds a test-only logger hook to hold a native callback across the WARN interval, then verifies drain completion after release; cached source and production builds are unchanged. Timing and strict JSON helper extraction preserve existing responses and add no routine events.
 
 ## CPA usage delivery and attribution
@@ -187,7 +196,12 @@ Prices are USD per one million tokens and are keyed by the physical provider mod
 - input;
 - output;
 - cache read;
-- cache creation.
+- generic cache write (`cache_creation`);
+- optional 5-minute and 1-hour cache writes (`cache_creation_5m` and `cache_creation_1h`).
+
+Enter lifetime rates in the model's advanced pricing controls or in the context and service-tier JSON schedules. Leave a lifetime rate blank to use the selected schedule's generic rate. Zero sets a free rate. For mixed writes, the estimate prices each verified lifetime count once and charges the rest at the generic rate. Older rows and current Codex callbacks without a usable split use the generic rate. CPA can send aggregate OpenAI/Codex writes, but its plugin interface does not send the 30-minute or 12-hour buckets.
+
+The stable models.dev catalog supplies the model match, existing schedules, and generic rates. Sync imports directly published 5-minute and 1-hour rates from the versioned v2 catalog when the provider, model and existing schedule agree. Rates with other lifetimes or unsupported conditions use the generic price. A failed catalog fetch or decode leaves the saved book intact. Sync preserves manual prices.
 
 A model can also define ordered context thresholds, service-tier-specific schedules, and one of these input accounting modes:
 
@@ -216,7 +230,7 @@ The Usage tracking tab includes:
 - model pricing and models.dev sync;
 - an explicit typed confirmation for history reset.
 
-The token chart keeps cache-read and separately reported reasoning segments mutually exclusive with their parent counters according to each record's accounting mode, including when one time bucket mixes providers with different accounting conventions.
+The token chart shows cache reads and writes separately. It subtracts each visible cache segment from input only when the request's accounting convention includes that segment in input, including when a bucket mixes providers. Reasoning follows the same rule for output. A zero cache value means CPA recorded zero for that counter. Codex subscription responses can carry a zero or omit the write count, and CPA sends zero for both. A cache read does not supply a missing write count.
 
 All four charts expose a viewport-clamped tooltip on pointer hover or keyboard focus. Arrow keys and Home/End move between buckets or provider segments; Escape dismisses the active readout. Token tooltips show visible token series, the visible total, request count, and estimated cost. Cost and efficiency tooltips show the values represented by their lines. Provider-share tooltips show requests, share, tokens, and cost. Clicking an exact provider segment or legend entry, or pressing Enter/Space on a focused segment, toggles the existing provider-model filter. The aggregate Other segment is inspectable but not filterable.
 

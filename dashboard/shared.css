@@ -82,6 +82,7 @@
   --chart-input: #0e3f66;
   --chart-output: #10b981;
   --chart-cache: #d97706;
+  --chart-cache-write: #be185d;
   --chart-reasoning: #2e70a6;
   --chart-cost: #c65746;
   --chart-grid: color-mix(in srgb, var(--border-color) 85%, transparent);
@@ -178,6 +179,7 @@
   --chart-input: #5fa8de;
   --chart-output: #0fae78;
   --chart-cache: #f59e0b;
+  --chart-cache-write: #f472b6;
   --chart-reasoning: #8dc2eb;
   --chart-cost: #cf4b3a;
   --chart-grid: color-mix(in srgb, var(--border-primary) 55%, transparent);

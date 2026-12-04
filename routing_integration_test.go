@@ -503,9 +503,32 @@ func newRoutingFixture(t *testing.T, routes string) *routingFixture {
 			return
 		}
 		if connection == "codex" {
+			usage := `{"input_tokens":1,"output_tokens":1,"total_tokens":2}`
+			switch body.Model {
+			case "cache-codex-positive":
+				// OpenAI Codex responses.rs: parses_cache_write_token_usage.
+				usage = `{"input_tokens":100,"input_tokens_details":{"cached_tokens":40,"cache_write_tokens":60},"output_tokens":10,"output_tokens_details":{"reasoning_tokens":5},"total_tokens":110}`
+			case "cache-codex-zero":
+				// openai/codex#57545 supplies the input counters.
+				usage = `{"input_tokens":14549,"input_tokens_details":{"cached_tokens":6912,"cache_write_tokens":0},"output_tokens":10,"total_tokens":14559}`
+			case "cache-codex-absent":
+				usage = `{"input_tokens":42,"input_tokens_details":{"cached_tokens":12},"output_tokens":5,"total_tokens":47}`
+			}
 			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = fmt.Fprintf(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"fixture\",\"object\":\"response\",\"status\":\"completed\",\"model\":%q,\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n", body.Model)
+			_, _ = fmt.Fprintf(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"fixture\",\"object\":\"response\",\"status\":\"completed\",\"model\":%q,\"output\":[],\"usage\":%s}}\n\n", body.Model, usage)
 			return
+		}
+		usage := `{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}`
+		switch body.Model {
+		case "cache-litellm":
+			// LiteLLM v1.112.1's Anthropic Chat cache-hit fixture.
+			usage = `{"prompt_tokens":880,"completion_tokens":444,"total_tokens":1324,"prompt_tokens_details":{"cached_tokens":876,"cache_write_tokens":0,"cache_creation_tokens":0},"cache_read_input_tokens":876,"cache_creation_input_tokens":0}`
+		case "cache-litellm-nested":
+			usage = `{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110,"prompt_tokens_details":{"cached_tokens":40,"cache_creation_tokens":20}}`
+		case "cache-litellm-flat":
+			usage = `{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110,"cache_read_input_tokens":40,"cache_creation_input_tokens":20}`
+		case "cache-litellm-stream", "dashboard-e2e-model-a", "dashboard-e2e-model-b":
+			usage = `{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110,"prompt_tokens_details":{"cached_tokens":40,"cache_write_tokens":20,"cache_creation_tokens":20},"cache_read_input_tokens":40,"cache_creation_input_tokens":20}`
 		}
 		if body.Stream {
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -517,13 +540,13 @@ func newRoutingFixture(t *testing.T, routes string) *routingFixture {
 			if body.Model == "detach" {
 				<-r.Context().Done()
 				close(cancelled)
-			} else if body.Model == "stream-check" {
-				_, _ = fmt.Fprintf(w, "data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"model\":%q,\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\ndata: [DONE]\n\n", body.Model)
+			} else if body.Model == "stream-check" || strings.HasPrefix(body.Model, "cache-litellm") {
+				_, _ = fmt.Fprintf(w, "data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"model\":%q,\"choices\":[],\"usage\":%s}\n\ndata: [DONE]\n\n", body.Model, usage)
 			}
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{"id":"fixture","object":"chat.completion","model":%q,"choices":[{"index":0,"message":{"role":"assistant","content":"fixture"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`, body.Model)
+		_, _ = fmt.Fprintf(w, `{"id":"fixture","object":"chat.completion","model":%q,"choices":[{"index":0,"message":{"role":"assistant","content":"fixture"},"finish_reason":"stop"}],"usage":%s}`, body.Model, usage)
 	}))
 	t.Cleanup(provider.Close)
 	port := reserveLocalPort(t)
@@ -561,7 +584,7 @@ codex-api-key:
   - api-key: "sk-fixture-codex-auth"
     prefix: gpt-api
     base-url: %q
-    models: [{name: shared}]
+    models: [{name: shared}, {name: cache-codex-positive}, {name: cache-codex-zero}, {name: cache-codex-absent}]
 openai-compatibility:
   - name: east
     prefix: east
@@ -572,7 +595,7 @@ openai-compatibility:
     prefix: west
     base-url: %q
     api-key-entries: [{api-key: "sk-fixture-west-auth"}, {api-key: "sk-fixture-west-auth-alt"}]
-    models: [{name: shared}, {name: broken}, {name: partial}, {name: held}, {name: stream-check}, {name: sibling}, {name: dashboard-e2e-model-b}]
+    models: [{name: shared}, {name: broken}, {name: partial}, {name: held}, {name: stream-check}, {name: sibling}, {name: dashboard-e2e-model-b}, {name: cache-litellm}, {name: cache-litellm-stream}, {name: cache-litellm-flat}, {name: cache-litellm-nested}]
 `, port, filepath.Join(dir, "auth"), pluginDir, routes, provider.URL+"/codex", provider.URL+"/east/v1", provider.URL+"/west/v1")
 	if err := os.WriteFile(config, []byte(raw), 0o600); err != nil {
 		t.Fatal(err)
@@ -600,4 +623,155 @@ func (fixture *routingFixture) collectedLogs(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return string(data) + "\n" + fixture.process.logs.String()
+}
+
+func TestCacheUsageThroughCLIProxyAPI(t *testing.T) {
+	fixture := newRoutingFixture(t, "")
+	type scenario struct {
+		model, physical    string
+		stream             bool
+		total, read, write uint64
+	}
+	tests := []scenario{
+		{"west/cache-litellm", "cache-litellm", false, 1324, 876, 0},
+		{"west/cache-litellm-stream", "cache-litellm-stream", true, 110, 40, 20},
+		{"west/cache-litellm-nested", "cache-litellm-nested", false, 110, 40, 20},
+		{"west/cache-litellm-nested", "cache-litellm-nested", true, 110, 40, 20},
+		{"west/cache-litellm-flat", "cache-litellm-flat", false, 110, 0, 0},
+		{"west/cache-litellm-flat", "cache-litellm-flat", true, 110, 0, 0},
+		{"gpt-api/cache-codex-positive", "cache-codex-positive", false, 110, 40, 60},
+		{"gpt-api/cache-codex-positive", "cache-codex-positive", true, 110, 40, 60},
+		{"gpt-api/cache-codex-zero", "cache-codex-zero", false, 14559, 6912, 0},
+		{"gpt-api/cache-codex-absent", "cache-codex-absent", false, 47, 12, 0},
+	}
+	type usageCase struct {
+		model  string
+		stream bool
+	}
+	remaining := make(map[usageCase]int)
+	var wantRead, wantWrite uint64
+	for _, tc := range tests {
+		status, response := postSmokeChatResponse(t, fixture.baseURL, tc.model, tc.stream)
+		if status != http.StatusOK {
+			t.Fatalf("%s returned %d: %s", tc.model, status, response)
+		}
+		if tc.physical == "cache-litellm-flat" && !strings.Contains(response, `"cache_write_tokens"`) &&
+			!strings.Contains(response, `"cache_creation_input_tokens":20`) {
+			t.Fatalf("fixture's flat cache write never reached CPA: %s", response)
+		}
+		remaining[usageCase{tc.physical, tc.stream}]++
+		wantRead += tc.read
+		wantWrite += tc.write
+	}
+	var page usageRequestPage
+	for deadline := time.Now().Add(10 * time.Second); ; {
+		page = getSmokeManagementJSON[usageRequestPage](t, fixture.baseURL, modelRouterUsageBasePath+"/requests")
+		if page.Total == len(tests) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("usage never arrived: %+v", page)
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	configured := make(map[string]modelPrice)
+	long := 6.0
+	for _, row := range page.Items {
+		configured[row.ProviderModel] = modelPrice{tokenRates: tokenRates{Input: 3, Output: 15, CacheRead: 0.5, CacheCreation: 3.75, CacheCreation1h: &long}}
+	}
+	putSmokeManagementJSON[saveModelPricesRequest, modelPriceBook](t, fixture.baseURL, modelRouterUsageBasePath+"/prices", saveModelPricesRequest{Prices: configured})
+	pricedPage := getSmokeManagementJSON[usageRequestPage](t, fixture.baseURL, modelRouterUsageBasePath+"/requests")
+	for _, row := range pricedPage.Items {
+		want := slices.IndexFunc(tests, func(tc scenario) bool { return tc.physical == row.PhysicalModel })
+		if want == -1 {
+			t.Fatalf("unexpected physical model: %+v", row)
+		}
+		tc := tests[want]
+		if row.Failed || row.TotalTokens != tc.total || row.CacheReadTokens != tc.read || row.EffectiveCacheReadTokens != tc.read ||
+			row.CacheCreationTokens != tc.write || !row.EstimatedCost.Priced ||
+			row.EstimatedCost.CacheReadUSD != float64(tc.read)*0.5/1e6 || row.EstimatedCost.CacheCreationUSD != float64(tc.write)*3.75/1e6 {
+			t.Fatalf("unexpected cache record for %s: %+v cost=%+v", tc.physical, row.storedUsageRecord, row.EstimatedCost)
+		}
+	}
+
+	overview := getSmokeManagementJSON[usageOverview](t, fixture.baseURL, modelRouterUsageBasePath+"/overview")
+	if overview.Summary.EffectiveCacheReadTokens != wantRead || overview.Summary.CacheCreationTokens != wantWrite {
+		t.Fatalf("overview counters: %+v", overview.Summary)
+	}
+	groups := getSmokeManagementJSON[usageGroupPage](t, fixture.baseURL, modelRouterUsageBasePath+"/groups?dimension=provider_model")
+	var groupRead, groupWrite uint64
+	for _, item := range groups.Items {
+		groupRead += item.EffectiveCacheReadTokens
+		groupWrite += item.CacheCreationTokens
+	}
+	if groupRead != wantRead || groupWrite != wantWrite {
+		t.Fatalf("group read=%d write=%d, want %d/%d", groupRead, groupWrite, wantRead, wantWrite)
+	}
+	for _, point := range overview.Series {
+		if point.CacheCreationIncludedTokens != point.CacheCreationTokens || point.CacheReadIncludedTokens != point.EffectiveCacheReadTokens {
+			t.Fatalf("included cache counts from native requests: %+v", point)
+		}
+	}
+
+	logs := fixture.collectedLogs(t)
+	events := smokeModelRouterEvents(t, logs)
+	var accountingOperation string
+	for _, event := range events {
+		switch event.name {
+		case "model_router.usage.record":
+			physical, _ := event.fields["physical_model"].(string)
+			stream, _ := event.fields["stream"].(bool)
+			remaining[usageCase{physical, stream}]--
+			raw, ok := event.fields["callback_tokens"].(map[string]any)
+			recorded, recordedOK := event.fields["recorded_tokens"].(map[string]any)
+			if !ok || !recordedOK || raw["read"] != recorded["read"] || raw["write"] != recorded["write"] ||
+				event.fields["host_request_id"] == "" || event.fields["outcome"] != "recorded" {
+				t.Fatalf("incomplete cache callback evidence: %v", event.fields)
+			}
+		case "model_router.accounting.decisions":
+			data, _ := event.fields["decision_json"].(string)
+			var report struct {
+				Groups []struct {
+					accountingDiagnosticKey
+					accountingDiagnosticTotals
+				} `json:"groups"`
+			}
+			if err := json.Unmarshal([]byte(data), &report); err != nil {
+				t.Fatalf("decode accounting decisions: %v", err)
+			}
+			for _, entry := range report.Groups {
+				if entry.PhysicalModel == "cache-codex-positive" && entry.CacheCreation == 120 &&
+					entry.OtherWrites == 120 && entry.IncludedWrite == 120 && entry.WriteRates.Generic == 3.75 &&
+					entry.WriteRates.Long == 6 && entry.CacheCreationUSD == 120*3.75/1e6 &&
+					entry.WriteDecision == "lifetime_unreported" {
+					accountingOperation, _ = event.fields["operation_id"].(string)
+				}
+			}
+		}
+	}
+	for id, count := range remaining {
+		if count != 0 {
+			t.Fatalf("callback evidence for %+v off by %d", id, count)
+		}
+	}
+	if accountingOperation == "" || !slices.ContainsFunc(events, func(event smokeRouterEvent) bool {
+		return event.name == "model_router.query.complete" && event.fields["operation_id"] == accountingOperation &&
+			event.fields["outcome"] == "complete"
+	}) {
+		t.Fatal("logs did not reconstruct the Codex generic write estimate")
+	}
+	for _, line := range strings.Split(logs, "\n") {
+		if !strings.Contains(line, "model_router.") {
+			continue
+		}
+		for _, secret := range []string{"ROUTING_PRIVATE_RESPONSE", "sk-fixture-west-auth", "sk-fixture-codex-auth", "local-test-key", "local-management-key"} {
+			if strings.Contains(line, secret) {
+				t.Fatal("usage diagnostic exposed a fixture credential or payload")
+			}
+		}
+		if strings.Contains(line, "model_router.usage.record") || strings.Contains(line, "model_router.accounting.decisions") ||
+			strings.Contains(line, "model_router.query.complete") {
+			t.Log(line)
+		}
+	}
 }

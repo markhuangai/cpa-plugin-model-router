@@ -671,8 +671,8 @@ func TestUsageOverviewTracksCacheAccountingModes(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, record := range []storedUsageRecord{
-		{RequestedAt: now, Provider: "openai", ProviderModel: "openai/model", InputTokens: 10, CacheReadTokens: 3},
-		{RequestedAt: now.Add(time.Minute), Provider: "anthropic", ProviderModel: "anthropic/model", InputTokens: 5, CacheReadTokens: 3},
+		{RequestedAt: now, Provider: "openai", ProviderModel: "openai/model", InputTokens: 10, CacheReadTokens: 2, CacheCreationTokens: 3, TotalTokens: 10},
+		{RequestedAt: now.Add(time.Minute), Provider: "anthropic", ProviderModel: "anthropic/model", InputTokens: 5, CacheReadTokens: 1, CacheCreationTokens: 4, TotalTokens: 10},
 	} {
 		if err := store.Record(record); err != nil {
 			t.Fatal(err)
@@ -682,7 +682,12 @@ func TestUsageOverviewTracksCacheAccountingModes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(overview.Series) != 1 || overview.Series[0].CacheReadIncludedTokens != 3 {
+	if len(overview.Series) != 1 {
+		t.Fatalf("cache accounting series = %#v", overview.Series)
+	}
+	point := overview.Series[0]
+	if point.CacheReadIncludedTokens != 2 || point.CacheCreationIncludedTokens != 3 ||
+		point.EffectiveCacheReadTokens != 3 || point.CacheCreationTokens != 7 || point.TotalTokens != 20 {
 		t.Fatalf("cache accounting series = %#v", overview.Series)
 	}
 }
@@ -1536,7 +1541,9 @@ func (store *usageStore) referenceUsageOverview(filter usageFilter, granularity 
 			mode = defaultAccountingMode(record.Provider, record.ExecutorType)
 		}
 		if mode == accountingModeInputIncludesCache {
-			point.CacheReadIncludedTokens += effectiveCacheReadTokens(record)
+			includedRead := min(record.InputTokens, effectiveCacheReadTokens(record))
+			point.CacheReadIncludedTokens += includedRead
+			point.CacheCreationIncludedTokens += min(record.InputTokens-includedRead, record.CacheCreationTokens)
 		}
 		if reasoningIncludedInOutput(record) {
 			point.ReasoningIncludedTokens += record.ReasoningTokens
@@ -1796,4 +1803,74 @@ func (store *usageStore) referenceUsageRecords(filter usageFilter) ([]storedUsag
 		return nil, err
 	}
 	return records, nil
+}
+
+func TestNormalizeCallbackCacheAccounting(t *testing.T) {
+	zero, five, seven, negative, maximum := int64(0), int64(5), int64(7), int64(-1), int64(1<<63-1)
+	for _, tc := range []struct {
+		name, provider, executor string
+		detail                   pluginapi.UsageDetail
+		mode                     string
+		read, write, total       uint64
+	}{
+		{"legacy Claude read", "claude", "", pluginapi.UsageDetail{InputTokens: 5, OutputTokens: 4, CachedTokens: 3}, accountingModeInputExcludesCache, 3, 0, 12},
+		{"creation-only alias", "claude", "", pluginapi.UsageDetail{InputTokens: 5, OutputTokens: 4, CachedTokens: 7, CacheCreationTokens: 7}, accountingModeInputExcludesCache, 0, 7, 16},
+		{"TTL-only callback", "claude", "", pluginapi.UsageDetail{InputTokens: 5, OutputTokens: 4, CachedTokens: 5, CacheCreation5mTokens: &five, CacheCreation1hTokens: &zero}, accountingModeInputExcludesCache, 0, 5, 14},
+		{"TTL-only with host total", "claude", "", pluginapi.UsageDetail{InputTokens: 5, OutputTokens: 4, CacheCreation5mTokens: &five, TotalTokens: 9}, accountingModeInputExcludesCache, 0, 5, 9},
+		{"write TTL overflow", "claude", "", pluginapi.UsageDetail{InputTokens: 5, OutputTokens: 4, CacheCreationTokens: 7, CacheCreation5mTokens: &maximum, CacheCreation1hTokens: &five}, accountingModeInputExcludesCache, 0, 7, 16},
+		{"negative TTL count", "claude", "", pluginapi.UsageDetail{InputTokens: 5, OutputTokens: 4, CacheCreation5mTokens: &negative, CacheCreation1hTokens: &five}, accountingModeInputExcludesCache, 0, 0, 9},
+		{"Copilot Messages", "copilot", "CopilotExecutor", pluginapi.UsageDetail{InputTokens: 6, OutputTokens: 483, ReasoningTokens: 45, CacheReadTokens: 3036, CacheCreationTokens: 8846, TotalTokens: 12371}, accountingModeInputExcludesCache, 3036, 8846, 12371},
+		{"Copilot Chat", "copilot", "CopilotExecutor", pluginapi.UsageDetail{InputTokens: 110, OutputTokens: 20, ReasoningTokens: 5, CacheReadTokens: 20, CacheCreationTokens: 10, TotalTokens: 130}, accountingModeInputIncludesCache, 20, 10, 130},
+		{"Copilot TTL-only ambiguity", "copilot", "CopilotExecutor", pluginapi.UsageDetail{InputTokens: 20, OutputTokens: 10, CacheReadTokens: 5, CacheCreation5mTokens: &seven, TotalTokens: 35}, accountingModeInputIncludesCache, 5, 7, 35},
+		{"Codex read without a write", "codex", "", pluginapi.UsageDetail{InputTokens: 42, OutputTokens: 5, CacheReadTokens: 12, TotalTokens: 47}, accountingModeInputIncludesCache, 12, 0, 47},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := storedRecordFromUsage(pluginapi.UsageRecord{Provider: tc.provider, ExecutorType: tc.executor, Detail: tc.detail}, attributionResult{})
+			if row.AccountingMode != tc.mode || effectiveCacheReadTokens(row) != tc.read || row.CacheCreationTokens != tc.write || row.TotalTokens != tc.total {
+				t.Fatalf("recorded %+v, effective cache read %d", row, effectiveCacheReadTokens(row))
+			}
+			raw, err := json.Marshal(row)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var persisted storedUsageRecord
+			if err := json.Unmarshal(raw, &persisted); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(persisted.CacheCreation5mTokens, tc.detail.CacheCreation5mTokens) ||
+				!reflect.DeepEqual(persisted.CacheCreation1hTokens, tc.detail.CacheCreation1hTokens) {
+				t.Fatalf("cache lifetimes changed on reload: %s", raw)
+			}
+		})
+	}
+}
+
+func TestCacheWriteVisibilitySurvivesStoreReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.db")
+	store, err := openUsageStore(path, 365)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preferences := defaultDashboardPreferences()
+	preferences.HiddenTokenSeries = []string{"reasoning", "cache_creation"}
+	if _, err := store.SavePreferences(preferences); err != nil {
+		_ = store.Close()
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := openUsageStore(path, 365)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	saved, err := reopened.QueryPreferences()
+	if err != nil || !slices.Equal(saved.HiddenTokenSeries, []string{"cache_creation", "reasoning"}) {
+		t.Fatalf("cache series preferences = %v, %v", saved.HiddenTokenSeries, err)
+	}
+	preferences.HiddenTokenSeries = []string{"input", "output", "cache_read", "cache_creation", "reasoning"}
+	if _, err := reopened.SavePreferences(preferences); err == nil {
+		t.Fatal("saved preferences that hide all five token series")
+	}
 }

@@ -78,7 +78,7 @@ func normalizeDashboardPreferences(input dashboardPreferences) (dashboardPrefere
 	if input.HiddenGroupColumns, err = normalizeColumnList(input.HiddenGroupColumns, groupColumnFields); err != nil {
 		return dashboardPreferences{}, fmt.Errorf("hidden_group_columns: %w", err)
 	}
-	if input.HiddenTokenSeries, err = normalizeColumnList(input.HiddenTokenSeries, []string{"input", "output", "cache_read", "reasoning"}); err != nil {
+	if input.HiddenTokenSeries, err = normalizeColumnList(input.HiddenTokenSeries, []string{"input", "output", "cache_read", "cache_creation", "reasoning"}); err != nil {
 		return dashboardPreferences{}, fmt.Errorf("hidden_token_series: %w", err)
 	}
 	return input, nil

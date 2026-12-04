@@ -52,7 +52,7 @@
       </section>
 
       <section class="metric-grid" aria-label="Usage summary">
-        <article class="metric-card"><span class="metric-label">Total tokens</span><strong id="metric-tokens" class="metric-value">—</strong><span id="metric-token-detail" class="metric-detail">Input, output, cache, and reasoning</span></article>
+        <article class="metric-card"><span class="metric-label">Total tokens</span><strong id="metric-tokens" class="metric-value">—</strong><span id="metric-token-detail" class="metric-detail">Input, output, cache reads and writes</span></article>
         <article class="metric-card"><span class="metric-label">Estimated cost</span><strong id="metric-cost" class="metric-value">—</strong><span id="metric-cost-detail" class="metric-detail">USD pricing coverage</span></article>
         <article class="metric-card"><span class="metric-label">Requests</span><strong id="metric-requests" class="metric-value">—</strong><span id="metric-request-detail" class="metric-detail">Success and failure counts</span></article>
         <article class="metric-card"><span class="metric-label">Top router model</span><strong id="metric-router" class="metric-value">—</strong><span id="metric-router-detail" class="metric-detail">By request count</span></article>
@@ -61,12 +61,13 @@
 
       <div class="chart-grid">
         <section class="chart-card">
-          <header><div><h3>Token trend</h3><p>Input, output, cache read, and reasoning by time bucket.</p></div><div class="chart-tools"><button class="secondary" type="button" data-chart="tokens" data-zoom="out" aria-label="Zoom token trend out">−</button><button class="secondary" type="button" data-chart="tokens" data-zoom="reset" aria-label="Reset token trend zoom">1:1</button><button class="secondary" type="button" data-chart="tokens" data-zoom="in" aria-label="Zoom token trend in">+</button></div></header>
+          <header><div><h3>Token trend</h3><p>Cache reads and writes show tokens recorded by CPA. A zero can also mean a count was unavailable.</p></div><div class="chart-tools"><button class="secondary" type="button" data-chart="tokens" data-zoom="out" aria-label="Zoom token trend out">−</button><button class="secondary" type="button" data-chart="tokens" data-zoom="reset" aria-label="Reset token trend zoom">1:1</button><button class="secondary" type="button" data-chart="tokens" data-zoom="in" aria-label="Zoom token trend in">+</button></div></header>
           <canvas id="token-chart" class="chart-canvas" role="img" aria-label="Stacked token usage over time. Focus and use arrow keys to inspect buckets." aria-describedby="chart-tooltip" tabindex="0"></canvas>
           <div id="token-legend" class="chart-legend">
             <button class="legend-toggle" type="button" data-token-series="input" aria-pressed="true"><span class="legend-swatch" data-color="input"></span>Input</button>
             <button class="legend-toggle" type="button" data-token-series="output" aria-pressed="true"><span class="legend-swatch" data-color="output"></span>Output</button>
             <button class="legend-toggle" type="button" data-token-series="cache_read" aria-pressed="true"><span class="legend-swatch" data-color="cache"></span>Cache read</button>
+            <button class="legend-toggle" type="button" data-token-series="cache_creation" aria-pressed="true"><span class="legend-swatch" data-color="cache-write"></span>Cache write</button>
             <button class="legend-toggle" type="button" data-token-series="reasoning" aria-pressed="true"><span class="legend-swatch" data-color="reasoning"></span>Reasoning</button>
           </div>
         </section>
