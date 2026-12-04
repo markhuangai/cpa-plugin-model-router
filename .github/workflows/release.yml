@@ -109,6 +109,7 @@ jobs:
             "model-router_${version}_darwin_amd64.zip"
             "model-router_${version}_darwin_arm64.zip"
             "model-router_${version}_windows_amd64.zip"
+            "model-router_${version}_windows_arm64.zip"
           )
 
           cd release-assets
@@ -122,7 +123,7 @@ jobs:
             esac
           done
           mapfile -t archives < <(find . -maxdepth 1 -type f -name '*.zip' -printf '%f\n' | sort)
-          [[ "${#archives[@]}" -eq 5 ]]
+          [[ "${#archives[@]}" -eq 6 ]]
           sha256sum -c checksums.txt
       - name: Create or update GitHub release
         shell: bash

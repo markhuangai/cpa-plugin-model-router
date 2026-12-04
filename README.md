@@ -375,6 +375,7 @@ model-router_0.4.2_linux_arm64.zip
 model-router_0.4.2_darwin_amd64.zip
 model-router_0.4.2_darwin_arm64.zip
 model-router_0.4.2_windows_amd64.zip
+model-router_0.4.2_windows_arm64.zip
 checksums.txt
 ```
 
@@ -383,7 +384,7 @@ Each zip contains exactly one root-level library named `model-router.so`, `model
 To register the plugin publicly:
 
 1. Push this repository to `https://github.com/markhuangai/cpa-plugin-model-router`.
-2. Create and push a `v<major>.<minor>.<patch>` tag. Confirm the GitHub release contains all five zips plus `checksums.txt`.
+2. Create and push a `v<major>.<minor>.<patch>` tag. Confirm the GitHub release contains all six zips plus `checksums.txt`.
 3. Fork `router-for-me/CLIProxyAPI-Plugins-Store` and add this object to `registry.json`:
 
 ```json
