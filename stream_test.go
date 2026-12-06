@@ -499,6 +499,29 @@ func TestStreamModelRewriterForwardsCommentBetweenEventAndData(t *testing.T) {
 	}
 }
 
+func TestStreamModelRewriterForwardsSplitCommentBeforePendingEvent(t *testing.T) {
+	const header = "event: response.completed\n"
+	const payload = `data: {"type":"response.completed","response":{"model":"physical"}}` + "\n\n"
+	const want = ": keep-alive\n" + header + `data: {"type":"response.completed","response":{"model":"alias"}}` + "\n\n"
+	for _, chunks := range [][]string{
+		{header, ": keep-", "alive\n", payload},
+		{header, ": keep-", "al", "ive\n" + payload},
+		{": keep-", "alive\n" + header + payload},
+	} {
+		rewriter := newStreamModelRewriter("alias")
+		var output strings.Builder
+		for _, chunk := range chunks {
+			output.Write(rewriter.Rewrite([]byte(chunk)))
+		}
+		if output.String() != want {
+			t.Errorf("Rewrite(%q) = %q, want %q", chunks, output.String(), want)
+		}
+		if tail := rewriter.Finish(); len(tail) != 0 {
+			t.Errorf("Finish() = %q", tail)
+		}
+	}
+}
+
 func TestStreamModelRewriterKeepsSplitPayloadStartingWithColon(t *testing.T) {
 	rewriter := newStreamModelRewriter("smart")
 	if first := rewriter.Rewrite([]byte(`data: {"model"`)); first != nil {

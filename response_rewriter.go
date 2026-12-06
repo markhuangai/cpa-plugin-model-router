@@ -27,8 +27,9 @@ func rewriteResponseModel(body []byte, model string) []byte {
 }
 
 type streamModelRewriter struct {
-	model   string
-	pending []byte
+	model       string
+	pending     []byte
+	commentOpen bool
 }
 
 func newStreamModelRewriter(model string) *streamModelRewriter {
@@ -39,8 +40,22 @@ func (rewriter *streamModelRewriter) Rewrite(chunk []byte) []byte {
 	if rewriter == nil || rewriter.model == "" || len(chunk) == 0 {
 		return chunk
 	}
+	if rewriter.commentOpen {
+		// The host can omit newlines between separate SSE fields. Any other
+		// bytes through the next newline still belong to the forwarded comment.
+		rewriter.commentOpen = !startsStreamField(chunk)
+		if rewriter.commentOpen {
+			end := bytes.IndexByte(chunk, '\n') + 1
+			if end == 0 {
+				return chunk
+			}
+			rewriter.commentOpen = false
+			return append(bytes.Clone(chunk[:end]), rewriter.Rewrite(chunk[end:])...)
+		}
+	}
 	if isSSECommentChunk(chunk) {
 		if output := rewriter.forwardSSEComment(chunk); output != nil {
+			rewriter.commentOpen = chunk[len(chunk)-1] != '\n'
 			return output
 		}
 	}
@@ -72,6 +87,7 @@ func (rewriter *streamModelRewriter) Rewrite(chunk []byte) []byte {
 		return nil
 	}
 	if isSSECommentChunk(remainder) {
+		rewriter.commentOpen = remainder[len(remainder)-1] != '\n'
 		return append(rewriteSSELines(complete, rewriter.model), remainder...)
 	}
 	rewriter.pending = append([]byte(nil), remainder...)
@@ -106,11 +122,15 @@ func (rewriter *streamModelRewriter) forwardSSEComment(chunk []byte) []byte {
 }
 
 func (rewriter *streamModelRewriter) Finish() []byte {
-	if rewriter == nil || len(rewriter.pending) == 0 {
+	if rewriter == nil {
 		return nil
 	}
+	rewriter.commentOpen = false
 	pending := rewriter.pending
 	rewriter.pending = nil
+	if len(pending) == 0 {
+		return nil
+	}
 	return rewriteSSELines(pending, rewriter.model)
 }
 
@@ -166,6 +186,15 @@ func sseChunksNeedLineBreak(pending, chunk []byte) bool {
 	}
 	lineStart := bytes.LastIndexByte(pending, '\n') + 1
 	return lineStart < len(pending) && bytes.HasPrefix(pending[lineStart:], []byte("event:"))
+}
+
+func startsStreamField(chunk []byte) bool {
+	for _, prefix := range []string{"event:", "data:", "id:", "retry:", ":"} {
+		if bytes.HasPrefix(chunk, []byte(prefix)) {
+			return true
+		}
+	}
+	return bytes.HasPrefix(bytes.TrimLeft(chunk, " \t"), []byte("{"))
 }
 
 // isSSECommentChunk reports whether every non-empty line of chunk is an SSE
