@@ -39,6 +39,11 @@ func (rewriter *streamModelRewriter) Rewrite(chunk []byte) []byte {
 	if rewriter == nil || rewriter.model == "" || len(chunk) == 0 {
 		return chunk
 	}
+	if isSSECommentChunk(chunk) {
+		if output := rewriter.forwardSSEComment(chunk); output != nil {
+			return output
+		}
+	}
 	if len(rewriter.pending) > 0 {
 		needsLineBreak := sseChunksNeedLineBreak(rewriter.pending, chunk)
 		combined := make([]byte, 0, len(rewriter.pending)+len(chunk)+1)
@@ -66,8 +71,38 @@ func (rewriter *streamModelRewriter) Rewrite(chunk []byte) []byte {
 		rewriter.pending = append([]byte(nil), chunk...)
 		return nil
 	}
+	if isSSECommentChunk(remainder) {
+		return append(rewriteSSELines(complete, rewriter.model), remainder...)
+	}
 	rewriter.pending = append([]byte(nil), remainder...)
 	return rewriteSSELines(complete, rewriter.model)
+}
+
+func (rewriter *streamModelRewriter) forwardSSEComment(chunk []byte) []byte {
+	pending := rewriter.pending
+	if len(pending) == 0 {
+		return chunk
+	}
+
+	// A comment chunk may start with the rest of the previous frame's delimiter.
+	comment := bytes.TrimLeft(chunk, "\r\n")
+	if prefixLen := len(chunk) - len(comment); prefixLen > 0 {
+		pending = append(pending, chunk[:prefixLen]...)
+		if complete, remainder := splitCompleteSSE(pending); len(complete) > 0 {
+			rewriter.pending = nil
+			return append(append(rewriteSSELines(complete, rewriter.model), remainder...), comment...)
+		}
+	}
+	if !pendingEndsLine(pending) {
+		return nil
+	}
+	if payload := lastSSEDataPayload(pending); gjson.ValidBytes(payload) || bytes.Equal(bytes.TrimSpace(payload), []byte("[DONE]")) {
+		rewriter.pending = nil
+		return append(rewriteSSELines(pending, rewriter.model), comment...)
+	}
+	// Keep a pending event header for the data line that follows the comment.
+	rewriter.pending = pending
+	return comment
 }
 
 func (rewriter *streamModelRewriter) Finish() []byte {
@@ -131,6 +166,36 @@ func sseChunksNeedLineBreak(pending, chunk []byte) bool {
 	}
 	lineStart := bytes.LastIndexByte(pending, '\n') + 1
 	return lineStart < len(pending) && bytes.HasPrefix(pending[lineStart:], []byte("event:"))
+}
+
+// isSSECommentChunk reports whether every non-empty line of chunk is an SSE
+// comment, i.e. starts with ':'. Upstreams send such lines, for example
+// ": keep-alive", to keep an idle stream open.
+func isSSECommentChunk(chunk []byte) bool {
+	if start := bytes.TrimLeft(chunk, "\r\n"); len(start) == 0 || start[0] != ':' {
+		return false
+	}
+	for line := range bytes.SplitSeq(chunk, []byte("\n")) {
+		line = bytes.TrimSuffix(line, []byte("\r"))
+		if len(line) == 0 {
+			continue
+		}
+		if line[0] != ':' {
+			return false
+		}
+	}
+	return true
+}
+
+// pendingEndsLine reports whether the held bytes end on an SSE line boundary,
+// so a chunk starting with ':' begins a new line rather than continuing a split
+// data payload such as `data: {"model"` followed by `:"x"}`.
+func pendingEndsLine(pending []byte) bool {
+	if len(pending) == 0 || pending[len(pending)-1] == '\n' {
+		return true
+	}
+	lineStart := bytes.LastIndexByte(pending, '\n') + 1
+	return bytes.HasPrefix(pending[lineStart:], []byte("event:"))
 }
 
 func normalizeGluedSSEEvents(chunk []byte) []byte {
