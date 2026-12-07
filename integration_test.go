@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -23,6 +24,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/net/websocket"
 )
 
 func TestModelRouterWithCLIProxyAPI(t *testing.T) {
@@ -1411,9 +1414,12 @@ func TestModelRouterResponsesSSEFramingWithCLIProxyAPI(t *testing.T) {
 		t.Fatalf("CPA source not found at %s; set CPA_SOURCE: %v", cpaSource, err)
 	}
 
-	var observedModelMu sync.Mutex
-	observedModel := ""
+	const physicalModel = "responses-physical-model"
+	const alias = "responses-router-alias"
+	var upstreamCalls atomic.Int32
+	var sendKeepAlive atomic.Bool
 	provider := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		upstreamCalls.Add(1)
 		if !strings.HasSuffix(request.URL.Path, "/responses") {
 			http.NotFound(response, request)
 			return
@@ -1426,13 +1432,10 @@ func TestModelRouterResponsesSSEFramingWithCLIProxyAPI(t *testing.T) {
 			http.Error(response, err.Error(), http.StatusBadRequest)
 			return
 		}
-		if !body.Stream {
-			http.Error(response, "expected streaming request", http.StatusBadRequest)
+		if !body.Stream || body.Model != physicalModel {
+			http.Error(response, "expected a streaming request for "+physicalModel, http.StatusBadRequest)
 			return
 		}
-		observedModelMu.Lock()
-		observedModel = body.Model
-		observedModelMu.Unlock()
 
 		response.Header().Set("Content-Type", "text/event-stream")
 		flusher, ok := response.(http.Flusher)
@@ -1440,24 +1443,25 @@ func TestModelRouterResponsesSSEFramingWithCLIProxyAPI(t *testing.T) {
 			http.Error(response, "streaming unsupported", http.StatusInternalServerError)
 			return
 		}
-		frames := []struct {
-			event string
-			data  string
-		}{
-			{
-				event: "response.created",
-				data:  fmt.Sprintf(`{"type":"response.created","response":{"id":"resp_1","object":"response","status":"in_progress","model":%q,"output":[]}}`, body.Model),
-			},
-			{
-				event: "response.completed",
-				data:  fmt.Sprintf(`{"type":"response.completed","response":{"id":"resp_1","object":"response","status":"completed","model":%q,"output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`, body.Model),
-			},
+		progress := fmt.Sprintf(`"response":{"id":"resp_1","object":"response","status":"in_progress","model":%q,"output":[]}`, body.Model)
+		const reasoningItem = `{"id":"rs_1","type":"reasoning","summary":[]}`
+		frames := []struct{ event, fields string }{
+			{"response.created", progress},
+			{"response.in_progress", progress},
+			{"response.output_item.added", `"output_index":0,"item":` + reasoningItem},
+			{"response.reasoning_summary_text.delta", `"item_id":"rs_1","output_index":0,"summary_index":0,"delta":"Thinking"`},
+			{"response.output_item.done", `"output_index":0,"item":` + reasoningItem},
+			{"response.completed", fmt.Sprintf(`"response":{"id":"resp_1","object":"response","status":"completed","model":%q,"output":[%s],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`, body.Model, reasoningItem)},
 		}
-		for _, frame := range frames {
+		for index, frame := range frames {
 			_, _ = fmt.Fprintf(response, "event: %s\n", frame.event)
 			flusher.Flush()
-			_, _ = fmt.Fprintf(response, "data: %s\n\n", frame.data)
+			_, _ = fmt.Fprintf(response, "data: {\"type\":%q,\"sequence_number\":%d,%s}\n\n", frame.event, index, frame.fields)
 			flusher.Flush()
+			if frame.event == "response.output_item.added" && sendKeepAlive.Load() {
+				_, _ = io.WriteString(response, ": keep-alive\n\n")
+				flusher.Flush()
+			}
 		}
 	}))
 	defer provider.Close()
@@ -1498,18 +1502,70 @@ codex-api-key:
     base-url: %q
     models:
       - name: responses-physical-model
+        thinking:
+          levels: ["low", "high"]
 `, port, filepath.Join(workDir, "auth"), pluginsDir, provider.URL)
 	if err := os.WriteFile(configPath, []byte(config), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
-	cpa := startSmokeCPA(t, cpaBinary, configPath, baseURL)
-	if !waitForSmokeModel(t, baseURL, "responses-router-alias", 10*time.Second) {
+	cpa := startSmokeCPA(t, cpaBinary, configPath, baseURL, "-local-model")
+	if !waitForSmokeModel(t, baseURL, alias, 10*time.Second) {
 		t.Fatalf("responses-router-alias was not registered\n%s", cpa.logs.String())
 	}
-	requestBody := []byte(`{"model":"responses-router-alias","input":"Reply OK","stream":true}`)
-	request, err := http.NewRequest(http.MethodPost, baseURL+"/v1/responses", bytes.NewReader(requestBody))
+	want := []string{"response.created", "response.in_progress", "response.output_item.added", "response.reasoning_summary_text.delta", "response.output_item.done", "response.completed"}
+	const codexPath = "/backend-api/codex/responses"
+	endpoints := []struct{ transport, path string }{
+		{"SSE", "/v1/responses"},
+		{"SSE", codexPath},
+		{"WebSocket", codexPath},
+	}
+	for _, keepAlive := range []bool{false, true} {
+		sendKeepAlive.Store(keepAlive)
+		for _, model := range []string{physicalModel, alias} {
+			for _, endpoint := range endpoints {
+				t.Run(fmt.Sprintf("%s/%s%s/keepAlive=%t", model, endpoint.transport, endpoint.path, keepAlive), func(t *testing.T) {
+					before := upstreamCalls.Load()
+					fields := fmt.Sprintf(`"model":%q,"input":[{"role":"user","content":"Solve carefully."}],"stream":true,"store":false,"reasoning":{"effort":"high","summary":"auto"},"include":["reasoning.encrypted_content"]`, model)
+					var events []smokeResponseEvent
+					if endpoint.transport == "WebSocket" {
+						events = readSmokeResponsesWebSocket(t, baseURL, endpoint.path, `{"type":"response.create",`+fields+"}")
+					} else {
+						events = readSmokeResponsesSSE(t, baseURL+endpoint.path, "{"+fields+"}")
+					}
+					var types []string
+					for _, event := range events {
+						types = append(types, event.Type)
+						switch event.Type {
+						case "response.created", "response.in_progress", "response.completed":
+							if event.Response.Model != model {
+								t.Errorf("%s model = %q, want %q", event.Type, event.Response.Model, model)
+							}
+						}
+					}
+					if !slices.Equal(types, want) {
+						t.Errorf("event types = %q, want %q", types, want)
+					}
+					if calls := upstreamCalls.Load() - before; calls != 1 {
+						t.Errorf("upstream requests = %d, want 1", calls)
+					}
+				})
+			}
+		}
+	}
+}
+
+type smokeResponseEvent struct {
+	Type     string `json:"type"`
+	Response struct {
+		Model string `json:"model"`
+	} `json:"response"`
+}
+
+func readSmokeResponsesSSE(t *testing.T, endpoint, body string) []smokeResponseEvent {
+	t.Helper()
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, endpoint, strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1525,20 +1581,65 @@ codex-api-key:
 		t.Fatal(err)
 	}
 	if response.StatusCode != http.StatusOK {
-		t.Fatalf("responses stream returned %s: %s\n%s", response.Status, responseBody, cpa.logs.String())
+		t.Fatalf("responses stream returned %s: %s", response.Status, responseBody)
 	}
-	stream := string(responseBody)
-	if !strings.Contains(stream, "event: response.created") || !strings.Contains(stream, "event: response.completed") {
-		t.Fatalf("responses stream lost event frames: %q", stream)
+	var events []smokeResponseEvent
+	stream := strings.ReplaceAll(string(responseBody), "\r\n", "\n")
+	for frame := range strings.SplitSeq(stream, "\n\n") {
+		var name string
+		var data []string
+		for line := range strings.SplitSeq(frame, "\n") {
+			if value, ok := strings.CutPrefix(line, "event:"); ok {
+				name = strings.TrimSpace(value)
+			}
+			if value, ok := strings.CutPrefix(line, "data:"); ok {
+				data = append(data, strings.TrimPrefix(value, " "))
+			}
+		}
+		if len(data) == 0 && name == "" {
+			continue
+		}
+		var event smokeResponseEvent
+		if err := json.Unmarshal([]byte(strings.Join(data, "\n")), &event); err != nil || event.Type != name {
+			t.Fatalf("invalid Responses SSE frame %q (type %q, error %v)", frame, event.Type, err)
+		}
+		events = append(events, event)
 	}
-	if strings.Count(stream, `"model":"responses-router-alias"`) != 2 || strings.Contains(stream, "responses-physical-model") {
-		t.Fatalf("responses stream model was not rewritten: %q", stream)
+	return events
+}
+
+func readSmokeResponsesWebSocket(t *testing.T, baseURL, path, body string) []smokeResponseEvent {
+	t.Helper()
+	config, err := websocket.NewConfig("ws"+strings.TrimPrefix(baseURL, "http")+path, baseURL)
+	if err != nil {
+		t.Fatal(err)
 	}
-	observedModelMu.Lock()
-	upstreamModel := observedModel
-	observedModelMu.Unlock()
-	if upstreamModel != "responses-physical-model" {
-		t.Fatalf("provider model = %q, want responses-physical-model", upstreamModel)
+	config.Header.Set("Authorization", "Bearer local-test-key")
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	conn, err := config.DialContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	deadline, _ := ctx.Deadline()
+	if err := conn.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	if err := websocket.Message.Send(conn, body); err != nil {
+		t.Fatal(err)
+	}
+	var events []smokeResponseEvent
+	for {
+		var event smokeResponseEvent
+		if err := websocket.JSON.Receive(conn, &event); err != nil {
+			t.Fatalf("WebSocket ended after %v: %v", events, err)
+		}
+		events = append(events, event)
+		switch event.Type {
+		case "response.completed", "response.failed", "response.incomplete", "error":
+			return events
+		}
 	}
 }
 
