@@ -23,6 +23,8 @@ import (
 	"time"
 )
 
+const cpaRouterConfigPath = "/v8/management/config/plugins/configs/model-router"
+
 func TestQualifiedRoutingWithCLIProxyAPI(t *testing.T) {
 	fixture := newRoutingFixture(t, qualifiedFixtureRoutes)
 	var catalog struct {
@@ -112,7 +114,7 @@ func TestQualifiedRoutingWithCLIProxyAPI(t *testing.T) {
 	if detail.Outcome != "live" || len(detail.Events) == 0 || detail.Events[0].Event != "dispatch" {
 		t.Fatalf("held dispatch missing from live detail: %#v", detail)
 	}
-	reload, err := http.NewRequest(http.MethodPatch, fixture.baseURL+modelRouterManagementPath+"/config", strings.NewReader(`{"priority":999}`))
+	reload, err := http.NewRequest(http.MethodPatch, fixture.baseURL+cpaRouterConfigPath, strings.NewReader(`{"priority":999}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,7 +252,7 @@ func TestNativeStreamDetachWithCLIProxyAPI(t *testing.T) {
 	}
 	live := waitForActivity(t, fixture.baseURL, "live", "detach-router")
 	t.Logf("CPA started routed stream %s", live.ID)
-	unload, err := http.NewRequest(http.MethodDelete, fixture.baseURL+modelRouterManagementPath, nil)
+	unload, err := http.NewRequest(http.MethodDelete, fixture.baseURL+"/v8/management/plugins/model-router", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -288,7 +290,7 @@ func TestNativeStreamDetachWithCLIProxyAPI(t *testing.T) {
 	if err := os.WriteFile(artifact, library, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	enable, err := http.NewRequest(http.MethodPut, fixture.baseURL+modelRouterManagementPath+"/config",
+	enable, err := http.NewRequest(http.MethodPut, fixture.baseURL+cpaRouterConfigPath,
 		strings.NewReader(`{"enabled":true,"routes":[{"alias":"named","targets":[{"provider":"openai-compatible-west","model":"shared"}]}]}`))
 	if err != nil {
 		t.Fatal(err)
@@ -314,14 +316,42 @@ func TestRoutingDashboardBrowserWithCLIProxyAPI(t *testing.T) {
 		t.Skip("set MODEL_ROUTER_BROWSER_TEST=1 after npm ci to run Chromium against the disposable CPA fixture")
 	}
 	fixture := newRoutingFixture(t, "")
+	const managementKey = "local-management-key"
 	command := exec.Command("npm", "run", "test:e2e")
 	command.Env = append(os.Environ(),
 		"DASHBOARD_URL="+fixture.baseURL+modelRouterDashboardPath,
-		"DASHBOARD_MANAGEMENT_KEY=local-management-key", "DASHBOARD_E2E_ALLOW_MUTATIONS=1")
+		"DASHBOARD_MANAGEMENT_KEY="+managementKey, "DASHBOARD_E2E_ALLOW_MUTATIONS=1")
 	if output, err := command.CombinedOutput(); err != nil {
 		t.Fatalf("browser suite: %v\n%s", err, output)
 	} else {
 		t.Logf("%s", output)
+	}
+	logs := fixture.collectedLogs(t)
+	for _, check := range []struct{ level, status, method, path string }{
+		{"warn", "401", "GET", cpaRouterConfigPath},
+		{"info", "200", "GET", cpaRouterConfigPath},
+		{"info", "200", "POST", modelRouterValidationPath},
+		{"info", "200", "PUT", cpaRouterConfigPath},
+		{"warn", "412", "PATCH", cpaRouterConfigPath},
+		{"info", "200", "PATCH", cpaRouterConfigPath},
+	} {
+		found := false
+		for line := range strings.SplitSeq(logs, "\n") {
+			if !strings.Contains(line, check.path) || !strings.Contains(line, check.method) {
+				continue
+			}
+			if strings.Contains(line, "Authorization") || strings.Contains(line, "legacy-router-example") ||
+				strings.Contains(line, managementKey) {
+				t.Fatal("dashboard access logs exposed private data")
+			}
+			if strings.Contains(line, "["+check.level) && strings.Contains(line, " "+check.status+" |") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("missing CPA access log for %s %s %s %s", check.level, check.status, check.method, check.path)
+		}
+		t.Logf("CPA access log verified: %s %s %s %s", check.level, check.status, check.method, check.path)
 	}
 }
 

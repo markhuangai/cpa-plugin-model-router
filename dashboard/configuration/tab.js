@@ -195,7 +195,79 @@ function normalizeRoute(value,index){
     targets
   };
 }
+let configOperation=0;
+let configETag='';
+let legacyConfig=null;
+
+function readConfiguration(config){
+  const routes=config?.routes,legacy=config?.['model-routes'];
+  const list=routes??legacy??[];
+  if(typeof config?.enabled!=='boolean'||(config.priority!=null&&!Number.isSafeInteger(config.priority))||
+     (routes!=null&&legacy!=null)||!Array.isArray(list)||
+     list.some(route=>typeof route?.alias!=='string'||!route.alias.trim()||
+       !Array.isArray(route.targets??route.models)||!(route.targets??route.models).length)){
+    throw new Error('CPA returned an invalid Model Router configuration. Check the plugin settings and reload.');
+  }
+  return list.map(normalizeRoute);
+}
+
+async function configurationRequest(operation,phase,url,method='GET',body){
+  const start=performance.now();
+  const response={};
+  let missingVersion=false;
+  const fields={operation_id:operation,phase,method,path:url,api:url.split('/')[1],
+    format:body?(legacyConfig?'model-routes':'routes'):'unknown',route_count:body?.routes.length??null,
+    version_available:Boolean(configETag)};
+  function record(level,outcome){
+    const host=/^(?:v?\d+\.\d+\.\d+|dev|unknown)$/i.test(response.version)?response.version:null;
+    console[level]('model_router.config '+JSON.stringify({...fields,host_version:host,
+      status:response.status??null,elapsed_ms:Math.round(performance.now()-start),outcome}));
+  }
+  record('info','start');
+  try{
+    const headers={'Content-Type':'application/json'};
+    if(phase==='save')headers['If-Match']=configETag;
+    const payload=await requestManagementJSON(url,body?{method,headers,body:JSON.stringify(body)}:{},response);
+    let result=payload;
+    if(phase==='load'){
+      const routes=readConfiguration(payload);
+      fields.format=Object.hasOwn(payload,'model-routes')?'model-routes':'routes';
+      fields.route_count=routes.length;
+      result={config:payload,routes};
+    }else if(phase==='catalog'){
+      result=normalizeModelCatalog(payload);
+    }else if(phase==='validate'&&payload?.valid!==true){
+      throw new Error('CPA did not confirm route validation.');
+    }else if(phase==='save'&&payload?.status!=='ok'){
+      throw new Error('CPA did not confirm the save. Reload to check the configuration.');
+    }
+    if(url===CONFIG_API){
+      configETag=/^"[a-f0-9]{64}"$/.test(response.etag)?response.etag:'';
+      fields.version_available=Boolean(configETag);
+      if(!configETag){
+        missingVersion=true;
+        throw new Error('CPA did not return a usable configuration version. Reload before saving again.');
+      }
+    }
+    record('info','success');
+    return result;
+  }catch(error){
+    const status=response.status;
+    const conflict=phase==='save'&&(status===409||status===412);
+    if(conflict||phase==='save'&&status===200)configETag='';
+    const rejected=status===401||(phase==='validate'&&[400,413,422].includes(status));
+    const cause=missingVersion?'missing_version':conflict?'conflict':rejected?'rejected':
+      !status?'request_failed':status>=400?'host_error':'invalid_response';
+    record(rejected||conflict||phase==='catalog'?'warn':'error',cause);
+    if(conflict)throw new Error('CPA configuration changed. Copy your edits, discard and reload, then reapply them.');
+    throw error;
+  }
+}
+
 async function loadConfiguration(){
+  if(state.busy)return;
+  const operation=++configOperation;
+  configETag='';
   setBusy(true);
   setAuthNote('Loading configuration…');
   state.availableModels=[];
@@ -205,20 +277,18 @@ async function loadConfiguration(){
   updateModelStatus();
   try{
     const [configResult,catalogResult]=await Promise.allSettled([
-      requestManagementJSON(CONFIG_API),
-      requestManagementJSON(CATALOG_API)
+      configurationRequest(operation,'load',CONFIG_API),
+      configurationRequest(operation,'catalog',CATALOG_API)
     ]);
     if(configResult.status==='rejected')throw configResult.reason;
-    const config=configResult.value;
-    const source=Array.isArray(config.routes)?config.routes:(Array.isArray(config['model-routes'])?config['model-routes']:[]);
-    state.enabled=config.enabled!==false;
-    state.priority=Number.isInteger(config.priority)?String(config.priority):'0';
-    state.routes=source.map(normalizeRoute);
+    const {config,routes}=configResult.value;
+    legacyConfig=Object.hasOwn(config,'model-routes')?config:null;
+    state.enabled=config.enabled;
+    state.priority=String(config.priority??0);
+    state.routes=routes;
     if(catalogResult.status==='fulfilled'){
-      try{
-        state.availableModels=normalizeModelCatalog(catalogResult.value);
-        state.catalogLoaded=true;
-      }catch(error){state.catalogError=error.message}
+      state.availableModels=catalogResult.value;
+      state.catalogLoaded=true;
     }else state.catalogError=catalogResult.reason.message||'CPA models could not be loaded.';
     enabledEl.checked=state.enabled;
     priorityEl.value=state.priority;
@@ -588,16 +658,24 @@ function validateClient(routes){
 }
 async function saveConfiguration(){
   if(state.busy||!state.dirty)return;
+  if(!configETag){showToast('Copy your edits, discard and reload, then reapply them before saving.','error');return}
   const routes=serializeRoutes();
   const errors=validateClient(routes);
   if(errors.length){showToast(errors[0]+(errors.length>1?' '+(errors.length-1)+' more issue(s).':''),'error');return}
   const submittedSnapshot=configurationSnapshot();
+  const operation=++configOperation;
+  const enabled=state.enabled;
+  const changes={enabled,priority:integerDraftValue(state.priority),routes};
   setBusy(true);
   saveStateEl.textContent='Validating…';
   try{
-    await requestManagementJSON(VALIDATE_API,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:state.enabled,routes})});
+    await configurationRequest(operation,'validate',VALIDATE_API,'POST',{enabled,routes});
     saveStateEl.textContent='Saving…';
-    await requestManagementJSON(CONFIG_API,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:state.enabled,priority:integerDraftValue(state.priority),routes,'model-routes':null})});
+    // V8 PATCH retains null, so removing the legacy key requires replacing this plugin's subtree.
+    const body=legacyConfig?{...legacyConfig,...changes}:changes;
+    delete body['model-routes'];
+    await configurationRequest(operation,'save',CONFIG_API,legacyConfig?'PUT':'PATCH',body);
+    legacyConfig=null;
     captureConfigurationBaseline(submittedSnapshot);
     showToast('Model routes saved and CPA reload requested.','success');
   }catch(error){

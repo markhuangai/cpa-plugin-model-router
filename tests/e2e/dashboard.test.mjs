@@ -4,6 +4,20 @@ import { test } from 'node:test';
 import { chromium } from 'playwright-core';
 
 const defaultChrome = '/usr/bin/google-chrome';
+const configPath = '/v8/management/config/plugins/configs/model-router';
+const validatePath = '/v0/management/plugins/model-router/validate';
+const isManagement = url => /^\/v[08]\/management\//.test(new URL(url).pathname);
+
+function configurationEvents(page) {
+  const events = [];
+  page.on('console', message => {
+    const prefix = 'model_router.config ';
+    if (message.text().startsWith(prefix)) {
+      events.push({ level: message.type(), ...JSON.parse(message.text().slice(prefix.length)) });
+    }
+  });
+  return events;
+}
 
 function dashboardEnvironment() {
   const dashboardUrl = process.env.DASHBOARD_URL;
@@ -51,9 +65,9 @@ async function waitForUsageReady(page) {
 
 async function recordDashboardUsage(page, baseUrl, managementKey, routerModel, providerModels) {
   const managementHeaders = { Authorization: 'Bearer ' + managementKey };
-  const keys = await page.request.get(baseUrl + '/v0/management/api-keys', { headers: managementHeaders });
+  const keys = await page.request.get(baseUrl + '/v8/management/config/access/api-keys', { headers: managementHeaders });
   assert.ok(keys.ok(), 'the disposable CPA should expose a client key');
-  const [key] = (await keys.json())['api-keys'];
+  const [key] = await keys.json();
   assert.ok(key, 'the disposable CPA needs a client key');
   const headers = { Authorization: 'Bearer ' + key };
   let registered = false;
@@ -125,9 +139,10 @@ test('dashboard reuses CPAMC credentials and preserves manual recovery', { timeo
         const page = await context.newPage();
         const pageErrors = [];
         const managementRequests = [];
+        const events = configurationEvents(page);
         page.on('pageerror', (error) => pageErrors.push(error.message));
         page.on('request', (request) => {
-          if (new URL(request.url()).pathname.startsWith('/v0/management/')) managementRequests.push(request);
+          if (isManagement(request.url())) managementRequests.push(request);
         });
         await page.goto(dashboardUrl, { waitUntil: 'domcontentloaded' });
         if (scenario.fallback) {
@@ -154,6 +169,13 @@ test('dashboard reuses CPAMC credentials and preserves manual recovery', { timeo
           assert.ok(managementRequests.every((request) => request.headers().authorization === `Bearer ${managementKey}`));
         }
         assert.ok(managementRequests.every(request => !new URL(request.url()).pathname.endsWith('/api-keys')));
+        const loads = events.filter(event => event.phase === 'load' && event.outcome !== 'start');
+        assert.ok(managementRequests.filter(request => new URL(request.url()).pathname === configPath).every(request => request.method() === 'GET'));
+        assert.ok(managementRequests.some(request => new URL(request.url()).pathname === configPath));
+        assert.ok(managementRequests.some(request => new URL(request.url()).pathname === '/v0/management/plugins/model-router/catalog'));
+        assert.deepEqual(loads.map(event => [event.level, event.status]), scenario.rejected
+          ? [['warning', 401], ['info', 200]] : [['info', 200]]);
+        assert.ok(!JSON.stringify(events).includes(managementKey));
         const hostStorage = await page.evaluate(() => [localStorage, sessionStorage].map((storage) =>
           Object.fromEntries(['cli-proxy-auth', 'managementKey'].map((key) => [key, storage.getItem(key)]))));
         assert.deepEqual(hostStorage, [local, session].map((storage) =>
@@ -181,7 +203,7 @@ test('dashboard tabs retain their browser interactions after source assembly', {
   const failedApiResponses = [];
   page.on('pageerror', (error) => pageErrors.push(error.message));
   page.on('response', (response) => {
-    if (response.url().includes('/v0/management/') && response.status() >= 400) {
+    if (isManagement(response.url()) && response.status() >= 400) {
       failedApiResponses.push(`${response.status()} ${new URL(response.url()).pathname}`);
     }
   });
@@ -433,7 +455,7 @@ test('dashboard tabs retain their browser interactions after source assembly', {
     const parent = page.locator('.route-card').last();
     await parent.locator('input[data-field="alias"]').fill('browser-parent');
     await parent.locator('select[data-target-field="model"]').selectOption(JSON.stringify({ group: 'browser-child' }));
-    const saveNested = page.waitForResponse(response => response.url().endsWith('/model-router/config') &&
+    const saveNested = page.waitForResponse(response => new URL(response.url()).pathname === configPath &&
       response.request().method() === 'PATCH' && response.ok());
     await page.locator('#save').click();
     await saveNested;
@@ -467,6 +489,122 @@ test('dashboard tabs retain their browser interactions after source assembly', {
     }
     assert.deepEqual(pageErrors, [], 'dashboard should not raise browser runtime errors');
     assert.deepEqual(failedApiResponses, [], 'dashboard management requests should succeed');
+  } finally {
+    await browser.close();
+  }
+});
+
+test('legacy config converts once and a stale dashboard cannot overwrite a concurrent edit', async () => {
+  const { dashboardUrl, managementKey, executablePath } = dashboardEnvironment();
+  const url = new URL(dashboardUrl);
+  assert.equal(url.pathname, '/v0/resource/plugins/model-router/config');
+  const configUrl = url.origin + configPath;
+  const headers = { Authorization: 'Bearer ' + managementKey };
+  const browser = await chromium.launch({ executablePath, headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox'] });
+  try {
+    const page = await browser.newPage();
+    const preserved = { store: { source: 'fixture' }, fallback: { no_fallback_on_status: [429] }, retention_days: 30 };
+    const alias = 'legacy-router-example';
+    const legacy = { ...preserved, enabled: true, 'model-routes': [{ alias, models: ['east/shared'] }] };
+    const initial = await page.request.get(configUrl, { headers });
+    assert.equal(initial.status(), 200);
+    const seed = await page.request.put(configUrl, {
+      headers: { ...headers, 'If-Match': initial.headers().etag }, data: legacy,
+    });
+    assert.equal(seed.status(), 200);
+    const events = configurationEvents(page);
+    const requests = [];
+    page.on('request', request => {
+      if (isManagement(request.url())) requests.push(request);
+    });
+    await page.goto(dashboardUrl);
+    await page.locator('#management-key').fill(managementKey);
+    await page.locator('#connect').click();
+    await page.locator('#model-status[data-tone="ready"]').waitFor();
+    assert.deepEqual(await routeAliases(page), [alias]);
+    assert.ok(requests.every(request => request.method() === 'GET'));
+
+    const priority = page.locator('#plugin-priority');
+    async function save(value, method, etag, expectedStatus = 200) {
+      await priority.fill(String(value));
+      const start = requests.length;
+      const write = page.waitForResponse(response => response.url() === configUrl && response.request().method() === method);
+      await page.locator('#save').click();
+      const result = await write;
+      assert.equal(result.status(), expectedStatus);
+      await page.waitForFunction(text => document.querySelector('#save-state').textContent === text,
+        expectedStatus === 200 ? 'Saved in CPA' : 'Save failed');
+      const sent = requests.slice(start);
+      assert.deepEqual(sent.map(request => [request.method(), new URL(request.url()).pathname]),
+        [['POST', validatePath], [method, configPath]]);
+      assert.ok(sent[1].headers()['if-match'] === etag && Boolean(etag));
+      const body = sent[1].postDataJSON();
+      assert.deepEqual(sent[0].postDataJSON(), { enabled: body.enabled, routes: body.routes });
+      assert.equal(body.priority, value);
+      assert.equal(body.routes[0].alias, alias);
+      if (method === 'PATCH') assert.deepEqual(Object.keys(body).sort(), ['enabled', 'priority', 'routes']);
+      return result.headers().etag;
+    }
+
+    const convertedTag = await save(10, 'PUT', seed.headers().etag);
+    const nextTag = await save(11, 'PATCH', convertedTag);
+    const current = await (await page.request.get(configUrl, { headers })).json();
+    assert.equal(Object.hasOwn(current, 'model-routes'), false);
+    assert.equal(current.routes[0].alias, alias);
+    for (const [key, value] of Object.entries(preserved)) assert.deepEqual(current[key], value);
+
+    const competing = await page.request.patch(configUrl, {
+      headers: { ...headers, 'If-Match': nextTag }, data: { retention_days: 31 },
+    });
+    assert.equal(competing.status(), 200);
+    await save(12, 'PATCH', nextTag, 412);
+    assert.match(await page.locator('#toast').innerText(), /reload.*reapply/);
+    assert.equal(await priority.inputValue(), '12');
+    assert.equal(await page.locator('#save-state').getAttribute('data-dirty'), 'true');
+    assert.deepEqual(await (await page.request.get(configUrl, { headers })).json(), { ...current, retention_days: 31 });
+
+    page.once('dialog', dialog => dialog.accept());
+    await page.locator('#reload').click();
+    await page.waitForFunction(() => document.querySelector('#save-state').dataset.dirty === 'false');
+    assert.equal(await priority.inputValue(), '11');
+    await save(12, 'PATCH', competing.headers().etag);
+    const saved = await (await page.request.get(configUrl, { headers })).json();
+    assert.deepEqual(saved, { ...current, priority: 12, retention_days: 31 });
+    assert.ok(requests.every(request => !new URL(request.url()).pathname.endsWith('/api-keys')));
+    const writes = events.filter(event => event.phase === 'save' && event.outcome !== 'start');
+    assert.deepEqual(writes.map(event => [event.level, event.status, event.outcome]), [
+      ['info', 200, 'success'], ['info', 200, 'success'], ['warning', 412, 'conflict'], ['info', 200, 'success'],
+    ]);
+    for (const write of writes) {
+      const operation = events.filter(event => event.operation_id === write.operation_id);
+      assert.deepEqual(operation.map(event => [event.phase, event.outcome]), [
+        ['validate', 'start'], ['validate', 'success'], ['save', 'start'], ['save', write.outcome],
+      ]);
+      assert.equal(write.path, configPath);
+      assert.equal(write.route_count, 1);
+      assert.ok(write.elapsed_ms >= 0 && write.version_available);
+    }
+    for (const value of [managementKey, alias, convertedTag.slice(1, -1), 'Authorization', 'If-Match']) {
+      assert.ok(!JSON.stringify(events).includes(value), 'configuration diagnostics leaked a private value');
+    }
+
+    // Exercise the dashboard behind a proxy that strips the real host's ETag.
+    await priority.fill('13');
+    await page.route(configUrl, async route => {
+      const response = await route.fetch();
+      const forwarded = response.headers();
+      delete forwarded.etag;
+      await route.fulfill({ response, headers: forwarded });
+    }, { times: 1 });
+    const beforeReload = requests.length;
+    page.once('dialog', dialog => dialog.accept());
+    await page.locator('#reload').click();
+    await page.locator('#toast').filter({ hasText: 'usable configuration version' }).waitFor();
+    assert.ok(events.some(event => event.level === 'error' && event.phase === 'load' && event.outcome === 'missing_version'));
+    assert.equal(await priority.inputValue(), '13');
+    await page.locator('#save').click();
+    await page.locator('#toast').filter({ hasText: 'before saving.' }).waitFor();
+    assert.ok(requests.slice(beforeReload).every(request => request.method() === 'GET'));
   } finally {
     await browser.close();
   }

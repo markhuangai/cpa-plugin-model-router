@@ -91,7 +91,7 @@ func TestModelRouterManagementDashboardReusesCPAMCSessionAndTheme(t *testing.T) 
 	page := string(response.Body)
 	for _, required := range []string{
 		"<title>Model Router</title>",
-		"/v0/management/plugins/model-router/config",
+		"/v8/management/config/plugins/configs/model-router",
 		"/v0/management/plugins/model-router/validate",
 		"/v0/management/plugins/model-router/catalog",
 		"/v0/management/plugins/model-router/activity",
@@ -211,7 +211,7 @@ func TestModelRouterManagementDashboardReusesCPAMCSessionAndTheme(t *testing.T) 
 			t.Fatalf("dashboard missing async pricing guard %q", required)
 		}
 	}
-	for _, forbidden := range []string{"http://", "https://", "/v0/management/api-keys", "/v1/models", "innerHTML", "<input type=\"text\" data-target-field=\"model\"", "setDirty(true)", "{label:'CPA-managed'", "{label:'Provider families'"} {
+	for _, forbidden := range []string{"http://", "https://", "/v0/management/plugins/model-router/config", "/v0/management/api-keys", "/v8/management/config/access/api-keys", "/v1/models", "innerHTML", "<input type=\"text\" data-target-field=\"model\"", "setDirty(true)", "{label:'CPA-managed'", "{label:'Provider families'"} {
 		if strings.Contains(page, forbidden) {
 			t.Fatalf("dashboard contains forbidden text %q", forbidden)
 		}

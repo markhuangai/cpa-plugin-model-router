@@ -105,7 +105,13 @@ The **Model Router** management page has Configuration, Usage tracking, and Rout
 
 The fixed **Save changes** and **Discard and reload** dock slides into view only while the current draft differs from the last configuration loaded or saved through CPA. Reverting every edit hides it again; invalid numeric drafts keep it visible so validation feedback and discard remain available. The dock reserves enough page space to avoid covering the final route and moves notifications above itself.
 
-**Save changes** checks duplicate aliases, dangling or cyclic group references, empty pools, duplicate targets, and cooldown values with the plugin's Go configuration parser before applying a shallow patch through CPA. The patch updates `enabled`, `priority`, and `routes` without replacing plugin-store metadata or unrelated config fields. The same page is available directly at:
+**Save changes** checks duplicate aliases, dangling or cyclic group references, empty pools, duplicate targets, and cooldown values with the plugin's Go parser. The dashboard then sends CPA a v8 PATCH for just `enabled`, `priority`, and `routes`. Loading the page never changes the configuration.
+
+On the first save of a legacy `model-routes` configuration, the dashboard uses a single PUT for the Model Router section. It copies other settings, including store metadata, and replaces `model-routes` with `routes`. V8 PATCH retains null values, so sending null would leave the old key in place. This one-time replacement can remove YAML comments inside the plugin section. CPA can also normalize older configuration files to its latest layout on a successful v8 write.
+
+The dashboard sends the last configuration ETag in `If-Match`. Any change to the CPA file can invalidate it. If CPA returns 409 or 412, copy your unsaved edits, choose **Discard and reload**, and reapply them. The dashboard keeps your draft and never retries automatically. If a proxy strips the ETag, restore the header and reload before saving.
+
+The same page is available directly at:
 
 ```text
 /v0/resource/plugins/model-router/config
@@ -209,14 +215,28 @@ plugins:
 
 For staged migration, the plugin accepts `model-routes` instead of `routes` and `cooldown-seconds` instead of `cooldown_seconds` inside its config. Do not provide both forms of either field; registration fails rather than choosing one silently.
 
-The fork-specific `/v0/management/model-routes` endpoints are not part of this plugin. The configuration page uses CPA's generic plugin endpoints, which remain available for automation:
+The fork-specific `/v0/management/model-routes` endpoints are not part of this plugin. [CPA plans to retire built-in v0 management routes on January 1, 2027 at 00:00 UTC](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.27/README.md#L6). Use the following built-in paths for automation. The enabled field takes a bare JSON boolean.
 
 ```text
-GET   /v0/management/plugins/model-router/config
-PUT   /v0/management/plugins/model-router/config
-PATCH /v0/management/plugins/model-router/config
-PATCH /v0/management/plugins/model-router/enabled
+GET   /v8/management/config/plugins/configs/model-router
+PUT   /v8/management/config/plugins/configs/model-router
+PATCH /v8/management/config/plugins/configs/model-router
+PUT   /v8/management/config/plugins/configs/model-router/enabled
 ```
+
+Model Router still serves validation, catalog, activity and usage under `/v0/management/plugins/model-router`. The dashboard resource stays at `/v0/resource/plugins/model-router/config`.
+
+### Diagnosing dashboard configuration requests
+
+In the browser console enable **Preserve log**, include INFO and above, and filter for `model_router.config` and the page-local `operation_id`. Each request logs its phase, method, path, API version, available host version, route format and count when known, version availability, status and elapsed time. A start without an outcome identifies the pending request. Check connectivity to that path. The console omits payloads, route names, credentials, headers, ETags and raw errors.
+
+With the [100 MB CPA logging profile](docs/usage-tracking.md#native-unload-and-accounting-diagnostics), match the browser events to access logs by time, method, path and status. CPA does not assign unique management request IDs.
+
+```bash
+rg '/v8/management/config/plugins/configs/model-router|/v0/management/plugins/model-router/validate' logs/main.log
+```
+
+A WARN 401 on GET indicates a rejected session. Reconnect and look for INFO 200. Successful validation followed by WARN 412 means another write changed the file. Reload and reapply your edits. For browser ERROR events, inspect the failing phase and host status. For 404, check the CPA version, configuration path and enabled plugin entry. For `missing_version`, check that your proxy forwards the ETag.
 
 ## Automated code review
 
@@ -342,7 +362,7 @@ curl -fsS http://127.0.0.1:8317/v1/models \
 6. If the Management API is enabled, verify plugin registration:
 
 ```bash
-curl -fsS http://127.0.0.1:8317/v0/management/plugins \
+curl -fsS http://127.0.0.1:8317/v8/management/plugins \
   -H "Authorization: Bearer $MANAGEMENT_PASSWORD" \
   | jq '.plugins[] | select(.id == "model-router")'
 ```
@@ -404,7 +424,7 @@ To register the plugin publicly:
 
 Do not add a `version` field unless the store maintainers request it. CPA discovers the latest version from the repository's newest published `v*` release.
 
-After the registry PR is merged, install through the CPA management UI or `POST /v0/management/plugin-store/model-router/install`, then configure routes from the plugin's **Model Router** page or the generic config API.
+After the registry PR is merged, install through the CPA management UI or `POST /v8/management/plugins/store/model-router/install`, then configure routes from the plugin's **Model Router** page or the generic config API.
 
 ## License
 

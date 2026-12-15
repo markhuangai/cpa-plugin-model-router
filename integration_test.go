@@ -893,7 +893,7 @@ openai-compatibility:
 					time.Sleep(20 * time.Millisecond)
 				}
 			}
-			request, err := http.NewRequest(http.MethodDelete, baseURL+"/v0/management/plugins/model-router", nil)
+			request, err := http.NewRequest(http.MethodDelete, baseURL+"/v8/management/plugins/model-router", nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -992,7 +992,7 @@ openai-compatibility:
 					ID         string `json:"id"`
 					Registered bool   `json:"registered"`
 				} `json:"plugins"`
-			}](t, baseURL, "/v0/management/plugins")
+			}](t, baseURL, "/v8/management/plugins")
 			for _, plugin := range plugins.Plugins {
 				if plugin.ID == pluginID && plugin.Registered {
 					t.Fatal("unload left the native plugin registered")
@@ -1646,7 +1646,7 @@ func readSmokeResponsesWebSocket(t *testing.T, baseURL, path, body string) []smo
 func verifyModelRouterManagementUI(t *testing.T, baseURL string, logs *smokeSyncBuffer) {
 	t.Helper()
 	client := &http.Client{Timeout: 5 * time.Second}
-	request, err := http.NewRequest(http.MethodGet, baseURL+"/v0/management/plugins", nil)
+	request, err := http.NewRequest(http.MethodGet, baseURL+"/v8/management/plugins", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1704,7 +1704,7 @@ func verifyModelRouterManagementUI(t *testing.T, baseURL string, logs *smokeSync
 		}
 	}
 
-	apiKeysRequest, err := http.NewRequest(http.MethodGet, baseURL+"/v0/management/api-keys", nil)
+	apiKeysRequest, err := http.NewRequest(http.MethodGet, baseURL+"/v8/management/config/access/api-keys", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1713,23 +1713,21 @@ func verifyModelRouterManagementUI(t *testing.T, baseURL string, logs *smokeSync
 	if err != nil {
 		t.Fatalf("get CPA API keys: %v\n%s", err, logs.String())
 	}
-	var apiKeys struct {
-		Keys []string `json:"api-keys"`
-	}
+	var apiKeys []string
 	if err := json.NewDecoder(apiKeysResponse.Body).Decode(&apiKeys); err != nil {
 		apiKeysResponse.Body.Close()
 		t.Fatalf("decode CPA API keys: %v", err)
 	}
 	apiKeysResponse.Body.Close()
-	if apiKeysResponse.StatusCode != http.StatusOK || len(apiKeys.Keys) == 0 || apiKeys.Keys[0] != "local-test-key" {
-		t.Fatalf("CPA API keys status=%s keys=%#v", apiKeysResponse.Status, apiKeys.Keys)
+	if apiKeysResponse.StatusCode != http.StatusOK || len(apiKeys) == 0 || apiKeys[0] != "local-test-key" {
+		t.Fatalf("CPA API keys status=%s count=%d", apiKeysResponse.Status, len(apiKeys))
 	}
 
 	modelsRequest, err := http.NewRequest(http.MethodGet, baseURL+"/v1/models", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	modelsRequest.Header.Set("Authorization", "Bearer "+apiKeys.Keys[0])
+	modelsRequest.Header.Set("Authorization", "Bearer "+apiKeys[0])
 	modelsResponse, err := client.Do(modelsRequest)
 	if err != nil {
 		t.Fatalf("get CPA models: %v\n%s", err, logs.String())
