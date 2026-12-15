@@ -1,5 +1,5 @@
 'use strict';
-const CONFIG_API='/v0/management/plugins/model-router/config';
+const CONFIG_API='/v8/management/config/plugins/configs/model-router';
 const VALIDATE_API='/v0/management/plugins/model-router/validate';
 const CATALOG_API='/v0/management/plugins/model-router/catalog';
 const ACTIVITY_API='/v0/management/plugins/model-router/activity';
@@ -230,23 +230,28 @@ function setAuthNote(message,tone='info'){
   authNoteEl.textContent=message;
   authNoteEl.dataset.tone=tone;
 }
-async function requestCPAJSON(url,key,options={},rejectKey=false){
+async function requestCPAJSON(url,key,options={},rejectKey=false,metadata){
   const headers=Object.assign({Accept:'application/json'},options.headers||{});
   if(key)headers.Authorization='Bearer '+key;
   const response=await fetch(url,Object.assign({},options,{headers}));
+  if(metadata){
+    metadata.status=response.status;
+    metadata.version=response.headers.get('X-CPA-Version');
+    metadata.etag=response.headers.get('ETag');
+  }
   const text=await response.text();
   let payload={};
   if(text){try{payload=JSON.parse(text)}catch(_error){payload={message:text}}}
   if(!response.ok){
     if(rejectKey&&response.status===401)rejectManagementKey(key);
-    const error=new Error(payload.message||payload.error||('CPA returned HTTP '+response.status));
+    const error=new Error(payload?.message||payload?.error||('CPA returned HTTP '+response.status));
     error.status=response.status;
     throw error;
   }
   return payload;
 }
-async function requestManagementJSON(url,options={}){
+async function requestManagementJSON(url,options={},metadata){
   const key=managementKey();
   if(!key)throw new Error('Enter the CPA management key.');
-  return requestCPAJSON(url,key,options,true);
+  return requestCPAJSON(url,key,options,true,metadata);
 }
