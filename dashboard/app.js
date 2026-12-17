@@ -25,5 +25,4 @@ window.addEventListener('resize',()=>{updateConfigurationActionsClearance();wind
 document.addEventListener('keydown',event=>{
   if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='s'&&!workspaceEl.hidden&&!configurationPanelEl.hidden){event.preventDefault();if(state.dirty)saveConfiguration()}
 });
-if(managementKey())loadConfiguration();
-else showFallbackKeyInput('CPAMC has no saved management key. Enter it for this browser session.');
+initializeManagementTransport();

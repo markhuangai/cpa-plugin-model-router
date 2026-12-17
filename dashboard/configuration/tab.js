@@ -195,8 +195,7 @@ function normalizeRoute(value,index){
     targets
   };
 }
-let configOperation=0;
-let configETag='';
+let configETag='',configEpoch=null;
 let legacyConfig=null;
 
 function readConfiguration(config){
@@ -211,23 +210,20 @@ function readConfiguration(config){
   return list.map(normalizeRoute);
 }
 
-async function configurationRequest(operation,phase,url,method='GET',body){
-  const start=performance.now();
-  const response={};
+async function configurationRequest(operation,phase,url,method='GET',body,guard){
+  const response={operation_id:operation,phase,guard};
   let missingVersion=false;
-  const fields={operation_id:operation,phase,method,path:url,api:url.split('/')[1],
+  const fields={...traceFields(),operation_id:operation,phase,method,path:url,
+    api:pinnedManagementContext?.mode==='bridge'?'v8':url.split('/')[1],
     format:body?(legacyConfig?'model-routes':'routes'):'unknown',route_count:body?.routes.length??null,
     version_available:Boolean(configETag)};
-  function record(level,outcome){
-    const host=/^(?:v?\d+\.\d+\.\d+|dev|unknown)$/i.test(response.version)?response.version:null;
-    console[level]('model_router.config '+JSON.stringify({...fields,host_version:host,
-      status:response.status??null,elapsed_ms:Math.round(performance.now()-start),outcome}));
-  }
+  const record=requestTrace('model_router.config',fields);
   record('info','start');
   try{
     const headers={'Content-Type':'application/json'};
     if(phase==='save')headers['If-Match']=configETag;
     const payload=await requestManagementJSON(url,body?{method,headers,body:JSON.stringify(body)}:{},response);
+    Object.assign(fields,response.transport,{host_version:safeHostVersion(response.version),status:response.status??null});
     let result=payload;
     if(phase==='load'){
       const routes=readConfiguration(payload);
@@ -236,29 +232,38 @@ async function configurationRequest(operation,phase,url,method='GET',body){
       result={config:payload,routes};
     }else if(phase==='catalog'){
       result=normalizeModelCatalog(payload);
-    }else if(phase==='validate'&&payload?.valid!==true){
-      throw new Error('CPA did not confirm route validation.');
+    }else if(phase==='validate'){
+      if(payload?.valid!==true)throw new Error('CPA did not confirm route validation.');
+      result={epoch:response.epoch,discovery_id:response.discovery_id};
     }else if(phase==='save'&&payload?.status!=='ok'){
       throw new Error('CPA did not confirm the save. Reload to check the configuration.');
     }
     if(url===CONFIG_API){
-      configETag=/^"[a-f0-9]{64}"$/.test(response.etag)?response.etag:'';
+      configETag=strongConfigurationVersion(response.etag)?response.etag:'';
+      configEpoch=response.epoch??null;
       fields.version_available=Boolean(configETag);
       if(!configETag){
         missingVersion=true;
-        throw new Error('CPA did not return a usable configuration version. Reload before saving again.');
+        throw new Error('CPA did not return a usable configuration version. Check ETag forwarding and reload before saving again.');
       }
     }
     record('info','success');
     return result;
   }catch(error){
-    const status=response.status;
+    const status=response.status??error.status;
+    Object.assign(fields,response.transport,{status:status??null,host_version:safeHostVersion(response.version)});
     const conflict=phase==='save'&&(status===409||status===412);
-    if(conflict||phase==='save'&&status===200)configETag='';
+    if(conflict||phase==='save'&&(status===200||error.bridgeCause==='config_unavailable'))configETag='';
     const rejected=status===401||(phase==='validate'&&[400,413,422].includes(status));
     const cause=missingVersion?'missing_version':conflict?'conflict':rejected?'rejected':
       !status?'request_failed':status>=400?'host_error':'invalid_response';
-    record(rejected||conflict||phase==='catalog'?'warn':'error',cause);
+    if(error.logged)record('info','not_completed',error.bridgeCause);
+    else record(rejected||conflict||phase==='catalog'?'warn':'error',cause,cause);
+    if(pinnedManagementContext?.mode==='bridge'&&!error.logged&&url===CONFIG_API&&!conflict){
+      error.persistent=true;
+      if(!missingVersion&&phase==='load')error.message=configBridgeMessage;
+      showBridgeError(error);
+    }
     if(conflict)throw new Error('CPA configuration changed. Copy your edits, discard and reload, then reapply them.');
     throw error;
   }
@@ -266,7 +271,7 @@ async function configurationRequest(operation,phase,url,method='GET',body){
 
 async function loadConfiguration(){
   if(state.busy)return;
-  const operation=++configOperation;
+  const operation=++operationSequence;
   configETag='';
   setBusy(true);
   setAuthNote('Loading configuration…');
@@ -280,7 +285,15 @@ async function loadConfiguration(){
       configurationRequest(operation,'load',CONFIG_API),
       configurationRequest(operation,'catalog',CATALOG_API)
     ]);
+    const failures=[configResult,catalogResult].filter(result=>result.status==='rejected').map(result=>result.reason);
+    const gateError=failures.find(error=>error.persistent);
+    if(gateError)throw gateError;
     if(configResult.status==='rejected')throw configResult.reason;
+    if(catalogResult.status==='rejected'&&catalogResult.reason.bridgeCause==='session_changed')throw catalogResult.reason;
+    const context=currentManagementContext(operation);
+    if(context.mode==='bridge'&&activeBridgeAuth(context)?.epoch!==configEpoch){
+      throw bridgeError('session_changed','The CPAMP Manager session changed. Reconnect and reload the configuration.',null,true);
+    }
     const {config,routes}=configResult.value;
     legacyConfig=Object.hasOwn(config,'model-routes')?config:null;
     state.enabled=config.enabled;
@@ -297,11 +310,13 @@ async function loadConfiguration(){
     workspaceEl.hidden=false;
     captureConfigurationBaseline();
     hideFallbackKeyInput();
-    setAuthNote('Connected with the CPAMC session.');
+    setAuthNote(context.mode==='bridge'?'Connected with the CPAMP Manager session.':'Connected with the CPAMC session.');
     if(state.catalogError)showToast('Configuration loaded, but CPA models are unavailable. '+state.catalogError,'error');
   }catch(error){
+    configETag='';configEpoch=null;
     refreshDirty();
-    setAuthNote(error.message,'error');
+    if(pinnedManagementContext?.mode!=='direct')showBridgeError(error);
+    else setAuthNote(error.message,'error');
     showToast(error.message,'error');
   }finally{setBusy(false)}
 }
@@ -663,18 +678,19 @@ async function saveConfiguration(){
   const errors=validateClient(routes);
   if(errors.length){showToast(errors[0]+(errors.length>1?' '+(errors.length-1)+' more issue(s).':''),'error');return}
   const submittedSnapshot=configurationSnapshot();
-  const operation=++configOperation;
+  const operation=++operationSequence;
   const enabled=state.enabled;
   const changes={enabled,priority:integerDraftValue(state.priority),routes};
   setBusy(true);
   saveStateEl.textContent='Validating…';
   try{
-    await configurationRequest(operation,'validate',VALIDATE_API,'POST',{enabled,routes});
+    const guard=await configurationRequest(operation,'validate',VALIDATE_API,'POST',{enabled,routes},
+      configEpoch===null?undefined:{epoch:configEpoch});
     saveStateEl.textContent='Saving…';
     // V8 PATCH retains null, so removing the legacy key requires replacing this plugin's subtree.
     const body=legacyConfig?{...legacyConfig,...changes}:changes;
     delete body['model-routes'];
-    await configurationRequest(operation,'save',CONFIG_API,legacyConfig?'PUT':'PATCH',body);
+    await configurationRequest(operation,'save',CONFIG_API,legacyConfig?'PUT':'PATCH',body,guard);
     legacyConfig=null;
     captureConfigurationBaseline(submittedSnapshot);
     showToast('Model routes saved and CPA reload requested.','success');
@@ -686,8 +702,8 @@ async function saveConfiguration(){
 }
 
 function initializeConfigurationEvents() {
-  connectEl.addEventListener('click',loadConfiguration);
-  keyEl.addEventListener('keydown',event=>{if(event.key==='Enter')loadConfiguration()});
+  connectEl.addEventListener('click',connectManagement);
+  keyEl.addEventListener('keydown',event=>{if(event.key==='Enter')connectManagement()});
   enabledEl.addEventListener('change',()=>{state.enabled=enabledEl.checked;refreshDirty()});
   priorityEl.addEventListener('input',()=>{state.priority=priorityEl.value;refreshDirty()});
   addRouteEl.addEventListener('click',addRoute);

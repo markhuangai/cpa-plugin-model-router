@@ -104,7 +104,7 @@ func TestModelRouterManagementDashboardReusesCPAMCSessionAndTheme(t *testing.T) 
 		":root[data-host-theme=\"dark\"]",
 		"new MutationObserver(refresh)",
 		"class=\"auth-dock\" aria-labelledby=\"auth-title\" hidden",
-		"if(managementKey())loadConfiguration()",
+		"initializeManagementTransport()",
 		"<select data-target-field=\"model\"",
 		"data-target-field=\"weight\"",
 		"data-target-help",
