@@ -14,7 +14,6 @@ import (
 var workflowPaths = []string{
 	".github/workflows/test.yml",
 	".github/workflows/codeql.yml",
-	".github/workflows/ai-pr-review.yml",
 	".github/workflows/release.yml",
 	".github/workflows/remote-dev.yml",
 }
@@ -46,19 +45,15 @@ func TestWorkflowRunnersAndActionRuntimes(t *testing.T) {
 		".github/workflows/codeql.yml": {
 			"ubuntu-latest": true,
 		},
-		".github/workflows/ai-pr-review.yml": {
-			"ubuntu-latest": true,
-		},
 		".github/workflows/release.yml": {
 			"ubuntu-latest": true,
 		},
 	}
 	expectedRunners := map[string]int{
-		".github/workflows/test.yml":         2,
-		".github/workflows/codeql.yml":       2,
-		".github/workflows/ai-pr-review.yml": 1,
-		".github/workflows/release.yml":      3,
-		".github/workflows/remote-dev.yml":   0,
+		".github/workflows/test.yml":       2,
+		".github/workflows/codeql.yml":     2,
+		".github/workflows/release.yml":    3,
+		".github/workflows/remote-dev.yml": 0,
 	}
 	allowedActions := map[string]bool{
 		"actions/checkout@v7":          true,
@@ -233,58 +228,6 @@ process.stdout.write(JSON.stringify(failures));
 				t.Fatalf("unexpected aggregate result: %v", failures)
 			}
 		})
-	}
-}
-
-func TestAIReviewerDirectActionAndTrust(t *testing.T) {
-	var workflow workflowDefinition
-	readWorkflowYAML(t, ".github/workflows/ai-pr-review.yml", &workflow)
-	if _, ok := workflow.On["pull_request"]; !ok {
-		t.Fatal("automatic reviews must use an unprivileged PR event")
-	}
-	if _, ok := workflow.On["pull_request_target"]; ok {
-		t.Fatal("automatic reviews must not check out PR code through a privileged event")
-	}
-	if !reflect.DeepEqual(workflow.Permissions, map[string]string{"contents": "read", "pull-requests": "read"}) {
-		t.Fatal("review job token must remain read-only")
-	}
-	job := workflow.Jobs["review"]
-	if !strings.Contains(job.If, "github.event.pull_request.head.repo.full_name == github.repository") ||
-		!strings.Contains(job.If, "github.event_name == 'workflow_dispatch'") {
-		t.Fatal("fork reviews require an explicit maintainer dispatch")
-	}
-	if len(workflow.Jobs) != 1 || len(job.Steps) != 2 || job.Concurrency["cancel-in-progress"] != true {
-		t.Fatal("review must call the packaged action directly with per-PR cancellation")
-	}
-	checkout, review := job.Steps[0], job.Steps[1]
-	if checkout.Uses != "actions/checkout@v7" || checkout.With["persist-credentials"] != false || checkout.With["fetch-depth"] != 0 ||
-		checkout.With["ref"] != "${{ github.event.pull_request.head.sha || format('refs/pull/{0}/head', inputs.pull-request-number) }}" {
-		t.Fatal("review requires a full-history PR revision without persisted credentials")
-	}
-	if checkout.Run != "" || review.Run != "" || review.Uses != "markhuangai/ai-pr-reviewer@v1-prerelease" {
-		t.Fatal("privileged review must not execute repository setup or build scripts")
-	}
-	for key, expected := range map[string]string{
-		"executor": "claude", "github-pat": "${{ secrets.PR_REVIEW_PAT }}",
-		"ai-base-url": "${{ secrets.AI_ENDPOINT }}", "ai-secret": "${{ secrets.LOCAL_AI_SECRET }}",
-		"model": "${{ vars.CLAUDE_MODEL }}", "effort": "${{ vars.CLAUDE_EFFORT }}", "auto-approve": "false",
-	} {
-		if review.With[key] != expected {
-			t.Fatalf("review input %s must be %q", key, expected)
-		}
-	}
-	prompts, ok := review.With["review-prompts"].(string)
-	if !ok {
-		t.Fatal("review prompts are missing")
-	}
-	var goals []struct{ Prompt string }
-	if err := json.Unmarshal([]byte(prompts), &goals); err != nil || len(goals) != 3 {
-		t.Fatalf("review prompts must define three valid goals: %v", err)
-	}
-	for _, goal := range goals {
-		if strings.TrimSpace(goal.Prompt) == "" {
-			t.Fatal("review goals must not be empty")
-		}
 	}
 }
 

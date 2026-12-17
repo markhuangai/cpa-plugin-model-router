@@ -255,24 +255,7 @@ identity so GitHub can compare PR results with `main`. The existing `analyze`
 check aggregates every language's latest execution, including partial reruns;
 a missing, skipped, or failed analysis cannot pass that check.
 
-**AI Pull Request Review** calls
-`markhuangai/ai-pr-reviewer@v1-prerelease` directly. It reviews pull requests to
-`main` from branches in this repository using an unprivileged PR event and a
-full-history checkout of the PR revision. Fork reviews require an explicit
-maintainer dispatch, so fork code never automatically receives review credentials.
-The job runs only checkout and the packaged reviewer;
-it does not run PR build scripts. Reviews use three bounded Claude goals for
-correctness, security, and test assurance, with automatic approval disabled.
-New events cancel an older review for the same PR.
-
-The reviewer uses the Actions secrets `PR_REVIEW_PAT`, `AI_ENDPOINT`, and
-`LOCAL_AI_SECRET`, plus the `CLAUDE_MODEL` and `CLAUDE_EFFORT` variables. The review
-PAT needs Contents and Pull requests read/write permissions for interactive
-review and thread resolution.
-The repository also uses Codex review.
-
-A maintainer can select a PR through the manual `pull-request-number` input.
-Each result is tied to the captured PR revision.
+The repository uses Codex review.
 
 ## Remote development
 
@@ -307,9 +290,8 @@ gh run view RUN_ID --log | rg 'submission\.|runtime\.|checkpoint\.|resume\.|cont
 Audited PR delivery uses the skills pinned in `.remote-dev.yml`. Run
 `make check` and `make build`, and run actionlint plus the Go workflow policy
 tests for workflow changes. Linux CI tests the CPA v8.1.12 source pinned in
-`test.yml`. Verify the native Windows SQLite check, CodeQL, Codex and the
-standalone AI review on the latest PR revision. A human reviews and merges each
-PR.
+`test.yml`. Verify the native Windows SQLite check, CodeQL, and Codex review on
+the latest PR revision. A human reviews and merges each PR.
 
 ## Build And Test
 
