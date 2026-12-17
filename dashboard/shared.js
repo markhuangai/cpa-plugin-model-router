@@ -259,12 +259,16 @@ function inspectManagementContext(){
   try{
     const marker=doc.getElementById('cpamp-routing-context');
     if(!marker)return {mode:'direct'};
+    const loc=parent.location;
+    if(loc.origin!==origin)return {mode:'blocked'};
+    const loopbackHTTP=loc.protocol==='http:'&&['localhost','127.0.0.1','[::1]'].includes(loc.hostname);
+    if(loc.protocol!=='https:'&&!loopbackHTTP){
+      return {mode:'blocked',message:'Reopen Model Router from CPAMP Full Web over HTTPS. HTTP is allowed only on localhost, 127.0.0.1, or [::1].'};
+    }
     if(marker.localName!=='script'||marker.getAttribute('type')!=='application/json'||
        doc.querySelectorAll('#cpamp-routing-context').length!==1)return {mode:'blocked'};
     const context=JSON.parse(marker.textContent),prefix=context?.verifiedEffectiveControlBasePath;
-    const loc=parent.location;
-    if(loc.origin!==origin||!['http:','https:'].includes(loc.protocol)||
-       context?.state!=='verified_effective'||!validControlPrefix(prefix)||
+    if(context?.state!=='verified_effective'||!validControlPrefix(prefix)||
        !(loc.pathname===prefix||loc.pathname.startsWith(prefix+'/'))||
        !Number.isSafeInteger(context.revision)||context.revision<=0)return {mode:'blocked'};
     return {mode:'bridge',base:origin+prefix+'/api/v2/cpamp',revision:context.revision,
@@ -299,7 +303,7 @@ function currentManagementContext(operation){
   const next=inspectManagementContext(),previous=pinnedManagementContext;
   if(next.mode==='blocked'||previous&&(previous.mode!==next.mode||previous.base!==next.base||
      previous.revision!==next.revision||previous.cookies!==next.cookies)){
-    const cause=previous?'context_changed':'invalid_context',error=bridgeError(cause,reconnectMessage,null,true);
+    const cause=previous?'context_changed':'invalid_context',error=bridgeError(cause,next.message??reconnectMessage,null,true);
     pinnedManagementContext={mode:'blocked',error};
     bridgeAuth=null;discoveryEntry=null;
     keyEl.value='';keyEl.disabled=true;connectEl.disabled=true;

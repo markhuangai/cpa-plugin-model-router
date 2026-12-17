@@ -638,7 +638,7 @@ async function bridgeHost(t,{dashboardUrl, cpaOrigin, dashboardPath, managementK
   const records = [];
   const options = {};
   let origin = '', errors = 0, unexpected = 0, redirectTargetHits = 0, managementAttempts = 0;
-  const html = await fetch(dashboardUrl, {redirect:'error'});
+  const html = await fetch(dashboardUrl, {redirect:'error',signal:t.signal});
   assert.equal(html.status,200);
   const dashboard = await html.text();
   const server = createServer((req,res) => serve(req,res).catch(() => {
@@ -1003,6 +1003,40 @@ test('verified Full Web frame edits real CPA config using only versioned, valida
       assert.ok(discovery.length>=2 && discovery.every(r=>r.pairs===14),'discovery must refresh after successful config writes');
       assert.ok(host.records.every(r=>r.authorized && !r.cookie && r.noReferrer));
       assert.ok(host.records.every(r=>r.path.startsWith(scopePath+'/')?r.generation:(!r.generation&&!r.digest)));
+      delete host.options.stripVersion;
+      await discardAndReload();
+      await t.test('losing the Manager session after dispatch preserves the draft and requires a reload',async()=>{
+        const gate=responseGate(), priority=frame.locator('#plugin-priority');
+        const maxHold=setTimeout(gate.release,15000);
+        let finished;
+        try{
+          const draft=(await priority.inputValue())==='11'?'12':'11';
+          await priority.fill(draft);
+          const start=host.records.length, logged=events.length;
+          host.options.holdCPAReply={path:configPath,method:'PATCH',gate};
+          finished=frame.locator('#save').click().then(()=>frame.waitForFunction(()=>!state.busy,null,{timeout:15000}));
+          await waitForHeldRequest(gate,finished);
+          assert.equal((await read()).data.priority,Number(draft),'the conditional write already reached CPA');
+          host.options.reply={path:scopedPath('usage/preferences'),method:'GET',status:401,code:'unauthorized',once:true};
+          assert.equal((await managerAcross(frame,scopedLogical('usage/preferences'))).ok,false);
+          assert.equal(host.records.at(-1).status,401);
+          gate.release();await finished;
+          assert.ok(events.slice(logged).some(e=>e.family==='bridge' && e.path===configPath && e.outcome==='session_changed'));
+          assert.equal(await priority.inputValue(),draft);
+          assert.equal(await frame.locator('#save-state').getAttribute('data-dirty'),'true');
+          assert.equal(await frame.locator('#save-state').textContent(),'Save failed');
+          assert.ok(await frame.evaluate(()=>configETag===''),'an unconfirmed save must discard the loaded version');
+          assert.deepEqual(host.records.slice(start).filter(r=>r.method!=='GET').map(r=>[r.path,r.method,r.status]),
+            [[scopedPath('validate'),'POST',200],[configPath,'PATCH',200]]);
+          const beforeRetry=host.attempts();
+          await frame.locator('#save').click();
+          await frame.locator('#toast').filter({hasText:/before saving/i}).waitFor();
+          assert.equal(host.attempts(),beforeRetry,'saving again must not validate or replay the write');
+        }finally{
+          clearTimeout(maxHold);gate.release();delete host.options.reply;delete host.options.holdCPAReply;
+          await finished?.catch(()=>{});
+        }
+      });
       checkPrivateEvents(events,[env.managementKey,alias,groupA,groupB,seedTag.slice(1,-1)]);
       t.diagnostic('Bridge configuration: legacy PUT and PATCH followed validation; 412, 403 and 502 preserved the winning configuration and draft; missing version blocked the write.');
     }finally{await view.close();}

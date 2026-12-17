@@ -240,19 +240,19 @@ const {readFileSync} = require('node:fs');
 const vm = require('node:vm');
 const source = readFileSync('dashboard/shared.js', 'utf8');
 const routes = JSON.parse(process.argv[1]).map(r => ({method:r.Method, path:'/v0/management'+r.Path}));
-const base = 'https://parent.example.invalid', prefix = '/fixture-panel', api = prefix+'/api/v2/cpamp';
+const prefix = '/fixture-panel', api = prefix+'/api/v2/cpamp';
 const discovery = api+'/v8/management/plugins', scope = api+'/v8/management/plugin-routes/model-router';
 const originKey = 'unit-only-manager', digest = 'b'.repeat(64);
 const registration = () => ({plugins_enabled:true, plugins:[{id:'model-router',registered:true,effective_enabled:true,
   fused:false,runtime_generation:7,artifact_sha256:digest,management_routes:structuredClone(routes)}]});
-function transport(project = () => {}, hold) {
+function transport({project = () => {}, hold, base = 'https://parent.example.invalid', marked = true, framed = true} = {}) {
   const marker = {localName:'script',type:'application/json',textContent:JSON.stringify({
     state:'verified_effective',revision:4,verifiedEffectiveControlBasePath:prefix}),
     getAttribute(name){return name==='type'?this.type:null}};
   const hostDocument = {
-    getElementById:id => id==='cpamp-routing-context'?marker:null,
-    querySelectorAll:s => s==='#cpamp-routing-context'?[marker]:[],
-    querySelector:s => s.includes('cpamp-routing-context')?marker:null
+    getElementById:id => marked&&id==='cpamp-routing-context'?marker:null,
+    querySelectorAll:s => marked&&s==='#cpamp-routing-context'?[marker]:[],
+    querySelector:s => marked&&s.includes('cpamp-routing-context')?marker:null
   };
   const el = () => ({value:'', dataset:{},classList:{add(){},remove(){}},setAttribute(){},getAttribute(){return null}});
   const elements = new Map();
@@ -268,6 +268,7 @@ function transport(project = () => {}, hold) {
     navigator:{userAgent:'test'},performance,URL,Headers,Response,AbortController,DOMException,TextEncoder,TextDecoder,
     matchMedia(){return {matches:false}},setTimeout,clearTimeout,atob,console:{info(){},warn(){},error(){}}};
   root.window=root.self=root;
+  if(!framed)root.parent=root.top=root;
   root.fetch=async (url, options={}) => {
     attempts++;
     const path=new URL(url,base), headers=new Headers(options.headers);
@@ -286,10 +287,25 @@ function transport(project = () => {}, hold) {
     return Response.json({});
   };
   vm.createContext(root);vm.runInContext(source,root,{filename:'dashboard/shared.js'});
-  return {request:(...args)=>root.requestManagementJSON(...args), records, attempts:()=>attempts};
+  return {request:(...args)=>root.requestManagementJSON(...args), mode:()=>root.inspectManagementContext().mode, records, attempts:()=>attempts};
 }
 const watchdog=setTimeout(()=>{console.error('transport checks stalled');process.exit(1)},8000);
 (async()=>{
+  const config='/v8/management/config/plugins/configs/model-router';
+  for(const base of ['https://parent.example.invalid:8443','http://localhost:8080','http://127.0.0.1:8080','http://[::1]:8080']){
+    const allowed=transport({base});
+    await allowed.request(config);
+    assert.deepEqual(allowed.records.map(r=>r.path),[api+config]);
+  }
+  for(const base of ['http://parent.example.invalid','http://panel.localhost','http://127.0.0.2']){
+    const blocked=transport({base});
+    await assert.rejects(()=>blocked.request(config),{bridgeCause:'invalid_context',message:/HTTPS/i});
+    assert.equal(blocked.attempts(),0,'an insecure marked parent must not dispatch');
+  }
+  for(const mode of [{marked:false},{framed:false}]){
+    const direct=transport({base:'http://parent.example.invalid',...mode});
+    assert.equal(direct.mode(),'direct','the bridge origin rule must not block direct CPA');
+  }
   const t=transport();
   assert.equal(routes.length,14);
   for(const {method,path} of routes){
@@ -316,11 +332,11 @@ const watchdog=setTimeout(()=>{console.error('transport checks stalled');process
     r=>r.plugins[0].management_routes=[{method:'POST',path:catalog}],
     r=>r.plugins[0].management_routes=[{method:'GET',path:'/plugins/model-router/catalog'}],
   ]){
-    const bad=transport(project);await assert.rejects(()=>bad.request(catalog));
+    const bad=transport({project});await assert.rejects(()=>bad.request(catalog));
     assert.equal(bad.attempts(),1,"only discovery may attempt transport");
     assert.equal(bad.records.filter(r=>r.path!==discovery).length,0);
   }
-  const noDigest=transport(r=>delete r.plugins[0].artifact_sha256);
+  const noDigest=transport({project:r=>delete r.plugins[0].artifact_sha256});
   await noDigest.request(catalog);
   assert.ok(!noDigest.records.at(-1).headers.has('X-CPA-Plugin-SHA256'));
   const count=t.attempts();
@@ -330,7 +346,7 @@ const watchdog=setTimeout(()=>{console.error('transport checks stalled');process
   assert.equal(t.attempts(),count,'unrecognized logical destinations may not attempt transport');
   let started,release;
   const ready=new Promise(r=>started=r), resume=new Promise(r=>release=r);
-  const parallel=transport(()=>{},async()=>{started();await resume});
+  const parallel=transport({hold:async()=>{started();await resume}});
   const controller=new AbortController();
   const a=parallel.request(catalog,{signal:controller.signal});
   const b=parallel.request('/v0/management/plugins/model-router/activity');

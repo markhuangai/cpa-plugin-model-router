@@ -125,9 +125,11 @@ The page supports CPAMC's `enc::v2::` saved sessions and older `enc::v1::` sessi
 
 The same dashboard can use CPAMP Full Web's authenticated management bridge when its same-origin parent supplies a verified routing context. This mode requires CPA **v8.1.29 or later** and a CPAMP host that exposes versioned configuration and scoped plugin routes. **CPAMP v2.0.0-beta.7 does not meet those requirements.** Direct CPA support remains available starting with v8.1.12.
 
-Open Model Router from Full Web. If the host has not remembered a matching Manager session, enter the **CPAMP Manager key** when the dashboard asks. A manually entered Manager key is held only for the current frame; it does not change the host's saved session or the direct CPA key. If the dashboard asks you to reopen it, open it again from a supported, signed-in Full Web host. Do not relax Ingress policy or switch to the unversioned configuration endpoint to make the dashboard save.
+Open Model Router from Full Web over **HTTPS**. For local development, HTTP is accepted only when the parent hostname is exactly `localhost`, `127.0.0.1`, or `[::1]`. If the parent supplies the Full Web marker on any other HTTP host, the dashboard stops before reading a management key or sending a management request. It does not fall back to direct CPA.
 
-Full Web saves still require an ETag and reject stale edits. A missing registration, changed plugin identity, or unsupported host is reported separately. A failed write is never replayed automatically.
+If the host has not remembered a matching Manager session, enter the **CPAMP Manager key** when the dashboard asks. A manually entered Manager key is held only for the current frame; it does not change the host's saved session or the direct CPA key. If the dashboard asks you to reopen it, open it again from a supported, signed-in Full Web host. Do not relax Ingress policy or switch to the unversioned configuration endpoint to make the dashboard save.
+
+Full Web saves still require an ETag and reject stale edits. If the Manager session changes during a configuration write, the dashboard keeps your draft but discards its saved ETag. Copy your edits, reconnect and reload to check what CPA saved, then reapply any missing changes. A missing registration, changed plugin identity, or unsupported host is reported separately. A failed write is never replayed automatically.
 
 ### Usage tracking
 
