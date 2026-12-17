@@ -269,6 +269,9 @@ async function configurationRequest(operation,phase,url,method='GET',body,guard)
   }
 }
 
+function confirmConfigurationReload(){
+  return !state.busy&&(!state.dirty||window.confirm('Discard unsaved changes and reload from CPA?'));
+}
 async function loadConfiguration(){
   if(state.busy)return;
   const operation=++operationSequence;
@@ -707,6 +710,6 @@ function initializeConfigurationEvents() {
   enabledEl.addEventListener('change',()=>{state.enabled=enabledEl.checked;refreshDirty()});
   priorityEl.addEventListener('input',()=>{state.priority=priorityEl.value;refreshDirty()});
   addRouteEl.addEventListener('click',addRoute);
-  reloadEl.addEventListener('click',()=>{if(!state.dirty||window.confirm('Discard unsaved changes and reload from CPA?'))loadConfiguration()});
+  reloadEl.addEventListener('click',()=>{if(confirmConfigurationReload())loadConfiguration()});
   saveEl.addEventListener('click',saveConfiguration);
 }

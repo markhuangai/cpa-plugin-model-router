@@ -346,7 +346,7 @@ function initializeManagementTransport(){
   else showFallbackKeyInput(context.mode==='bridge'?'Enter the CPAMP Manager key for this frame.':'CPAMC has no saved management key. Enter it for this browser session.');
 }
 function connectManagement(){
-  if(state.busy)return;
+  if(!confirmConfigurationReload())return;
   let context;
   try{context=currentManagementContext()}catch(error){if(error.bridgeCause)return;throw error}
   if(context.mode==='bridge'&&keyEl.value.trim()){
@@ -373,10 +373,14 @@ function routeInfo(url,method){
   return {path,config:false,wire:SCOPED_ROOT+url.slice('/v0/management'.length)};
 }
 function strongConfigurationVersion(value){return typeof value==='string'&&/^"[a-f0-9]{64}"$/i.test(value)}
-function copyResponseMetadata(response,meta){
+function copyResponseMetadata(response,meta,fields){
   meta.status=response.status;
   meta.version=response.headers.get('X-CPA-Version');
   meta.etag=response.headers.get('ETag');
+  if(fields){
+    fields.status=meta.status;fields.host_version=safeHostVersion(meta.version);
+    fields.version_available=strongConfigurationVersion(meta.etag);
+  }
 }
 async function readManagementResponse(response){
   const text=await response.text();
@@ -433,12 +437,21 @@ function bridgeFailure(error,fields,record){
   error.logged=true;
   if(error.persistent)showBridgeError(error);
 }
+function checkBridgeSnapshot(auth,operation,signal,entry){
+  requireActiveSignal(signal);
+  const context=checkBridgeAuth(auth,operation);
+  if(entry&&discoveryEntry!==entry)throw bridgeError('session_changed','Plugin registration changed during this request. Reload to check the result.');
+  return context;
+}
+function isScopedMutation(fields){
+  // Validation is a prerequisite for a later config write, not a completed mutation.
+  return fields.phase==='scoped'&&fields.path!==VALIDATE_API&&['PUT','POST'].includes(fields.method);
+}
+function isRegistrationMismatch(cause){
+  return cause==='plugin_generation_mismatch'||cause==='plugin_artifact_mismatch';
+}
 async function bridgeFetch(wire,auth,options,metadata,fields,entry){
-  const checkSnapshot=()=>{
-    const context=checkBridgeAuth(auth,fields.operation_id);
-    if(entry&&discoveryEntry!==entry)throw bridgeError('session_changed','Plugin registration changed during this request. Reload to check the result.');
-    return context;
-  };
+  const checkSnapshot=(requiredEntry=entry)=>checkBridgeSnapshot(auth,fields.operation_id,options.signal,requiredEntry);
   const context=checkSnapshot(),registration=entry?.registration;
   const startupRoute=wire===PLUGIN_LIST||fields.path===CONFIG_API||fields.path===CATALOG_API;
   const headers=new Headers(options.headers);
@@ -449,39 +462,40 @@ async function bridgeFetch(wire,auth,options,metadata,fields,entry){
     headers.set('X-CPA-Plugin-Generation',String(registration.generation));
     if(registration.digest)headers.set('X-CPA-Plugin-SHA256',registration.digest);
   }
-  requireActiveSignal(options.signal);
   let response;
   try{
     response=await fetch(context.base+wire,{...options,method:fields.method,headers,mode:'same-origin',redirect:'error',
       credentials:context.cookies?'same-origin':'omit',referrerPolicy:'no-referrer'});
   }catch(error){
-    requireActiveSignal(options.signal);
     checkSnapshot();
     if(error.name==='AbortError')throw error;
     throw bridgeError('request_failed','The CPAMP bridge request failed. Check connectivity and the host bridge; redirects are not accepted.',null,startupRoute);
   }
-  requireActiveSignal(options.signal);
-  checkSnapshot();
-  if(response.redirected||response.type==='opaqueredirect')throw bridgeError('redirect_rejected',reconnectMessage,null,true);
-  copyResponseMetadata(response,metadata);
-  fields.status=response.status;fields.host_version=safeHostVersion(metadata.version);
-  fields.version_available=strongConfigurationVersion(metadata.etag);
   const status=response.status;
+  const redirected=response.redirected||response.type==='opaqueredirect';
+  const completedWrite=response.ok&&isScopedMutation(fields);
+  const possibleRetry=registration&&fields.method==='GET'&&fields.attempt===1&&status===409;
+  checkSnapshot(!redirected&&(completedWrite||possibleRetry)?null:entry);
+  if(redirected)throw bridgeError('redirect_rejected',reconnectMessage,null,true);
+  let payload;
+  if(status!==401){
+    try{payload=await readManagementResponse(response)}
+    catch(error){
+      checkSnapshot();
+      copyResponseMetadata(response,metadata,fields);
+      throw bridgeError('request_failed','The CPAMP response was interrupted. Reload to check the result.',status,startupRoute);
+    }
+  }
+  const mismatch=registration&&status===409&&isRegistrationMismatch(payload?.error);
+  // Refreshing discovery cannot undo an acknowledged mutation; an obsolete read may only recover from its exact identity mismatch.
+  checkSnapshot(completedWrite||(possibleRetry&&mismatch)?null:entry);
+  copyResponseMetadata(response,metadata,fields);
   if(status===401){
     rejectedBridgeSession=true;assignBridgeAuth('','none');keyEl.value='';
     throw bridgeError('unauthorized','The CPAMP Manager key was rejected. Enter the current Manager key to reconnect.',401,true);
   }
-  let payload;
-  try{payload=await readManagementResponse(response)}
-  catch(error){
-    requireActiveSignal(options.signal);
-    checkSnapshot();
-    throw bridgeError('request_failed','The CPAMP response was interrupted. Reload to check the result.',status,startupRoute);
-  }
-  requireActiveSignal(options.signal);
-  checkSnapshot();
   if(response.ok)return payload;
-  if(registration&&status===409&&['plugin_generation_mismatch','plugin_artifact_mismatch'].includes(payload?.error)){
+  if(mismatch){
     throw bridgeError(payload.error,'The Model Router registration changed. Review the operation and submit it again if needed.',status);
   }
   if(wire===PLUGIN_LIST)throw bridgeError('discovery_unavailable',registrationMessage,status,true);
@@ -534,7 +548,7 @@ function getDiscovery(auth,fields){
   entry.promise=(async()=>{
     try{
       const payload=await bridgeFetch(PLUGIN_LIST,auth,{cache:'no-store'}, {},details,entry);
-      if(discoveryEntry!==entry)throw bridgeError('session_changed','Plugin discovery was superseded. Retry with the current registration.');
+      checkBridgeSnapshot(auth,details.operation_id,undefined,entry);
       entry.registration=registrationOf(payload);
       annotateIdentity(details,entry.registration);
       details.route_count=entry.registration.routes.size;details.format='management_routes';
@@ -550,7 +564,7 @@ function getDiscovery(auth,fields){
 }
 async function requestBridge(route,auth,options,metadata,fields){
   for(let attempt=1;attempt<=2;attempt++){
-    Object.assign(metadata,{status:null,etag:null,version:null});
+    Object.assign(metadata,{status:null,etag:null,version:null,epoch:null,discovery_id:null});
     Object.assign(fields,{attempt,status:null,host_version:null,version_available:false,cache:'none',
       discovery_id:null,generation:null,digest_present:false});
     if(auth&&route&&!route.config){
@@ -561,6 +575,7 @@ async function requestBridge(route,auth,options,metadata,fields){
     const record=requestTrace('model_router.bridge',fields);
     record('info','start');
     let entry;
+    const responseMetadata={};
     try{
       if(!auth)throw bridgeError('missing_key','Enter the CPAMP Manager key to connect.',null,true);
       if(!route)throw bridgeError('route_not_registered','This operation is not a Model Router management route.');
@@ -581,14 +596,16 @@ async function requestBridge(route,auth,options,metadata,fields){
           throw bridgeError('route_not_registered',registrationMessage,null,true);
         }
       }
-      const payload=await bridgeFetch(route.wire,auth,options,metadata,fields,entry);
-      if(entry&&discoveryEntry!==entry)throw bridgeError('session_changed','Plugin registration changed during this request. Reload to check the result.');
+      const payload=await bridgeFetch(route.wire,auth,options,responseMetadata,fields,entry);
+      checkBridgeSnapshot(auth,fields.operation_id,options.signal,isScopedMutation(fields)?null:entry);
       if(route.config&&fields.method!=='GET')discoveryEntry=null;
-      metadata.epoch=auth.epoch;metadata.discovery_id=entry?.id??null;
+      Object.assign(metadata,responseMetadata,{epoch:auth.epoch,discovery_id:entry?.id??null});
       record('info','success');
       return payload;
     }catch(error){
-      const mismatch=entry&&['plugin_generation_mismatch','plugin_artifact_mismatch'].includes(error.bridgeCause);
+      if(error.status!=null&&error.status===responseMetadata.status)Object.assign(metadata,responseMetadata);
+      else if(responseMetadata.status!=null)Object.assign(fields,{status:null,host_version:null,version_available:false});
+      const mismatch=entry&&isRegistrationMismatch(error.bridgeCause);
       const retry=mismatch&&fields.method==='GET'&&attempt===1;
       if(entry&&discoveryEntry===entry&&(mismatch||['registration_unavailable','route_not_registered'].includes(error.bridgeCause))){
         discoveryEntry=null;

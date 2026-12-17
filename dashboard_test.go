@@ -263,11 +263,13 @@ function transport(project = () => {}, hold) {
   const store = m => ({getItem:key=>m.get(key)??null,setItem:(key,value)=>m.set(key,value),removeItem:key=>m.delete(key)});
   const location=new URL('/v0/resource/plugins/model-router/config',base), parent={document:hostDocument,location:new URL(prefix+'/console',base)};
   const records=[];
+  let attempts=0;
   const root={document,location,origin:base,parent,top:parent,localStorage:store(entries),sessionStorage:store(new Map()),
     navigator:{userAgent:'test'},performance,URL,Headers,Response,AbortController,DOMException,TextEncoder,TextDecoder,
     matchMedia(){return {matches:false}},setTimeout,clearTimeout,atob,console:{info(){},warn(){},error(){}}};
   root.window=root.self=root;
   root.fetch=async (url, options={}) => {
+    attempts++;
     const path=new URL(url,base), headers=new Headers(options.headers);
     assert.ok(path.origin===base && path.pathname.startsWith(api+'/') && headers.get('authorization')==='Bearer '+originKey,
       'only the expected same-origin mock endpoint and synthetic Manager credential are permitted');
@@ -284,7 +286,7 @@ function transport(project = () => {}, hold) {
     return Response.json({});
   };
   vm.createContext(root);vm.runInContext(source,root,{filename:'dashboard/shared.js'});
-  return {request:(...args)=>root.requestManagementJSON(...args), records};
+  return {request:(...args)=>root.requestManagementJSON(...args), records, attempts:()=>attempts};
 }
 const watchdog=setTimeout(()=>{console.error('transport checks stalled');process.exit(1)},8000);
 (async()=>{
@@ -315,16 +317,17 @@ const watchdog=setTimeout(()=>{console.error('transport checks stalled');process
     r=>r.plugins[0].management_routes=[{method:'GET',path:'/plugins/model-router/catalog'}],
   ]){
     const bad=transport(project);await assert.rejects(()=>bad.request(catalog));
+    assert.equal(bad.attempts(),1,"only discovery may attempt transport");
     assert.equal(bad.records.filter(r=>r.path!==discovery).length,0);
   }
   const noDigest=transport(r=>delete r.plugins[0].artifact_sha256);
   await noDigest.request(catalog);
   assert.ok(!noDigest.records.at(-1).headers.has('X-CPA-Plugin-SHA256'));
-  const count=t.records.length;
+  const count=t.attempts();
   for(const wrong of ['https://other.example.invalid'+catalog,'/v8/management/config/access/api-keys']){
     await assert.rejects(()=>t.request(wrong));
   }
-  assert.equal(t.records.length,count,'unrecognized logical destinations may not dispatch');
+  assert.equal(t.attempts(),count,'unrecognized logical destinations may not attempt transport');
   let started,release;
   const ready=new Promise(r=>started=r), resume=new Promise(r=>release=r);
   const parallel=transport(()=>{},async()=>{started();await resume});
