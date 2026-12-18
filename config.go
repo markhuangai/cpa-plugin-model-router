@@ -19,8 +19,7 @@ const (
 	routeStrategyPriority   = "priority"
 	routeStrategyRoundRobin = "round-robin"
 	defaultCooldownSeconds  = 60
-	defaultRetentionDays    = 365
-	maxRetentionDays        = 3650
+	defaultRetentionDays    = 30
 	defaultTargetWeight     = 1
 	maxTargetWeight         = 1_000_000
 )
@@ -97,7 +96,7 @@ type routerConfigYAML struct {
 	Priority      int                 `yaml:"priority,omitempty"`
 	Store         yaml.Node           `yaml:"store,omitempty"`
 	DataPath      string              `yaml:"data_path,omitempty"`
-	RetentionDays *int                `yaml:"retention_days,omitempty"`
+	RetentionDays yaml.Node           `yaml:"retention_days,omitempty"` // legacy, deliberately ignored
 	Routes        *[]modelRouteYAML   `yaml:"routes,omitempty"`
 	LegacyRoutes  *[]modelRouteYAML   `yaml:"model-routes,omitempty"`
 	Fallback      *fallbackConfigYAML `yaml:"fallback,omitempty"`
@@ -129,13 +128,6 @@ func decodeRouterConfig(raw []byte) (routerConfig, error) {
 	absoluteDataPath, err := filepath.Abs(filepath.Clean(dataPath))
 	if err != nil {
 		return routerConfig{}, fmt.Errorf("resolve data_path: %w", err)
-	}
-	retentionDays := defaultRetentionDays
-	if wire.RetentionDays != nil {
-		retentionDays = *wire.RetentionDays
-	}
-	if retentionDays < 1 || retentionDays > maxRetentionDays {
-		return routerConfig{}, fmt.Errorf("retention_days must be between 1 and %d", maxRetentionDays)
 	}
 	enabled := true
 	if wire.Enabled != nil {
@@ -214,7 +206,7 @@ func decodeRouterConfig(raw []byte) (routerConfig, error) {
 	return routerConfig{
 		Enabled:            enabled,
 		DataPath:           absoluteDataPath,
-		RetentionDays:      retentionDays,
+		RetentionDays:      defaultRetentionDays,
 		Routes:             routes,
 		FallbackOnStatus:   fallbackOnStatus,
 		NoFallbackOnStatus: noFallbackOnStatus,

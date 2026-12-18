@@ -575,6 +575,11 @@ test('legacy config converts once and a stale dashboard cannot overwrite a concu
     await save(12, 'PATCH', competing.headers().etag);
     const saved = await (await page.request.get(configUrl, { headers })).json();
     assert.deepEqual(saved, { ...current, priority: 12, retention_days: 31 });
+    const overviewResponse = await page.request.get(url.origin + '/v0/management/plugins/model-router/usage/overview', { headers });
+    assert.equal(overviewResponse.status(), 200);
+    const overview = await overviewResponse.json();
+    assert.equal(Date.parse(overview.generated_at) - Date.parse(overview.retained_since), 30 * 24 * 60 * 60 * 1000,
+      'the live Go handler enforces 30 days while CPA preserves the legacy YAML value of 31');
     assert.ok(requests.every(request => !new URL(request.url()).pathname.endsWith('/api-keys')));
     const writes = events.filter(event => event.phase === 'save' && event.outcome !== 'start');
     assert.deepEqual(writes.map(event => [event.level, event.status, event.outcome]), [

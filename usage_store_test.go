@@ -482,11 +482,12 @@ func TestUsageHistoricalModelRecoveryAndGroupingUpgrade(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	store, err = openUsageStore(path, 30)
+	reopened, err := openUsageStore(path, 30)
 	if err != nil {
 		t.Fatal(err)
 	}
-	preferences, err := store.QueryPreferences()
+	t.Cleanup(func() { _ = reopened.Close() })
+	preferences, err := reopened.QueryPreferences()
 	if err != nil || preferences.GroupDimension != "provider_model" {
 		t.Fatalf("explicit grouping after restart = %#v, %v", preferences, err)
 	}
@@ -605,7 +606,7 @@ func TestUsageStoreRestrictsExistingDatabasePermissions(t *testing.T) {
 	}
 }
 
-func TestUsageStorePrunesOldRecordsOnReopen(t *testing.T) {
+func TestSQLiteLegacyOneDayDoesNotShortenRetentionOnReopen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage.db")
 	store, err := openUsageStore(path, 1)
 	if err != nil {
@@ -624,7 +625,7 @@ func TestUsageStorePrunesOldRecordsOnReopen(t *testing.T) {
 	}
 	defer store.Close()
 	page, err := store.Requests(usageFilter{From: old.Add(-time.Hour), To: time.Now().UTC().Add(time.Hour)}, "time", "desc", 0, 10)
-	if err != nil || page.Total != 0 {
+	if err != nil || page.Total != 1 {
 		t.Fatalf("pruned page = %#v, %v", page, err)
 	}
 }
@@ -1224,7 +1225,11 @@ func TestUsageSnapshotAllowsConcurrentWriterAndKeepsPricesAndRows(t *testing.T) 
 		if err != nil {
 			return err
 		}
-		count, err := countUsageRecords(connection, filter)
+		bounds, err := newUsageReadBounds(filter, usageRetentionCutoff(time.Now()))
+		if err != nil {
+			return err
+		}
+		count, err := countUsageRecords(connection, bounds)
 		if err != nil {
 			return err
 		}
@@ -1238,7 +1243,7 @@ func TestUsageSnapshotAllowsConcurrentWriterAndKeepsPricesAndRows(t *testing.T) 
 		if err != nil {
 			return err
 		}
-		rows, err := indexedUsageRequestPage(connection, filter, usagePageOptions{"time", "desc", 0, 500}, newModelPriceResolver(after.Prices, after.SyncSettings))
+		rows, err := indexedUsageRequestPage(connection, bounds, usagePageOptions{"time", "desc", 0, 500}, newModelPriceResolver(after.Prices, after.SyncSettings))
 		if err != nil {
 			return err
 		}
@@ -1297,6 +1302,31 @@ func TestUsageSnapshotReleasesConnectionAfterFailures(t *testing.T) {
 	}
 }
 
+func TestUsageBenchmarkCohortUsesFixedHistoricalClock(t *testing.T) {
+	asOf := time.Date(2021, time.March, 18, 12, 0, 0, 0, time.UTC)
+	cutoff := usageRetentionCutoff(asOf)
+	db := recoveryFixtureNew(t, filepath.Join(t.TempDir(), "historical.db"), false)
+	recoveryFixtureTx(t, db, func(tx *sql.Tx) {
+		for i, stamp := range []time.Time{cutoff.Add(-time.Nanosecond), cutoff, asOf.Add(-time.Nanosecond)} {
+			recoveryFixturePut(t, tx, recoveryFixtureRecord(i+1, stamp))
+		}
+	})
+	store := &usageStore{db: db, retentionDays: 30}
+	fromTooFar := usageFilter{From: cutoff.Add(-time.Hour), To: asOf}
+	if _, err := verifyBenchmarkUsageCohort(store, fromTooFar, asOf); err == nil {
+		t.Fatal("benchmark accepted cohorts measured over unequal retention windows")
+	}
+	filter := benchmarkRetainedUsageFilter(fromTooFar, asOf)
+	if count, err := verifyBenchmarkUsageCohort(store, filter, asOf); err != nil || count != 2 {
+		t.Fatalf("matching historical 30-day cohort = %d, err=%v", count, err)
+	}
+	got, err := store.queryUsageAt(filter, "", nil, &usagePageOptions{"time", "asc", 0, 5}, asOf)
+	if err != nil || got.Requests.Total != 2 || len(got.Requests.Items) != 2 ||
+		got.Requests.Items[0].Sequence != 2 || got.Requests.Items[1].Sequence != 3 {
+		t.Fatalf("benchmark did not preserve the planned identical cohort and inclusive cutoff: total=%d err=%v", got.Requests.Total, err)
+	}
+}
+
 func BenchmarkUsageQueries(b *testing.B) {
 	path := os.Getenv("CPA_USAGE_BENCH_DB")
 	if path == "" {
@@ -1314,14 +1344,17 @@ func BenchmarkUsageQueries(b *testing.B) {
 	}
 	database.SetMaxOpenConns(1)
 	database.SetMaxIdleConns(1)
-	store := &usageStore{db: database, retentionDays: 3650}
+	store := &usageStore{db: database, retentionDays: defaultRetentionDays}
 	b.Cleanup(func() { _ = store.Close() })
 	var first, last int64
 	if err := database.QueryRow(`SELECT MIN(requested_at_ns), MAX(requested_at_ns) FROM requests`).Scan(&first, &last); err != nil {
 		b.Fatal(err)
 	}
+	if last == maxSQLiteUsageTime.UnixNano() {
+		b.Fatal("benchmark snapshot needs a representable exclusive upper bound")
+	}
 	end := time.Unix(0, last+1).UTC()
-	base := usageFilter{From: end.Add(-30 * 24 * time.Hour), To: end}
+	base := usageFilter{From: usageRetentionCutoff(end), To: end}
 	type queryCase struct {
 		name, endpoint, granularity string
 		filter                      usageFilter
@@ -1402,7 +1435,21 @@ func BenchmarkUsageQueries(b *testing.B) {
 	}
 	cases = append(cases, queryCase{name: "filtered_page", endpoint: "requests", filter: usageFilter{From: base.From, To: base.To, ProviderModel: samples["provider_model"]}, request: usagePageOptions{"time", "desc", 50, 50}})
 	cases = append(cases, queryCase{name: "overview_minute", endpoint: "overview", filter: base, granularity: "minute"})
+	cohorts := make(map[usageFilter]int)
+	for i := range cases {
+		test := &cases[i]
+		test.filter = benchmarkRetainedUsageFilter(test.filter, end)
+		if _, checked := cohorts[test.filter]; checked {
+			continue
+		}
+		size, err := verifyBenchmarkUsageCohort(store, test.filter, end)
+		if err != nil {
+			b.Fatalf("benchmark %s has unequal request populations: %v", test.name, err)
+		}
+		cohorts[test.filter] = size
+	}
 	for _, test := range cases {
+		size := cohorts[test.filter]
 		if test.endpoint == "" {
 			test.endpoint = "dashboard"
 		}
@@ -1419,35 +1466,42 @@ func BenchmarkUsageQueries(b *testing.B) {
 			}
 			b.Run(test.endpoint+"/"+test.name+"/"+implementation, func(b *testing.B) {
 				b.ReportAllocs()
+				b.ReportMetric(float64(size), "cohort_rows")
 				for index := 0; index < b.N; index++ {
 					var result any
 					var err error
 					switch test.endpoint {
 					case "overview":
 						if original {
-							result, err = store.referenceUsageOverview(test.filter, test.granularity)
+							result, err = store.referenceUsageOverviewAt(test.filter, test.granularity, end)
 						} else {
-							result, err = store.Overview(test.filter, test.granularity)
+							var report usageDashboard
+							report, err = store.queryUsageAt(test.filter, test.granularity, nil, nil, end)
+							result = report.Overview
 						}
 					case "groups":
 						options := test.group
 						if original {
-							result, err = store.referenceUsageGroups(test.filter, options.Dimension, options.Sort, options.Order, options.Offset, options.Limit)
+							result, err = store.referenceUsageGroupsAt(test.filter, options.Dimension, options.Sort, options.Order, options.Offset, options.Limit, end)
 						} else {
-							result, err = store.Groups(test.filter, options.Dimension, options.Sort, options.Order, options.Offset, options.Limit)
+							var report usageDashboard
+							report, err = store.queryUsageAt(test.filter, "", &options, nil, end)
+							result = report.Groups
 						}
 					case "requests":
 						options := test.request
 						if original {
-							result, err = store.referenceUsageRequests(test.filter, options.Sort, options.Order, options.Offset, options.Limit)
+							result, err = store.referenceUsageRequestsAt(test.filter, options.Sort, options.Order, options.Offset, options.Limit, end)
 						} else {
-							result, err = store.Requests(test.filter, options.Sort, options.Order, options.Offset, options.Limit)
+							var report usageDashboard
+							report, err = store.queryUsageAt(test.filter, "", nil, &options, end)
+							result = report.Requests
 						}
 					default:
 						if original {
-							result, err = store.referenceUsageDashboard(test.filter, test.granularity, test.group, test.request)
+							result, err = store.referenceUsageDashboardAt(test.filter, test.granularity, test.group, test.request, end)
 						} else {
-							result, err = store.Dashboard(test.filter, test.granularity, test.group, test.request)
+							result, err = store.queryUsageAt(test.filter, test.granularity, &test.group, &test.request, end)
 						}
 					}
 					if err != nil {
@@ -1462,7 +1516,53 @@ func BenchmarkUsageQueries(b *testing.B) {
 	}
 }
 
-func (store *usageStore) referenceUsageDashboard(filter usageFilter, granularity string, groups usageGroupOptions, requests usagePageOptions) (usageDashboard, error) {
+func benchmarkRetainedUsageFilter(filter usageFilter, asOf time.Time) usageFilter {
+	if cutoff := usageRetentionCutoff(asOf); filter.From.Before(cutoff) {
+		filter.From = cutoff
+	}
+	if filter.To.IsZero() || filter.To.After(asOf) {
+		filter.To = asOf
+	}
+	return filter
+}
+
+func verifyBenchmarkUsageCohort(store *usageStore, filter usageFilter, asOf time.Time) (int, error) {
+	original, err := store.referenceUsageRecords(filter)
+	if err != nil {
+		return 0, err
+	}
+	bounds, err := newUsageReadBounds(filter, usageRetentionCutoff(asOf))
+	if err != nil {
+		return 0, err
+	}
+	n, mismatch := 0, false
+	err = store.readSnapshot(func(conn *sql.Conn, _ int) error {
+		if err := scanUsageRecords(conn, bounds, filter, func(item storedUsageRecord) {
+			if n >= len(original) || item.Sequence != original[n].Sequence || !item.RequestedAt.Equal(original[n].RequestedAt) {
+				mismatch = true
+			}
+			n++
+		}); err != nil {
+			return err
+		}
+		if mismatch || n != len(original) {
+			return fmt.Errorf("original count %d, streaming count %d or ordered identities differ", len(original), n)
+		}
+		if !filter.hasDimensions() {
+			indexed, err := countUsageRecords(conn, bounds)
+			if err != nil {
+				return err
+			}
+			if indexed != n {
+				return fmt.Errorf("indexed request count %d differs from the checked cohort %d", indexed, n)
+			}
+		}
+		return nil
+	})
+	return n, err
+}
+
+func (store *usageStore) referenceUsageDashboardAt(filter usageFilter, granularity string, groups usageGroupOptions, requests usagePageOptions, now time.Time) (usageDashboard, error) {
 	var result usageDashboard
 	var workers sync.WaitGroup
 	errorsSeen := make(chan error, 3)
@@ -1470,19 +1570,19 @@ func (store *usageStore) referenceUsageDashboard(filter usageFilter, granularity
 	go func() {
 		defer workers.Done()
 		var err error
-		result.Overview, err = store.referenceUsageOverview(filter, granularity)
+		result.Overview, err = store.referenceUsageOverviewAt(filter, granularity, now)
 		errorsSeen <- err
 	}()
 	go func() {
 		defer workers.Done()
 		var err error
-		result.Groups, err = store.referenceUsageGroups(filter, groups.Dimension, groups.Sort, groups.Order, groups.Offset, groups.Limit)
+		result.Groups, err = store.referenceUsageGroupsAt(filter, groups.Dimension, groups.Sort, groups.Order, groups.Offset, groups.Limit, now)
 		errorsSeen <- err
 	}()
 	go func() {
 		defer workers.Done()
 		var err error
-		result.Requests, err = store.referenceUsageRequests(filter, requests.Sort, requests.Order, requests.Offset, requests.Limit)
+		result.Requests, err = store.referenceUsageRequestsAt(filter, requests.Sort, requests.Order, requests.Offset, requests.Limit, now)
 		errorsSeen <- err
 	}()
 	workers.Wait()
@@ -1497,6 +1597,10 @@ func (store *usageStore) referenceUsageDashboard(filter usageFilter, granularity
 
 // The bulk queries below preserve the original algorithm for real-data parity checks and benchmarks.
 func (store *usageStore) referenceUsageOverview(filter usageFilter, granularity string) (usageOverview, error) {
+	return store.referenceUsageOverviewAt(filter, granularity, time.Now().UTC())
+}
+
+func (store *usageStore) referenceUsageOverviewAt(filter usageFilter, granularity string, now time.Time) (usageOverview, error) {
 	records, err := store.referenceUsageRecords(filter)
 	if err != nil {
 		return usageOverview{}, err
@@ -1506,7 +1610,6 @@ func (store *usageStore) referenceUsageOverview(filter usageFilter, granularity 
 		return usageOverview{}, err
 	}
 	resolver := newModelPriceResolver(book.Prices, book.SyncSettings)
-	now := time.Now().UTC()
 	overview := usageOverview{
 		SchemaVersion: usageSchemaVersion,
 		GeneratedAt:   now,
@@ -1615,6 +1718,10 @@ func (store *usageStore) referenceUsageOverview(filter usageFilter, granularity 
 }
 
 func (store *usageStore) referenceUsageGroups(filter usageFilter, dimension, sortField, order string, offset, limit int) (usageGroupPage, error) {
+	return store.referenceUsageGroupsAt(filter, dimension, sortField, order, offset, limit, time.Now().UTC())
+}
+
+func (store *usageStore) referenceUsageGroupsAt(filter usageFilter, dimension, sortField, order string, offset, limit int, now time.Time) (usageGroupPage, error) {
 	records, err := store.referenceUsageRecords(filter)
 	if err != nil {
 		return usageGroupPage{}, err
@@ -1683,10 +1790,14 @@ func (store *usageStore) referenceUsageGroups(filter usageFilter, dimension, sor
 	})
 	total := len(items)
 	items = paginateGroups(items, offset, limit)
-	return usageGroupPage{SchemaVersion: usageSchemaVersion, GeneratedAt: time.Now().UTC(), Dimension: dimension, Total: total, Offset: offset, Limit: limit, Items: items}, nil
+	return usageGroupPage{SchemaVersion: usageSchemaVersion, GeneratedAt: now, Dimension: dimension, Total: total, Offset: offset, Limit: limit, Items: items}, nil
 }
 
 func (store *usageStore) referenceUsageRequests(filter usageFilter, sortField, order string, offset, limit int) (usageRequestPage, error) {
+	return store.referenceUsageRequestsAt(filter, sortField, order, offset, limit, time.Now().UTC())
+}
+
+func (store *usageStore) referenceUsageRequestsAt(filter usageFilter, sortField, order string, offset, limit int, now time.Time) (usageRequestPage, error) {
 	records, err := store.referenceUsageRecords(filter)
 	if err != nil {
 		return usageRequestPage{}, err
@@ -1720,7 +1831,7 @@ func (store *usageStore) referenceUsageRequests(filter usageFilter, sortField, o
 		}
 		items = items[offset:end]
 	}
-	return usageRequestPage{SchemaVersion: usageSchemaVersion, GeneratedAt: time.Now().UTC(), PriceBookRevision: book.Revision, Total: total, Offset: offset, Limit: limit, Items: items}, nil
+	return usageRequestPage{SchemaVersion: usageSchemaVersion, GeneratedAt: now, PriceBookRevision: book.Revision, Total: total, Offset: offset, Limit: limit, Items: items}, nil
 }
 
 func compareReferenceRequests(left, right usageRequestDetail, field string) int {

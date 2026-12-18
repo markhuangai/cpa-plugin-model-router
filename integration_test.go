@@ -755,7 +755,10 @@ func TestNativeUnloadAndAccountingDiagnostics(t *testing.T) {
 				t.Fatal(err)
 			}
 			for index := 0; index < groups; index++ {
-				if err := store.Record(storedUsageRecord{RequestedAt: now, Provider: "openai", ExecutorType: "openai", ProviderModel: fmt.Sprintf("legacy-model-%03d", index), AccountingMode: accountingModeInputExcludesCache, InputTokens: 100, CacheReadTokens: 20, CacheCreationTokens: 5}); err != nil {
+				row := storedUsageRecord{RequestedAt: now, Attribution: attributionDirect,
+					Provider: "openai", ExecutorType: "openai", ProviderModel: fmt.Sprintf("legacy-model-%03d", index),
+					AccountingMode: accountingModeInputExcludesCache, InputTokens: 100, CacheReadTokens: 20, CacheCreationTokens: 5}
+				if err := store.Record(row); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -1796,30 +1799,66 @@ func verifyModelRouterManagementUI(t *testing.T, baseURL string, logs *smokeSync
 	}
 }
 
+const smokeOutputLimit = 4 << 20
+const smokeOutputOmitted = "[earlier fixture output omitted]\n"
+
+// A named buffer is intentional. Embedding bytes.Buffer would expose its
+// unsynchronized ReadFrom/WriteString and let io.Copy bypass the bound.
 type smokeSyncBuffer struct {
-	sync.Mutex
-	bytes.Buffer
+	mu             sync.Mutex
+	data           bytes.Buffer
+	omitted        bool
+	partialInitial bool
 }
 
 func (buffer *smokeSyncBuffer) Write(payload []byte) (int, error) {
-	buffer.Lock()
-	defer buffer.Unlock()
-	return buffer.Buffer.Write(payload)
+	buffer.mu.Lock()
+	defer buffer.mu.Unlock()
+	n := len(payload)
+	if buffer.omitted || n > smokeOutputLimit-buffer.data.Len() {
+		buffer.omitted = true
+		limit := smokeOutputLimit - len(smokeOutputOmitted)
+		switch {
+		case n > limit:
+			cut := n - limit
+			buffer.data.Reset()
+			buffer.partialInitial = payload[cut-1] != '\n'
+			payload = payload[cut:]
+		case buffer.data.Len() > limit-n:
+			cut := buffer.data.Len() - (limit - n)
+			discarded := buffer.data.Next(cut)
+			buffer.partialInitial = discarded[len(discarded)-1] != '\n'
+		}
+	}
+	_, err := buffer.data.Write(payload)
+	return n, err
 }
 
 func (buffer *smokeSyncBuffer) String() string {
-	buffer.Lock()
-	defer buffer.Unlock()
-	return buffer.Buffer.String()
+	buffer.mu.Lock()
+	defer buffer.mu.Unlock()
+	data := buffer.data.Bytes()
+	if !buffer.omitted {
+		return string(data)
+	}
+	// Avoid presenting the partial first line as a complete diagnostic.
+	// Still show a useful raw tail if the entire recent output is one line.
+	if buffer.partialInitial {
+		if newline := bytes.IndexByte(data, '\n'); newline >= 0 {
+			data = data[newline+1:]
+		}
+	}
+	return smokeOutputOmitted + string(data)
 }
 
 func runSmokeCommand(t *testing.T, dir, name string, arguments ...string) {
 	t.Helper()
 	command := exec.Command(name, arguments...)
 	command.Dir = dir
-	output, err := command.CombinedOutput()
-	if err != nil {
-		t.Fatalf("%s %s failed: %v\n%s", name, strings.Join(arguments, " "), err, output)
+	var output smokeSyncBuffer
+	command.Stdout, command.Stderr = &output, &output
+	if err := command.Run(); err != nil {
+		t.Fatalf("%s %s failed: %v\n%s", name, strings.Join(arguments, " "), err, output.String())
 	}
 }
 
@@ -1985,7 +2024,8 @@ func reserveLocalPort(t *testing.T) int {
 
 type smokeCPAProcess struct {
 	command  *exec.Cmd
-	done     chan error
+	done     chan struct{} // closed after the one command.Wait
+	waitErr  error         // read only after observing done
 	logs     *smokeSyncBuffer
 	stopOnce sync.Once
 }
@@ -2024,15 +2064,14 @@ func startSmokeCPA(t *testing.T, binary, configPath, baseURL string, extraArgs .
 	t.Cleanup(denyExternal.Close)
 	command := exec.Command(binary, append([]string{"--config", configPath, "-local-model"}, extraArgs...)...)
 	command.Dir = filepath.Dir(configPath)
-	for _, entry := range command.Environ() {
-		key, _, _ := strings.Cut(entry, "=")
-		switch strings.ToUpper(key) {
-		case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY":
-			continue
-		}
-		command.Env = append(command.Env, entry)
+	// Pinned CPA loads .env in its working directory before selecting token
+	// stores. Never inherit a HOME, store DSN, deployment flag, or secrets;
+	// PostgreSQL and similar transports do not honor HTTP proxy settings.
+	if _, err := os.Lstat(filepath.Join(command.Dir, ".env")); !os.IsNotExist(err) {
+		t.Fatal("the CPA fixture working directory must not contain .env")
 	}
-	command.Env = append(command.Env,
+	command.Env = append(recoveryFixtureChildEnvironment(t),
+		"WRITABLE_PATH="+command.Dir,
 		"HTTP_PROXY="+denyExternal.URL,
 		"HTTPS_PROXY="+denyExternal.URL,
 		"ALL_PROXY="+denyExternal.URL,
@@ -2043,16 +2082,19 @@ func startSmokeCPA(t *testing.T, binary, configPath, baseURL string, extraArgs .
 	if err := command.Start(); err != nil {
 		t.Fatal(err)
 	}
-	process := &smokeCPAProcess{command: command, done: make(chan error, 1), logs: logs}
-	go func() { process.done <- command.Wait() }()
+	process := &smokeCPAProcess{command: command, done: make(chan struct{}), logs: logs}
+	go func() {
+		process.waitErr = command.Wait()
+		close(process.done)
+	}()
 	t.Cleanup(process.Stop)
 
 	client := &http.Client{Timeout: time.Second}
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
 		select {
-		case err := <-process.done:
-			t.Fatalf("CLIProxyAPI exited before becoming ready: %v\n%s", err, logs.String())
+		case <-process.done:
+			t.Fatalf("CLIProxyAPI exited before becoming ready: %v\n%s", process.waitErr, logs.String())
 		default:
 		}
 		request, err := http.NewRequest(http.MethodGet, baseURL+"/v1/models", nil)

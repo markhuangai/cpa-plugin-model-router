@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -55,22 +56,82 @@ func (store *usageStore) Dashboard(filter usageFilter, granularity string, group
 }
 
 func (store *usageStore) queryUsage(filter usageFilter, granularity string, groups *usageGroupOptions, requests *usagePageOptions) (usageDashboard, error) {
+	return store.queryUsageAt(filter, granularity, groups, requests, time.Now().UTC())
+}
+
+var (
+	minSQLiteUsageTime = time.Unix(0, math.MinInt64)
+	maxSQLiteUsageTime = time.Unix(0, math.MaxInt64)
+)
+
+func validateUsageTimestamp(field string, stamp time.Time) error {
+	// time.Parse accepts RFC3339 years outside SQLite's signed Unix ns.
+	// Compare instants before invoking UnixNano, whose result is undefined
+	// outside this interval, including for explicitly supplied year 0001.
+	if stamp.Before(minSQLiteUsageTime) || stamp.After(maxSQLiteUsageTime) {
+		return fmt.Errorf("%s is outside the supported timestamp range", field)
+	}
+	return nil
+}
+
+type usageReadBounds struct {
+	fromNS, toNS int64
+	hasTo        bool
+}
+
+func newUsageReadBounds(filter usageFilter, cutoff time.Time) (usageReadBounds, error) {
+	if err := validateUsageTimestamp("retention cutoff", cutoff); err != nil {
+		return usageReadBounds{}, err
+	}
+	lower := cutoff
+	if !filter.From.IsZero() {
+		if err := validateUsageTimestamp("from", filter.From); err != nil {
+			return usageReadBounds{}, err
+		}
+		if filter.From.After(lower) {
+			lower = filter.From
+		}
+	}
+	bounds := usageReadBounds{fromNS: lower.UnixNano()}
+	if !filter.To.IsZero() {
+		if err := validateUsageTimestamp("to", filter.To); err != nil {
+			return usageReadBounds{}, err
+		}
+		bounds.toNS, bounds.hasTo = filter.To.UnixNano(), true
+	}
+	return bounds, nil
+}
+
+func (store *usageStore) queryUsageAt(filter usageFilter, granularity string, groups *usageGroupOptions, requests *usagePageOptions, now time.Time) (usageDashboard, error) {
+	cutoff := usageRetentionCutoff(now)
+	// The SQL bound is independent of the UI's effective From/To values.
+	// Every SQL count, page and scan must enforce the retention floor even
+	// when the caller asks for a wholly expired range.
+	bounds, err := newUsageReadBounds(filter, cutoff)
+	if err != nil {
+		return usageDashboard{}, err
+	}
+	if filter.From.Before(cutoff) {
+		filter.From = cutoff
+		if !filter.To.IsZero() && filter.To.Before(cutoff) {
+			filter.From = filter.To // empty half-open range; never widen the caller's end
+		}
+	}
 	var result usageDashboard
 	var diagnostics *usageAccountingDiagnostics
 	if granularity != "" && nativeDiagnosticsAvailable() {
 		diagnostics = &usageAccountingDiagnostics{operation: diagnosticOperationID(), started: time.Now(), filter: filter, groups: make(map[accountingDiagnosticKey]accountingDiagnosticTotals)}
 	}
-	err := store.readSnapshot(func(connection *sql.Conn, retentionDays int) error {
+	err = store.readSnapshotScoped(func(connection *sql.Conn, _ int) error {
 		book, err := priceBookFromSQLite(connection)
 		if err != nil {
 			return err
 		}
-		now := time.Now().UTC()
 		result = usageDashboard{SchemaVersion: usageSchemaVersion, GeneratedAt: now, PriceBookRevision: book.Revision}
 		resolver := newModelPriceResolver(book.Prices, book.SyncSettings)
 		var overview *usageOverviewAccumulator
 		if granularity != "" {
-			overview = newUsageOverviewAccumulator(filter, granularity, now, retentionDays, store.LastError())
+			overview = newUsageOverviewAccumulator(filter, granularity, now, cutoff, store.LastError())
 		}
 		var grouped *usageGroupsAccumulator
 		if groups != nil {
@@ -82,7 +143,7 @@ func (store *usageStore) queryUsage(filter usageFilter, granularity string, grou
 		if requests != nil && !indexed {
 			selection = newUsageRequestSelection(*requests, withCosts)
 			if requests.Offset > 0 {
-				total, err := countUsageRecords(connection, filter)
+				total, err := countUsageRecords(connection, bounds)
 				if err != nil {
 					return err
 				}
@@ -92,7 +153,7 @@ func (store *usageStore) queryUsage(filter usageFilter, granularity string, grou
 			}
 		}
 		if overview != nil || grouped != nil || selection != nil {
-			err := scanUsageRecords(connection, filter, func(record storedUsageRecord) {
+			err := scanUsageRecords(connection, bounds, filter, func(record storedUsageRecord) {
 				var cost estimatedCost
 				if withCosts {
 					cost = estimateUsageCost(record, resolver)
@@ -121,11 +182,11 @@ func (store *usageStore) queryUsage(filter usageFilter, granularity string, grou
 			result.Groups = grouped.finish(*groups, now)
 		}
 		if indexed {
-			total, err := countUsageRecords(connection, filter)
+			total, err := countUsageRecords(connection, bounds)
 			if err != nil {
 				return err
 			}
-			items, err := indexedUsageRequestPage(connection, filter, *requests, resolver)
+			items, err := indexedUsageRequestPage(connection, bounds, *requests, resolver)
 			if err != nil {
 				return err
 			}
@@ -134,12 +195,11 @@ func (store *usageStore) queryUsage(filter usageFilter, granularity string, grou
 			result.Requests = selection.finish(resolver, book.Revision, now)
 		}
 		return nil
-	})
+	}, true)
 	if diagnostics != nil {
 		diagnostics.finish(result.PriceBookRevision, err)
 	}
 	if err != nil {
-		store.recordError(err)
 		return usageDashboard{}, err
 	}
 	return result, nil
@@ -149,15 +209,15 @@ func (filter usageFilter) hasDimensions() bool {
 	return filter.Attribution != "" || filter.RouterModel != "" || filter.ProviderModel != "" || filter.Source != "" || filter.ServiceTier != "" || filter.Result != ""
 }
 
-func countUsageRecords(connection *sql.Conn, filter usageFilter) (int, error) {
-	where, args := usageTimeWhere(filter)
+func countUsageRecords(connection *sql.Conn, bounds usageReadBounds) (int, error) {
+	where, args := usageTimeWhere(bounds)
 	var count int
 	err := connection.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM requests`+where, args...).Scan(&count)
 	return count, err
 }
 
-func indexedUsageRequestPage(connection *sql.Conn, filter usageFilter, options usagePageOptions, resolver modelPriceResolver) ([]usageRequestDetail, error) {
-	where, args := usageTimeWhere(filter)
+func indexedUsageRequestPage(connection *sql.Conn, bounds usageReadBounds, options usagePageOptions, resolver modelPriceResolver) ([]usageRequestDetail, error) {
+	where, args := usageTimeWhere(bounds)
 	order := " DESC"
 	if options.Order == "asc" {
 		order = " ASC"
@@ -175,7 +235,7 @@ func indexedUsageRequestPage(connection *sql.Conn, filter usageFilter, options u
 		}
 		var record storedUsageRecord
 		if err := json.Unmarshal(value, &record); err != nil {
-			return nil, fmt.Errorf("decode usage record: %w", err)
+			return nil, invalidRetentionData("decode stored usage record")
 		}
 		record.recoverProviderModel()
 		items = append(items, requestDetail(record, resolver))
@@ -192,9 +252,9 @@ type usageOverviewAccumulator struct {
 	sources, serviceTiers, results map[string]struct{}
 }
 
-func newUsageOverviewAccumulator(filter usageFilter, granularity string, now time.Time, retentionDays int, storageError string) *usageOverviewAccumulator {
+func newUsageOverviewAccumulator(filter usageFilter, granularity string, now, cutoff time.Time, storageError string) *usageOverviewAccumulator {
 	return &usageOverviewAccumulator{
-		overview:    usageOverview{SchemaVersion: usageSchemaVersion, GeneratedAt: now, From: filter.From, To: filter.To, RetainedSince: now.AddDate(0, 0, -retentionDays), StorageError: storageError},
+		overview:    usageOverview{SchemaVersion: usageSchemaVersion, GeneratedAt: now, From: filter.From, To: filter.To, RetainedSince: cutoff, StorageError: storageError},
 		granularity: granularity, series: make(map[string]*usageSeriesPoint), routerModels: make(map[usageRouterKey]*usageModelStats), providerModels: make(map[string]*usageModelStats),
 		sources: make(map[string]struct{}), serviceTiers: make(map[string]struct{}), results: make(map[string]struct{}),
 	}
