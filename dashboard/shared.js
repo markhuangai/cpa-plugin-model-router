@@ -115,23 +115,27 @@ function readCPAStorageValue(storage,name){
   }
   return parseStoredValue(decoded);
 }
-function readCPAAuthStoreKey(storage){
-  const auth=readCPAStorageValue(storage,'cli-proxy-auth');
-  if(!auth||typeof auth!=='object')return '';
-  return firstText(auth.state&&auth.state.managementKey,auth.managementKey);
+function isManagerStore(record){
+  const state=record?.state??record;
+  return state?.sessionMode==='manager_embedded'||
+    [state?.apiBase,state?.sessionPanelBase].some(base=>typeof base==='string'&&/\/api\/v2\/cpamp\/?$/.test(base));
 }
-function cpaStoredManagementKey(){
-  const session=safeSessionStorage();
-  const local=safeLocalStorage();
-  for(const storage of [local,session]){
-    if(readStorageText(storage,'cli-proxy-auth').startsWith(CPA_STORAGE_PREFIX))return readCPAAuthStoreKey(storage);
+function directKeyCandidates(){
+  const session=safeSessionStorage(),local=safeLocalStorage();
+  const stores=[local,session].map(storage=>({storage,record:readCPAStorageValue(storage,'cli-proxy-auth')}));
+  const keyOf=record=>firstText(record?.state?.managementKey,record?.managementKey);
+  const managerKeys=new Set(stores.filter(({record})=>isManagerStore(record)).map(({record})=>keyOf(record)));
+  const safe=value=>{const key=firstText(value);return managerKeys.has(key)?'':key};
+  // Loose legacy keys have no owner or audience; never revive them beside a Manager session.
+  if(stores.some(({record})=>isManagerStore(record))){
+    return [safe(keyEl.value),...stores.filter(({record})=>!isManagerStore(record)).map(({record})=>safe(keyOf(record)))];
   }
-  return firstText(
-    readCPAStorageValue(session,'managementKey'),
-    readCPAStorageValue(local,'managementKey'),
-    readCPAAuthStoreKey(session),
-    readCPAAuthStoreKey(local)
+  const current=stores.find(({storage})=>readStorageText(storage,'cli-proxy-auth').startsWith(CPA_STORAGE_PREFIX));
+  const stored=current?safe(keyOf(current.record)):firstText(
+    safe(readCPAStorageValue(session,'managementKey')),safe(readCPAStorageValue(local,'managementKey')),
+    safe(keyOf(stores[1].record)),safe(keyOf(stores[0].record))
   );
+  return [safe(keyEl.value.trim()),stored,safe(readStorageText(session,SESSION_KEY))];
 }
 function recentRejectedManagementKey(){
   const storage=safeSessionStorage();
@@ -164,16 +168,10 @@ function rejectManagementKey(key){
   keyEl.value='';
   showFallbackKeyInput('The saved CPAMC management key was rejected. Enter the current key.');
 }
-function managementKey(){
-  const typed=keyEl.value.trim();
+function directManagementKey(){
+  const [typed,...candidates]=directKeyCandidates();
   const rejected=recentRejectedManagementKey();
-  let key=typed;
-  if(!key){
-    for(const candidate of [cpaStoredManagementKey(),readStorageText(safeSessionStorage(),SESSION_KEY)]){
-      const value=firstText(candidate);
-      if(value&&value!==rejected){key=value;break}
-    }
-  }
+  const key=typed||candidates.find(value=>value&&value!==rejected)||'';
   if(key){
     keyEl.value=key;
     writeStorageText(safeSessionStorage(),SESSION_KEY,key);
@@ -214,7 +212,7 @@ function observeHostTheme(){
 }
 function setBusy(value){
   state.busy=value;
-  connectEl.disabled=value;
+  connectEl.disabled=value||pinnedManagementContext?.mode==='blocked';
   saveEl.disabled=value;
   reloadEl.disabled=value;
   addRouteEl.disabled=value;
@@ -230,28 +228,417 @@ function setAuthNote(message,tone='info'){
   authNoteEl.textContent=message;
   authNoteEl.dataset.tone=tone;
 }
-async function requestCPAJSON(url,key,options={},rejectKey=false,metadata){
-  const headers=Object.assign({Accept:'application/json'},options.headers||{});
-  if(key)headers.Authorization='Bearer '+key;
-  const response=await fetch(url,Object.assign({},options,{headers}));
-  if(metadata){
-    metadata.status=response.status;
-    metadata.version=response.headers.get('X-CPA-Version');
-    metadata.etag=response.headers.get('ETag');
-  }
-  const text=await response.text();
-  let payload={};
-  if(text){try{payload=JSON.parse(text)}catch(_error){payload={message:text}}}
-  if(!response.ok){
-    if(rejectKey&&response.status===401)rejectManagementKey(key);
-    const error=new Error(payload?.message||payload?.error||('CPA returned HTTP '+response.status));
-    error.status=response.status;
+const PLUGIN_ROOT='/v0/management/plugins/model-router';
+const PLUGIN_LIST='/v8/management/plugins';
+const SCOPED_ROOT='/v8/management/plugin-routes/model-router';
+const pluginMethods=new Map([
+  ['GET',new Set(['catalog','activity','activity/detail','usage/dashboard','usage/overview','usage/groups','usage/requests','usage/prices','usage/preferences'])],
+  ['POST',new Set(['validate','usage/prices/sync','usage/reset'])],
+  ['PUT',new Set(['usage/prices','usage/preferences'])]
+]);
+// CPAMP reserves both ancestors and descendants of each namespace. Descendants of listed roots are implicit.
+const reservedPrefixes=['/.well-known','/favicon.ico','/apple-touch-icon.png','/assets','/health','/healthz','/keepalive','/management.html','/models','/setup','/status','/v0','/v1','/v1beta','/v8','/openai/v1','/backend-api/codex','/api/provider','/api/v2','/api/gateway','/callback','/anthropic/callback','/codex/callback','/antigravity/callback','/devin/callback','/usage-service','/internal'];
+const reconnectMessage='Reopen Model Router from an updated CPAMP Full Web Manager with a verified routing context.';
+const registrationMessage='Check that Model Router is enabled and registered on CPA v8.1.29 or later, and that CPAMP supports plugin discovery and scoped routes. Then reload.';
+const configBridgeMessage='Check CPAMP’s versioned configuration bridge and CPA v8.1.29 or later, then reload.';
+let pinnedManagementContext=null,bridgeAuth=null,discoveryEntry=null;
+let rejectedBridgeSession=false,authSequence=0,operationSequence=0,discoverySequence=0;
+function validControlPrefix(path){
+  if(typeof path!=='string'||path.length>128||!/^\/[A-Za-z0-9._~$&+,/:;=@-]+$/.test(path))return false;
+  if(path.slice(1).split('/').some(segment=>!segment||segment==='.'||segment==='..'))return false;
+  return !reservedPrefixes.some(value=>value===path||value.startsWith(path+'/')||path.startsWith(value+'/'));
+}
+function inspectManagementContext(){
+  const origin=window.origin??window.location.origin;
+  if(origin==='null')return {mode:'blocked'};
+  const parent=window.parent;
+  if(!parent||parent===window)return {mode:'direct'};
+  let doc;
+  try{doc=parent.document}catch(_error){return {mode:'direct'}}
+  if(!doc)return {mode:'direct'};
+  try{
+    const marker=doc.getElementById('cpamp-routing-context');
+    if(!marker)return {mode:'direct'};
+    const loc=parent.location;
+    if(loc.origin!==origin)return {mode:'blocked'};
+    const loopbackHTTP=loc.protocol==='http:'&&['localhost','127.0.0.1','[::1]'].includes(loc.hostname);
+    if(loc.protocol!=='https:'&&!loopbackHTTP){
+      return {mode:'blocked',message:'Reopen Model Router from CPAMP Full Web over HTTPS. HTTP is allowed only on localhost, 127.0.0.1, or [::1].'};
+    }
+    if(marker.localName!=='script'||marker.getAttribute('type')!=='application/json'||
+       doc.querySelectorAll('#cpamp-routing-context').length!==1)return {mode:'blocked'};
+    const context=JSON.parse(marker.textContent),prefix=context?.verifiedEffectiveControlBasePath;
+    if(context?.state!=='verified_effective'||!validControlPrefix(prefix)||
+       !(loc.pathname===prefix||loc.pathname.startsWith(prefix+'/'))||
+       !Number.isSafeInteger(context.revision)||context.revision<=0)return {mode:'blocked'};
+    return {mode:'bridge',base:origin+prefix+'/api/v2/cpamp',revision:context.revision,
+      cookies:Boolean(doc.querySelector('meta[name="cpamp-edge-auth-same-origin-cookies"][content="true"]'))};
+  }catch(_error){return {mode:'blocked'}}
+}
+function bridgeError(cause,message,status,persistent=false){
+  return Object.assign(new Error(message),{bridgeCause:cause,status,persistent});
+}
+function showBridgeError(error){
+  showFallbackKeyInput(error.message);
+  setAuthNote(error.message,'error');
+}
+function safeHostVersion(value){
+  return typeof value==='string'&&/^(?:v?\d{1,5}\.\d{1,5}\.\d{1,5}|dev|unknown)$/i.test(value)?value:null;
+}
+const omittedLogFields='control prefix, query values, credentials, headers, digests, versions of configuration, payloads, aliases, raw errors';
+function traceFields(){
+  return {mode:pinnedManagementContext?.mode??'direct',context_revision:pinnedManagementContext?.revision??null,
+    auth_source:bridgeAuth?.source??(pinnedManagementContext?.mode==='direct'?'cpa':'none'),
+    discovery_id:null,cache:'none',generation:null,digest_present:false,version_available:false,
+    host_version:null,route_count:null,format:'unknown',attempt:1,status:null,omitted:omittedLogFields};
+}
+function requestTrace(namespace,fields){
+  const start=performance.now();
+  return (level,outcome,cause=null)=>console[level](namespace+' '+JSON.stringify({
+    ...fields,elapsed_ms:Math.round(performance.now()-start),outcome,cause
+  }));
+}
+function currentManagementContext(operation){
+  if(pinnedManagementContext?.mode==='blocked')throw pinnedManagementContext.error;
+  const next=inspectManagementContext(),previous=pinnedManagementContext;
+  if(next.mode==='blocked'||previous&&(previous.mode!==next.mode||previous.base!==next.base||
+     previous.revision!==next.revision||previous.cookies!==next.cookies)){
+    const cause=previous?'context_changed':'invalid_context',error=bridgeError(cause,next.message??reconnectMessage,null,true);
+    pinnedManagementContext={mode:'blocked',error};
+    bridgeAuth=null;discoveryEntry=null;
+    keyEl.value='';keyEl.disabled=true;connectEl.disabled=true;
+    showBridgeError(error);
+    const record=requestTrace('model_router.bridge',{...traceFields(),operation_id:operation??++operationSequence,
+      phase:'context',path:null,method:null,api:null});
+    record('info','start');record('error',cause,cause);
+    error.logged=true;
     throw error;
+  }
+  return pinnedManagementContext??=next;
+}
+function assignBridgeAuth(key,source,explicit=false){
+  if(!explicit&&key===(bridgeAuth?.key??'')&&source===(bridgeAuth?.source??'none'))return bridgeAuth;
+  discoveryEntry=null;
+  bridgeAuth=key?{key,source,epoch:++authSequence}:null;
+  return bridgeAuth;
+}
+function activeBridgeAuth(context){
+  if(bridgeAuth?.source==='manual')return bridgeAuth;
+  let key='';
+  if(!rejectedBridgeSession){
+    const session=readCPAStorageValue(safeLocalStorage(),'cli-proxy-auth')?.state;
+    if(session?.rememberPassword===true&&session.sessionMode==='manager_embedded'&&
+       session.apiBase===context.base&&session.sessionPanelBase===context.base)key=firstText(session.managementKey);
+  }
+  return assignBridgeAuth(key,key?'remembered':'none');
+}
+function managementKey(){
+  try{
+    const context=currentManagementContext();
+    return context.mode==='bridge'?(activeBridgeAuth(context)?.key??''):directManagementKey();
+  }catch(error){if(error.bridgeCause)return '';throw error}
+}
+function initializeManagementTransport(){
+  let context;
+  try{context=currentManagementContext()}catch(error){if(error.bridgeCause)return;throw error}
+  if(context.mode==='bridge'){
+    document.getElementById('auth-title').textContent='CPAMP Manager credential';
+    keyEl.placeholder='Enter the CPAMP Manager key';
+    keyEl.autocomplete='off';
+  }
+  if(managementKey())loadConfiguration();
+  else showFallbackKeyInput(context.mode==='bridge'?'Enter the CPAMP Manager key for this frame.':'CPAMC has no saved management key. Enter it for this browser session.');
+}
+function connectManagement(){
+  if(!confirmConfigurationReload())return;
+  let context;
+  try{context=currentManagementContext()}catch(error){if(error.bridgeCause)return;throw error}
+  if(context.mode==='bridge'&&keyEl.value.trim()){
+    assignBridgeAuth(keyEl.value.trim(),'manual',true);
+    keyEl.value='';
+  }
+  return loadConfiguration();
+}
+function checkBridgeAuth(auth,operation){
+  const context=currentManagementContext(operation);
+  if(activeBridgeAuth(context)!==auth)throw bridgeError('session_changed','The CPAMP Manager session changed. Reconnect and reload before continuing.');
+  return context;
+}
+function checkBridgeGuard(auth,guard){
+  if(guard&&((guard.epoch!==auth.epoch)||(guard.discovery_id!=null&&discoveryEntry?.id!==guard.discovery_id))){
+    throw bridgeError('session_changed','The Manager session or Model Router registration changed. Reload and review your edits before saving.');
+  }
+}
+function routeInfo(url,method){
+  if(typeof url!=='string'||/[#\u0000-\u001f\u007f]/.test(url))return null;
+  const path=url.split('?',1)[0];
+  if(path===CONFIG_API&&['GET','PATCH','PUT'].includes(method))return {path,config:true,wire:url};
+  if(!path.startsWith(PLUGIN_ROOT+'/')||!pluginMethods.get(method)?.has(path.slice(PLUGIN_ROOT.length+1)))return null;
+  return {path,config:false,wire:SCOPED_ROOT+url.slice('/v0/management'.length)};
+}
+function strongConfigurationVersion(value){return typeof value==='string'&&/^"[a-f0-9]{64}"$/i.test(value)}
+function copyResponseMetadata(response,meta,fields){
+  meta.status=response.status;
+  meta.version=response.headers.get('X-CPA-Version');
+  meta.etag=response.headers.get('ETag');
+  if(fields){
+    fields.status=meta.status;fields.host_version=safeHostVersion(meta.version);
+    fields.version_available=strongConfigurationVersion(meta.etag);
+  }
+}
+async function readManagementResponse(response){
+  const text=await response.text();
+  if(!text)return {};
+  try{return JSON.parse(text)}catch(_error){return {message:text}}
+}
+async function directRequest(url,key,options,metadata){
+  const headers=Object.assign({Accept:'application/json'},options.headers||{});
+  headers.Authorization='Bearer '+key;
+  const response=await fetch(url,{...options,headers});
+  copyResponseMetadata(response,metadata);
+  const payload=await readManagementResponse(response);
+  if(!response.ok){
+    if(response.status===401)rejectManagementKey(key);
+    throw Object.assign(new Error(payload?.message||payload?.error||('CPA returned HTTP '+response.status)),{status:response.status});
   }
   return payload;
 }
-async function requestManagementJSON(url,options={},metadata){
-  const key=managementKey();
-  if(!key)throw new Error('Enter the CPA management key.');
-  return requestCPAJSON(url,key,options,true,metadata);
+function requireActiveSignal(signal){
+  if(signal?.aborted)throw new DOMException('Request was cancelled.','AbortError');
+}
+function awaitRegistration(promise,signal){
+  if(!signal)return promise;
+  requireActiveSignal(signal);
+  return new Promise((resolve,reject)=>{
+    const abort=()=>reject(new DOMException('Request was cancelled.','AbortError'));
+    signal.addEventListener('abort',abort,{once:true});
+    promise.then(resolve,reject).finally(()=>signal.removeEventListener('abort',abort));
+  });
+}
+function registrationOf(payload){
+  const entries=Array.isArray(payload?.plugins)?payload.plugins.filter(item=>item?.id==='model-router'):[];
+  const row=entries[0],digest=row?.artifact_sha256;
+  if(payload?.plugins_enabled!==true||entries.length!==1||row.registered!==true||row.effective_enabled!==true||
+     row.fused!==false||!Number.isSafeInteger(row.runtime_generation)||row.runtime_generation<=0||
+     !Array.isArray(row.management_routes)||(Object.hasOwn(row,'artifact_sha256')&&(typeof digest!=='string'||!/^[a-f0-9]{64}$/i.test(digest)))){
+    throw bridgeError('invalid_registration',registrationMessage,null,true);
+  }
+  return {generation:row.runtime_generation,digest,routes:new Set(row.management_routes
+    .filter(route=>typeof route?.path==='string'&&typeof route.method==='string')
+    .map(route=>route.method+' '+route.path))};
+}
+function annotateIdentity(fields,registration){
+  fields.generation=registration.generation;fields.digest_present=Boolean(registration.digest);
+}
+function failureLevel(error){
+  return error.name==='AbortError'?'info':error.status===401||error.status===409||error.status===412||
+    ['session_changed','missing_key','validation_rejected'].includes(error.bridgeCause)?'warn':'error';
+}
+function bridgeFailure(error,fields,record){
+  const cause=error.bridgeCause??(error.name==='AbortError'?'cancelled':'request_failed');
+  if(error.logged){record('info','not_completed',cause);return}
+  record(failureLevel(error),cause,cause);
+  error.logged=true;
+  if(error.persistent)showBridgeError(error);
+}
+function checkBridgeSnapshot(auth,operation,signal,entry){
+  requireActiveSignal(signal);
+  const context=checkBridgeAuth(auth,operation);
+  if(entry&&discoveryEntry!==entry)throw bridgeError('session_changed','Plugin registration changed during this request. Reload to check the result.');
+  return context;
+}
+function isScopedMutation(fields){
+  // Validation is a prerequisite for a later config write, not a completed mutation.
+  return fields.phase==='scoped'&&fields.path!==VALIDATE_API&&['PUT','POST'].includes(fields.method);
+}
+function isRegistrationMismatch(cause){
+  return cause==='plugin_generation_mismatch'||cause==='plugin_artifact_mismatch';
+}
+async function bridgeFetch(wire,auth,options,metadata,fields,entry){
+  const checkSnapshot=(requiredEntry=entry)=>checkBridgeSnapshot(auth,fields.operation_id,options.signal,requiredEntry);
+  const context=checkSnapshot(),registration=entry?.registration;
+  const startupRoute=wire===PLUGIN_LIST||fields.path===CONFIG_API||fields.path===CATALOG_API;
+  const headers=new Headers(options.headers);
+  if(!headers.has('Accept'))headers.set('Accept','application/json');
+  headers.set('Authorization','Bearer '+auth.key);
+  headers.delete('X-CPA-Plugin-Generation');headers.delete('X-CPA-Plugin-SHA256');
+  if(registration){
+    headers.set('X-CPA-Plugin-Generation',String(registration.generation));
+    if(registration.digest)headers.set('X-CPA-Plugin-SHA256',registration.digest);
+  }
+  let response;
+  try{
+    response=await fetch(context.base+wire,{...options,method:fields.method,headers,mode:'same-origin',redirect:'error',
+      credentials:context.cookies?'same-origin':'omit',referrerPolicy:'no-referrer'});
+  }catch(error){
+    checkSnapshot();
+    if(error.name==='AbortError')throw error;
+    throw bridgeError('request_failed','The CPAMP bridge request failed. Check connectivity and the host bridge; redirects are not accepted.',null,startupRoute);
+  }
+  const status=response.status;
+  const redirected=response.redirected||response.type==='opaqueredirect';
+  const completedWrite=response.ok&&isScopedMutation(fields);
+  const possibleRetry=registration&&fields.method==='GET'&&fields.attempt===1&&status===409;
+  checkSnapshot(!redirected&&(completedWrite||possibleRetry)?null:entry);
+  if(redirected)throw bridgeError('redirect_rejected',reconnectMessage,null,true);
+  let payload;
+  if(status!==401){
+    try{payload=await readManagementResponse(response)}
+    catch(error){
+      checkSnapshot();
+      copyResponseMetadata(response,metadata,fields);
+      throw bridgeError('request_failed','The CPAMP response was interrupted. Reload to check the result.',status,startupRoute);
+    }
+  }
+  const mismatch=registration&&status===409&&isRegistrationMismatch(payload?.error);
+  // Refreshing discovery cannot undo an acknowledged mutation; an obsolete read may only recover from its exact identity mismatch.
+  checkSnapshot(completedWrite||(possibleRetry&&mismatch)?null:entry);
+  copyResponseMetadata(response,metadata,fields);
+  if(status===401){
+    rejectedBridgeSession=true;assignBridgeAuth('','none');keyEl.value='';
+    throw bridgeError('unauthorized','The CPAMP Manager key was rejected. Enter the current Manager key to reconnect.',401,true);
+  }
+  if(response.ok)return payload;
+  if(mismatch){
+    throw bridgeError(payload.error,'The Model Router registration changed. Review the operation and submit it again if needed.',status);
+  }
+  if(wire===PLUGIN_LIST)throw bridgeError('discovery_unavailable',registrationMessage,status,true);
+  if(fields.path===CONFIG_API&&![409,412].includes(status)){
+    const recovery=status===403?
+      'Check CPAMP Manager and edge access to the versioned configuration route, then reload.':
+      status===400&&['invalid_body','invalid_config'].includes(payload?.error)?
+        'CPA rejected the versioned configuration. Check the route settings, then reload.':configBridgeMessage;
+    const guidance=fields.method==='GET'?recovery:'CPA did not confirm the save. Copy your edits. '+recovery;
+    throw bridgeError('config_unavailable',guidance,status,true);
+  }
+  if(registration&&status===403){
+    throw bridgeError('scoped_access_denied','Check CPAMP Manager and edge access to the scoped Model Router routes, then reload.',status,true);
+  }
+  if(registration&&status===400&&['missing_plugin_generation','invalid_plugin_generation','invalid_plugin_sha256'].includes(payload?.error)){
+    throw bridgeError('identity_headers_rejected','Check that CPAMP forwards the Model Router registration headers, then reload.',status,true);
+  }
+  if(registration&&status===409&&['plugin_fused','plugin_route_owner_mismatch'].includes(payload?.error)){
+    throw bridgeError('registration_unavailable',registrationMessage,status,true);
+  }
+  if(registration&&((status===404&&payload?.error==='plugin_route_not_found')||
+      (fields.path===CATALOG_API&&[404,405,501].includes(status)))){
+    throw bridgeError('route_not_registered',registrationMessage,status,true);
+  }
+  if(fields.path===CATALOG_API){
+    if(status===503&&payload?.error==='catalog_unavailable'){
+      throw bridgeError('host_error','CPA provider models are unavailable.',status);
+    }
+    throw bridgeError('catalog_bridge_unavailable','Check the CPAMP bridge’s access to the Model Router catalog route, then reload.',status,true);
+  }
+  if(status===409&&payload?.error==='revision_conflict'&&
+      (fields.method==='PUT'&&fields.path===USAGE_API+'/prices'||
+       fields.method==='POST'&&fields.path===USAGE_API+'/prices/sync')){
+    throw bridgeError('pricing_conflict','The price book revision changed. Reload prices before submitting again.',status);
+  }
+  if(fields.path===VALIDATE_API&&[400,413,422].includes(status))throw bridgeError('validation_rejected','CPA rejected route validation. Check your route settings before saving.',status);
+  throw bridgeError(status===409||status===412?'conflict':'host_error','CPA returned HTTP '+status+'.',status);
+}
+function getDiscovery(auth,fields){
+  if(discoveryEntry){
+    fields.cache=discoveryEntry.registration?'hit':'shared';fields.discovery_id=discoveryEntry.id;
+    return discoveryEntry;
+  }
+  const entry={id:++discoverySequence,registration:null};
+  discoveryEntry=entry;fields.cache='miss';fields.discovery_id=entry.id;
+  const details={...traceFields(),operation_id:fields.operation_id,phase:'discovery',path:PLUGIN_LIST,api:'v8',
+    discovery_id:entry.id,cache:'miss',method:'GET',attempt:fields.attempt};
+  const record=requestTrace('model_router.bridge',details);
+  record('info','start');
+  entry.promise=(async()=>{
+    try{
+      const payload=await bridgeFetch(PLUGIN_LIST,auth,{cache:'no-store'}, {},details,entry);
+      checkBridgeSnapshot(auth,details.operation_id,undefined,entry);
+      entry.registration=registrationOf(payload);
+      annotateIdentity(details,entry.registration);
+      details.route_count=entry.registration.routes.size;details.format='management_routes';
+      record('info','success');
+      return entry.registration;
+    }catch(error){
+      if(discoveryEntry===entry)discoveryEntry=null;
+      bridgeFailure(error,details,record);
+      throw error;
+    }
+  })();
+  return entry;
+}
+async function requestBridge(route,auth,options,metadata,fields){
+  for(let attempt=1;attempt<=2;attempt++){
+    Object.assign(metadata,{status:null,etag:null,version:null,epoch:null,discovery_id:null});
+    Object.assign(fields,{attempt,status:null,host_version:null,version_available:false,cache:'none',
+      discovery_id:null,generation:null,digest_present:false});
+    if(auth&&route&&!route.config){
+      fields.discovery_id=discoveryEntry?.id??discoverySequence+1;
+      fields.cache=discoveryEntry?(discoveryEntry.registration?'hit':'shared'):'miss';
+      if(discoveryEntry?.registration)annotateIdentity(fields,discoveryEntry.registration);
+    }
+    const record=requestTrace('model_router.bridge',fields);
+    record('info','start');
+    let entry;
+    const responseMetadata={};
+    try{
+      if(!auth)throw bridgeError('missing_key','Enter the CPAMP Manager key to connect.',null,true);
+      if(!route)throw bridgeError('route_not_registered','This operation is not a Model Router management route.');
+      checkBridgeAuth(auth,fields.operation_id);checkBridgeGuard(auth,metadata.guard);
+      requireActiveSignal(options.signal);
+      if(route.config&&fields.method!=='GET'&&!strongConfigurationVersion(new Headers(options.headers).get('If-Match'))){
+        throw bridgeError('missing_version','A usable configuration version is required. Reload before saving.',null,true);
+      }
+      if(!route.config){
+        entry=getDiscovery(auth,fields);
+        const registration=await awaitRegistration(entry.promise,options.signal);
+        requireActiveSignal(options.signal);
+        checkBridgeAuth(auth,fields.operation_id);checkBridgeGuard(auth,metadata.guard);
+        if(discoveryEntry!==entry)throw bridgeError('session_changed','Plugin registration changed. Retry with the current registration.');
+        annotateIdentity(fields,registration);
+        if(!registration.routes.has(fields.method+' '+route.path)){
+          if(discoveryEntry===entry)discoveryEntry=null;
+          throw bridgeError('route_not_registered',registrationMessage,null,true);
+        }
+      }
+      const payload=await bridgeFetch(route.wire,auth,options,responseMetadata,fields,entry);
+      checkBridgeSnapshot(auth,fields.operation_id,options.signal,isScopedMutation(fields)?null:entry);
+      if(route.config&&fields.method!=='GET')discoveryEntry=null;
+      Object.assign(metadata,responseMetadata,{epoch:auth.epoch,discovery_id:entry?.id??null});
+      record('info','success');
+      return payload;
+    }catch(error){
+      if(error.status!=null&&error.status===responseMetadata.status)Object.assign(metadata,responseMetadata);
+      else if(responseMetadata.status!=null)Object.assign(fields,{status:null,host_version:null,version_available:false});
+      const mismatch=entry&&isRegistrationMismatch(error.bridgeCause);
+      const retry=mismatch&&fields.method==='GET'&&attempt===1;
+      if(entry&&discoveryEntry===entry&&(mismatch||['registration_unavailable','route_not_registered'].includes(error.bridgeCause))){
+        discoveryEntry=null;
+      }
+      if(mismatch&&fields.method==='GET'&&!retry){
+        error.persistent=true;
+        error.message=registrationMessage;
+      }
+      if(metadata.phase==='save'&&error.bridgeCause==='conflict')record('info','not_completed','conflict');
+      else bridgeFailure(error,fields,record);
+      if(!retry)throw error;
+    }finally{
+      metadata.transport={discovery_id:fields.discovery_id,cache:fields.cache,generation:fields.generation,
+        digest_present:fields.digest_present,attempt:fields.attempt};
+    }
+  }
+}
+async function requestManagementJSON(url,options={},metadata={}){
+  const operation=Number.isSafeInteger(metadata.operation_id)&&metadata.operation_id>0?metadata.operation_id:++operationSequence;
+  const context=currentManagementContext(operation);
+  const method=String(options.method??'GET').toUpperCase(),route=routeInfo(url,method);
+  if(context.mode==='direct'){
+    if(!route)throw new Error('Unknown Model Router management route.');
+    const key=directManagementKey();
+    if(!key)throw new Error('Enter the CPA management key.');
+    return directRequest(url,key,options,metadata);
+  }
+  const auth=activeBridgeAuth(context);
+  const fields={...traceFields(),operation_id:operation,phase:route?.config?'config':'scoped',
+    path:route?.path??null,api:'v8',method:['GET','PUT','PATCH','POST'].includes(method)?method:null};
+  return requestBridge(route,auth,options,metadata,fields);
 }

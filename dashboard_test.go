@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"net/http"
@@ -219,5 +220,143 @@ assert.deepEqual([...pricingModels].sort(), ['deepseek-v4.1-flash', 'gpt-5.4', '
 	cmd := exec.Command(node, "-e", script)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("node dashboard catalog check failed: %v\n%s", err, output)
+	}
+}
+
+// This runs the shipped transport, using the plugin's actual registration as the host contract.
+// Network I/O is captured so every pair (including reset and price sync) is safe to exercise.
+func TestDashboardBridgeRegisteredRoutesAndGuards(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is not installed")
+	}
+	routes, err := json.Marshal(modelRouterManagementRegistration().Routes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const script = `
+const assert = require('node:assert/strict');
+const {readFileSync} = require('node:fs');
+const vm = require('node:vm');
+const source = readFileSync('dashboard/shared.js', 'utf8');
+const routes = JSON.parse(process.argv[1]).map(r => ({method:r.Method, path:'/v0/management'+r.Path}));
+const prefix = '/fixture-panel', api = prefix+'/api/v2/cpamp';
+const discovery = api+'/v8/management/plugins', scope = api+'/v8/management/plugin-routes/model-router';
+const originKey = 'unit-only-manager', digest = 'b'.repeat(64);
+const registration = () => ({plugins_enabled:true, plugins:[{id:'model-router',registered:true,effective_enabled:true,
+  fused:false,runtime_generation:7,artifact_sha256:digest,management_routes:structuredClone(routes)}]});
+function transport({project = () => {}, hold, base = 'https://parent.example.invalid', marked = true, framed = true} = {}) {
+  const marker = {localName:'script',type:'application/json',textContent:JSON.stringify({
+    state:'verified_effective',revision:4,verifiedEffectiveControlBasePath:prefix}),
+    getAttribute(name){return name==='type'?this.type:null}};
+  const hostDocument = {
+    getElementById:id => marked&&id==='cpamp-routing-context'?marker:null,
+    querySelectorAll:s => marked&&s==='#cpamp-routing-context'?[marker]:[],
+    querySelector:s => marked&&s.includes('cpamp-routing-context')?marker:null
+  };
+  const el = () => ({value:'', dataset:{},classList:{add(){},remove(){}},setAttribute(){},getAttribute(){return null}});
+  const elements = new Map();
+  const document = { getElementById(id){if(!elements.has(id))elements.set(id,el());return elements.get(id)},
+    querySelectorAll(){return []},querySelector(){return null} };
+  const entries = new Map([['cli-proxy-auth', JSON.stringify({state:{managementKey:originKey,rememberPassword:true,
+    apiBase:base+api,sessionPanelBase:base+api,sessionMode:'manager_embedded'},version:0})]]);
+  const store = m => ({getItem:key=>m.get(key)??null,setItem:(key,value)=>m.set(key,value),removeItem:key=>m.delete(key)});
+  const location=new URL('/v0/resource/plugins/model-router/config',base), parent={document:hostDocument,location:new URL(prefix+'/console',base)};
+  const records=[];
+  let attempts=0;
+  const root={document,location,origin:base,parent,top:parent,localStorage:store(entries),sessionStorage:store(new Map()),
+    navigator:{userAgent:'test'},performance,URL,Headers,Response,AbortController,DOMException,TextEncoder,TextDecoder,
+    matchMedia(){return {matches:false}},setTimeout,clearTimeout,atob,console:{info(){},warn(){},error(){}}};
+  root.window=root.self=root;
+  if(!framed)root.parent=root.top=root;
+  root.fetch=async (url, options={}) => {
+    attempts++;
+    const path=new URL(url,base), headers=new Headers(options.headers);
+    assert.ok(path.origin===base && path.pathname.startsWith(api+'/') && headers.get('authorization')==='Bearer '+originKey,
+      'only the expected same-origin mock endpoint and synthetic Manager credential are permitted');
+    assert.equal(options.credentials,'omit');
+    assert.equal(options.redirect,'error');
+    const event={path:path.pathname,query:path.search,options,headers};
+    records.push(event);
+    if(path.pathname===discovery){
+      assert.equal(options.cache,'no-store');
+      assert.ok(!headers.has('X-CPA-Plugin-Generation')&&!headers.has('X-CPA-Plugin-SHA256'));
+      if(hold)await hold();
+      const list=registration();project(list);return Response.json(list);
+    }
+    return Response.json({});
+  };
+  vm.createContext(root);vm.runInContext(source,root,{filename:'dashboard/shared.js'});
+  return {request:(...args)=>root.requestManagementJSON(...args), mode:()=>root.inspectManagementContext().mode, records, attempts:()=>attempts};
+}
+const watchdog=setTimeout(()=>{console.error('transport checks stalled');process.exit(1)},8000);
+(async()=>{
+  const config='/v8/management/config/plugins/configs/model-router';
+  for(const base of ['https://parent.example.invalid:8443','http://localhost:8080','http://127.0.0.1:8080','http://[::1]:8080']){
+    const allowed=transport({base});
+    await allowed.request(config);
+    assert.deepEqual(allowed.records.map(r=>r.path),[api+config]);
+  }
+  for(const base of ['http://parent.example.invalid','http://panel.localhost','http://127.0.0.2']){
+    const blocked=transport({base});
+    await assert.rejects(()=>blocked.request(config),{bridgeCause:'invalid_context',message:/HTTPS/i});
+    assert.equal(blocked.attempts(),0,'an insecure marked parent must not dispatch');
+  }
+  for(const mode of [{marked:false},{framed:false}]){
+    const direct=transport({base:'http://parent.example.invalid',...mode});
+    assert.equal(direct.mode(),'direct','the bridge origin rule must not block direct CPA');
+  }
+  const t=transport();
+  assert.equal(routes.length,14);
+  for(const {method,path} of routes){
+    const query='?item=a%2Fb&item=a+b';
+    const options={method,cache:'no-cache',headers:{'X-Fixture-Sentinel':'retained'}};
+    if(method!=='GET')options.body='{}';
+    await t.request(path+query,options);
+    const last=t.records.at(-1);
+    assert.equal(last.path,scope+path.slice('/v0/management'.length));
+    assert.equal(last.query,query);
+    assert.equal(last.options.method||'GET',method);
+    assert.equal(last.options.body,options.body);
+    assert.equal(last.options.cache,'no-cache');
+    assert.equal(last.headers.get('X-Fixture-Sentinel'),'retained');
+    assert.equal(last.headers.get('X-CPA-Plugin-Generation'),'7');
+    assert.ok(last.headers.get('X-CPA-Plugin-SHA256')===digest);
+  }
+  assert.equal(t.records.filter(r=>r.path===discovery).length,1);
+  const catalog='/v0/management/plugins/model-router/catalog';
+  for(const project of [
+    r=>r.plugins_enabled=false,r=>r.plugins.push({...r.plugins[0]}),r=>r.plugins[0].registered=false,
+    r=>r.plugins[0].effective_enabled=false,r=>r.plugins[0].fused=true,r=>r.plugins[0].runtime_generation=0,
+    r=>r.plugins[0].runtime_generation=Number.MAX_SAFE_INTEGER+1,r=>r.plugins[0].artifact_sha256='not-a-digest',
+    r=>r.plugins[0].management_routes=[{method:'POST',path:catalog}],
+    r=>r.plugins[0].management_routes=[{method:'GET',path:'/plugins/model-router/catalog'}],
+  ]){
+    const bad=transport({project});await assert.rejects(()=>bad.request(catalog));
+    assert.equal(bad.attempts(),1,"only discovery may attempt transport");
+    assert.equal(bad.records.filter(r=>r.path!==discovery).length,0);
+  }
+  const noDigest=transport({project:r=>delete r.plugins[0].artifact_sha256});
+  await noDigest.request(catalog);
+  assert.ok(!noDigest.records.at(-1).headers.has('X-CPA-Plugin-SHA256'));
+  const count=t.attempts();
+  for(const wrong of ['https://other.example.invalid'+catalog,'/v8/management/config/access/api-keys']){
+    await assert.rejects(()=>t.request(wrong));
+  }
+  assert.equal(t.attempts(),count,'unrecognized logical destinations may not attempt transport');
+  let started,release;
+  const ready=new Promise(r=>started=r), resume=new Promise(r=>release=r);
+  const parallel=transport({hold:async()=>{started();await resume}});
+  const controller=new AbortController();
+  const a=parallel.request(catalog,{signal:controller.signal});
+  const b=parallel.request('/v0/management/plugins/model-router/activity');
+  const cancelled=assert.rejects(a);
+  await ready;controller.abort();release();
+  await Promise.all([cancelled,b]);
+  assert.deepEqual(parallel.records.map(r=>r.path),[discovery,scope+'/plugins/model-router/activity']);
+})().catch(error=>{console.error(error);process.exitCode=1}).finally(()=>clearTimeout(watchdog));
+`
+	if output, err := exec.Command(node, "-e", script, string(routes)).CombinedOutput(); err != nil {
+		t.Fatalf("dashboard bridge contract: %v\n%s", err, output)
 	}
 }

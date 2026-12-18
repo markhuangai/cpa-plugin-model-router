@@ -121,6 +121,16 @@ The dashboard's shared, Configuration, and Usage tracking source lives under das
 
 The page supports CPAMC's `enc::v2::` saved sessions and older `enc::v1::` sessions. A present v2 auth record takes precedence over legacy standalone management keys, including when it contains no remembered key. CPAMC v1.27.0 discards pre-v2 saved logins, so sign into CPA once again with **Remember password** enabled after upgrading. Missing, malformed, or unsupported encoded credentials leave the manual key field available.
 
+#### CPAMP Full Web
+
+The same dashboard can use CPAMP Full Web's authenticated management bridge when its same-origin parent supplies a verified routing context. This mode requires CPA **v8.1.29 or later** and a CPAMP host that exposes versioned configuration and scoped plugin routes. **CPAMP v2.0.0-beta.7 does not meet those requirements.** Direct CPA support remains available starting with v8.1.12.
+
+Open Model Router from Full Web over **HTTPS**. For local development, HTTP is accepted only when the parent hostname is exactly `localhost`, `127.0.0.1`, or `[::1]`. If the parent supplies the Full Web marker on any other HTTP host, the dashboard stops before reading a management key or sending a management request. It does not fall back to direct CPA.
+
+If the host has not remembered a matching Manager session, enter the **CPAMP Manager key** when the dashboard asks. A manually entered Manager key is held only for the current frame; it does not change the host's saved session or the direct CPA key. If the dashboard asks you to reopen it, open it again from a supported, signed-in Full Web host. Do not relax Ingress policy or switch to the unversioned configuration endpoint to make the dashboard save.
+
+Full Web saves still require an ETag and reject stale edits. If the Manager session changes during a configuration write, the dashboard keeps your draft but discards its saved ETag. Copy your edits, reconnect and reload to check what CPA saved, then reapply any missing changes. A missing registration, changed plugin identity, or unsupported host is reported separately. A failed write is never replayed automatically.
+
 ### Usage tracking
 
 Usage tracking stores one row for each delivered CPA record, including failed attempts before failover and router failures before a provider runs. A routed row keeps the client-visible alias in `router_model`. The provider accounting key is the physical model qualified by the prefix carried by CPA's target or request, such as `west/gpt-4.1`. The Usage breakdown defaults to router totals with provider subtotals. Request details append `-retry` to the router alias for confirmed second and later target attempts.
@@ -228,7 +238,7 @@ Model Router still serves validation, catalog, activity and usage under `/v0/man
 
 ### Diagnosing dashboard configuration requests
 
-In the browser console enable **Preserve log**, include INFO and above, and filter for `model_router.config` and the page-local `operation_id`. Each request logs its phase, method, path, API version, available host version, route format and count when known, version availability, status and elapsed time. A start without an outcome identifies the pending request. Check connectivity to that path. The console omits payloads, route names, credentials, headers, ETags and raw errors.
+In the browser console enable **Preserve log**, include INFO and above, and filter for `model_router.config` or `model_router.bridge` and the page-local operation ID. Events record the logical endpoint, phase, mode, status and elapsed time, with applicable routing, discovery and version metadata. A start without an outcome identifies a pending request. The console does not expose the private control prefix, query values, credentials, headers, digests, ETags, payloads, aliases or raw errors.
 
 With the [100 MB CPA logging profile](docs/usage-tracking.md#native-unload-and-accounting-diagnostics), match the browser events to access logs by time, method, path and status. CPA does not assign unique management request IDs.
 
@@ -236,7 +246,7 @@ With the [100 MB CPA logging profile](docs/usage-tracking.md#native-unload-and-a
 rg '/v8/management/config/plugins/configs/model-router|/v0/management/plugins/model-router/validate' logs/main.log
 ```
 
-A WARN 401 on GET indicates a rejected session. Reconnect and look for INFO 200. Successful validation followed by WARN 412 means another write changed the file. Reload and reapply your edits. For browser ERROR events, inspect the failing phase and host status. For 404, check the CPA version, configuration path and enabled plugin entry. For `missing_version`, check that your proxy forwards the ETag.
+A WARN 401 on GET indicates a rejected session. Reconnect and look for INFO 200. Successful validation followed by WARN 412 means another write changed the file. Reload and reapply your edits. In Full Web, a missing route or 404 can mean the host lacks the bridge or the enabled plugin registration; check the host's supported capabilities and the CPA version. A scoped identity mismatch permits a single fresh discovery for a read. For a rejected write, review the error and submit again explicitly when ready. For `missing_version`, check that your proxy forwards the ETag.
 
 ## Automated code review
 
@@ -247,24 +257,7 @@ identity so GitHub can compare PR results with `main`. The existing `analyze`
 check aggregates every language's latest execution, including partial reruns;
 a missing, skipped, or failed analysis cannot pass that check.
 
-**AI Pull Request Review** calls
-`markhuangai/ai-pr-reviewer@v1-prerelease` directly. It reviews pull requests to
-`main` from branches in this repository using an unprivileged PR event and a
-full-history checkout of the PR revision. Fork reviews require an explicit
-maintainer dispatch, so fork code never automatically receives review credentials.
-The job runs only checkout and the packaged reviewer;
-it does not run PR build scripts. Reviews use three bounded Claude goals for
-correctness, security, and test assurance, with automatic approval disabled.
-New events cancel an older review for the same PR.
-
-The reviewer uses the Actions secrets `PR_REVIEW_PAT`, `AI_ENDPOINT`, and
-`LOCAL_AI_SECRET`, plus the `CLAUDE_MODEL` and `CLAUDE_EFFORT` variables. The review
-PAT needs Contents and Pull requests read/write permissions for interactive
-review and thread resolution.
-The repository also uses Codex review.
-
-A maintainer can select a PR through the manual `pull-request-number` input.
-Each result is tied to the captured PR revision.
+The repository uses Codex review.
 
 ## Remote development
 
@@ -299,9 +292,8 @@ gh run view RUN_ID --log | rg 'submission\.|runtime\.|checkpoint\.|resume\.|cont
 Audited PR delivery uses the skills pinned in `.remote-dev.yml`. Run
 `make check` and `make build`, and run actionlint plus the Go workflow policy
 tests for workflow changes. Linux CI tests the CPA v8.1.12 source pinned in
-`test.yml`. Verify the native Windows SQLite check, CodeQL, Codex and the
-standalone AI review on the latest PR revision. A human reviews and merges each
-PR.
+`test.yml`. Verify the native Windows SQLite check, CodeQL, and Codex review on
+the latest PR revision. A human reviews and merges each PR.
 
 ## Build And Test
 
@@ -344,6 +336,8 @@ CPA_SOURCE=../CLIProxyAPI MODEL_ROUTER_BROWSER_TEST=1 \
 ```
 
 Set `PLAYWRIGHT_CHROMIUM_EXECUTABLE` if Chromium is installed somewhere other than `/usr/bin/google-chrome`.
+
+Run the direct browser checks with pinned CPA v8.1.12 and `MODEL_ROUTER_CPAMP_TEST=0`. Point `CPA_SOURCE` to pinned CPA v8.1.29 and use `MODEL_ROUTER_CPAMP_TEST=1` to also exercise Full Web transport. The fixture simulates the supported parent and Manager routes with disposable loopback CPA and synthetic credentials. It does not verify a live CPAMP login or a released CPAMP version.
 
 ### Manual local installation
 

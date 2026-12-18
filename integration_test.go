@@ -1337,6 +1337,9 @@ auth-dir: %q
 api-keys: ["local-test-key"]
 request-retry: 0
 streaming-bootstrap-retries: 0
+remote-management:
+  disable-control-panel: true
+  disable-auto-update-panel: true
 plugins:
   enabled: true
   dir: %q
@@ -1484,6 +1487,9 @@ auth-dir: %q
 api-keys: ["local-test-key"]
 request-retry: 0
 streaming-bootstrap-retries: 0
+remote-management:
+  disable-control-panel: true
+  disable-auto-update-panel: true
 plugins:
   enabled: true
   dir: %q
@@ -1510,7 +1516,7 @@ codex-api-key:
 	}
 
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
-	cpa := startSmokeCPA(t, cpaBinary, configPath, baseURL, "-local-model")
+	cpa := startSmokeCPA(t, cpaBinary, configPath, baseURL)
 	if !waitForSmokeModel(t, baseURL, alias, 10*time.Second) {
 		t.Fatalf("responses-router-alias was not registered\n%s", cpa.logs.String())
 	}
@@ -2009,8 +2015,29 @@ func (process *smokeCPAProcess) Stop() {
 func startSmokeCPA(t *testing.T, binary, configPath, baseURL string, extraArgs ...string) *smokeCPAProcess {
 	t.Helper()
 	logs := &smokeSyncBuffer{}
-	command := exec.Command(binary, append([]string{"--config", configPath}, extraArgs...)...)
+	// Keep fixture traffic on loopback. CPA also starts background version
+	// checks independently of its bundled model catalog and panel settings.
+	// Their default HTTP clients use these child-only proxy settings.
+	denyExternal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "external networking disabled for this fixture", http.StatusForbidden)
+	}))
+	t.Cleanup(denyExternal.Close)
+	command := exec.Command(binary, append([]string{"--config", configPath, "-local-model"}, extraArgs...)...)
 	command.Dir = filepath.Dir(configPath)
+	for _, entry := range command.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		switch strings.ToUpper(key) {
+		case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY":
+			continue
+		}
+		command.Env = append(command.Env, entry)
+	}
+	command.Env = append(command.Env,
+		"HTTP_PROXY="+denyExternal.URL,
+		"HTTPS_PROXY="+denyExternal.URL,
+		"ALL_PROXY="+denyExternal.URL,
+		"NO_PROXY=localhost,127.0.0.1,::1",
+	)
 	command.Stdout = logs
 	command.Stderr = logs
 	if err := command.Start(); err != nil {
