@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -121,11 +120,13 @@ func decodeRouterConfig(raw []byte) (routerConfig, error) {
 	if wire.Routes != nil && wire.LegacyRoutes != nil {
 		return routerConfig{}, errors.New("model-router config must not contain both routes and model-routes")
 	}
-	dataPath := strings.TrimSpace(wire.DataPath)
+	rawDataPath := wire.DataPath
+	dataPath := strings.TrimSpace(rawDataPath)
 	if dataPath == "" {
 		dataPath = defaultDataPathResolver()
+		rawDataPath = dataPath
 	}
-	absoluteDataPath, err := filepath.Abs(filepath.Clean(dataPath))
+	absoluteDataPath, err := resolveUsageInputAbsolutePath(rawDataPath, dataPath)
 	if err != nil {
 		return routerConfig{}, fmt.Errorf("resolve data_path: %w", err)
 	}

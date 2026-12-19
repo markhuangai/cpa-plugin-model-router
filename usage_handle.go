@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 )
 
 var errUsageOwnerBusy = errors.New("SQLite maintenance is in progress")
@@ -40,20 +41,14 @@ var usageHandles = struct {
 
 func canonicalUsagePath(path string) (string, error) { return canonicalUsagePathMode(path, true) }
 
-func canonicalUsagePathMode(path string, createDirectory bool) (string, error) {
-	path = strings.TrimSpace(path)
+func canonicalUsagePathMode(rawPath string, createDirectory bool) (string, error) {
+	path := strings.TrimSpace(rawPath)
 	if path == "" {
 		return "", errors.New("data_path must not be empty")
 	}
-	abs, err := filepath.Abs(filepath.Clean(path))
+	abs, err := resolveUsageInputAbsolutePath(rawPath, path)
 	if err != nil {
 		return "", err
-	}
-	if runtime.GOOS == "windows" {
-		base := filepath.Base(abs)
-		if strings.ContainsAny(base, `:"*?<>|`) || strings.TrimRight(base, ". ") != base {
-			return "", errUsageOwnerIdentity
-		}
 	}
 	dir := filepath.Dir(abs)
 	if createDirectory {
@@ -66,6 +61,34 @@ func canonicalUsagePathMode(path string, createDirectory bool) (string, error) {
 		return "", err
 	}
 	return canonicalUsageLockPath(filepath.Join(dir, filepath.Base(abs)))
+}
+
+// Keep the input spelling as well as the caller's trimmed/defaulted path.
+// On Windows, filepath.Abs uses GetFullPathName, which can erase a trailing
+// period or space before the ownership check sees it.
+func resolveUsageInputAbsolutePath(raw, path string) (string, error) {
+	clean := filepath.Clean(path)
+	if runtime.GOOS == "windows" {
+		for _, spelling := range []string{strings.TrimLeftFunc(raw, unicode.IsSpace), clean} {
+			base := filepath.Base(spelling)
+			// Preserve ordinary relative navigation; it is not a filename.
+			if base != "." && base != ".." && ambiguousWindowsUsageBasename(base) {
+				return "", errUsageOwnerIdentity
+			}
+		}
+	}
+	abs, err := filepath.Abs(clean)
+	if err != nil {
+		return "", err
+	}
+	if runtime.GOOS == "windows" && ambiguousWindowsUsageBasename(filepath.Base(abs)) {
+		return "", errUsageOwnerIdentity
+	}
+	return abs, nil
+}
+
+func ambiguousWindowsUsageBasename(base string) bool {
+	return strings.ContainsAny(base, `:"*?<>|`) || strings.TrimRight(base, ". ") != base
 }
 
 // An existing final-component symlink or multiply linked file would let a

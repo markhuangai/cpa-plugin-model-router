@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -46,5 +47,29 @@ func TestSQLiteOwnerWindowsRejectsAmbiguousFileNames(t *testing.T) {
 	}
 	if _, err := usageFileIdentity(short); !errors.Is(err, errUsageOwnerIdentity) {
 		t.Fatalf("short alias escaped handle identity validation: %v", err)
+	}
+}
+
+func TestSQLiteOwnerWindowsRejectsAmbiguousDataPathBeforeSetup(t *testing.T) {
+	root := t.TempDir()
+	missingParent := filepath.Join(root, "not-created")
+	for _, name := range []string{"usage.db:stream", "usage.db. ", "usage.db."} {
+		path := filepath.Join(missingParent, name)
+		if _, err := canonicalUsagePath(path); !errors.Is(err, errUsageOwnerIdentity) {
+			t.Fatalf("expected an owner identity error for %q, got %v", name, err)
+		}
+		raw := []byte("data_path: " + strconv.Quote(path) + "\n")
+		if _, err := decodeRouterConfig(raw); !errors.Is(err, errUsageOwnerIdentity) {
+			t.Fatalf("configured basename %q was not rejected: %v", name, err)
+		}
+	}
+	if _, err := os.Stat(missingParent); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected the parent to remain absent: %v", err)
+	}
+
+	legal := filepath.Join(root, "ordinary folder", "Usage Data.sqlite")
+	cfg, err := decodeRouterConfig([]byte("data_path: " + strconv.Quote(legal) + "\n"))
+	if err != nil || cfg.DataPath != legal {
+		t.Fatalf("valid Windows path with spaces changed: %q, %v", cfg.DataPath, err)
 	}
 }
