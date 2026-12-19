@@ -27,7 +27,13 @@ var recoveryFixtureNow = time.Date(2026, 1, 20, 12, 3, 4, 567, time.UTC)
 // deployment knobs, cloud store URLs, or GO runtime/build settings.
 func recoveryFixtureChildEnvironment(t *testing.T) []string {
 	t.Helper()
-	root := t.TempDir()
+	return recoveryFixtureChildEnvironmentAt(t, t.TempDir())
+}
+
+// recoveryFixtureChildEnvironmentAt leaves the supplied root's lifetime to
+// its caller; use the t.TempDir wrapper where no separate guard is needed.
+func recoveryFixtureChildEnvironmentAt(t *testing.T, root string) []string {
+	t.Helper()
 	env := []string{"LC_ALL=C", "TZ=UTC"}
 	for _, item := range []struct{ name, subdir string }{
 		{"HOME", "home"}, {"USERPROFILE", "home"},
