@@ -233,23 +233,32 @@ func handleUsageReset(plugin *modelRouterPlugin, request pluginapi.ManagementReq
 	return modelRouterJSONResponse(http.StatusOK, map[string]any{"reset": true})
 }
 
+func parseUsageFilterTime(field, raw string) (time.Time, error) {
+	stamp, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("%s must be RFC3339", field)
+	}
+	if err := validateUsageTimestamp(field, stamp); err != nil {
+		return time.Time{}, err
+	}
+	return stamp.UTC(), nil
+}
+
 func parseUsageFilter(query map[string][]string) (usageFilter, error) {
 	now := time.Now().UTC()
 	filter := usageFilter{From: now.Add(-24 * time.Hour), To: now}
 	var err error
 	if raw := strings.TrimSpace(firstQuery(query, "from")); raw != "" {
-		filter.From, err = time.Parse(time.RFC3339, raw)
+		filter.From, err = parseUsageFilterTime("from", raw)
 		if err != nil {
-			return usageFilter{}, fmt.Errorf("from must be RFC3339")
+			return usageFilter{}, err
 		}
-		filter.From = filter.From.UTC()
 	}
 	if raw := strings.TrimSpace(firstQuery(query, "to")); raw != "" {
-		filter.To, err = time.Parse(time.RFC3339, raw)
+		filter.To, err = parseUsageFilterTime("to", raw)
 		if err != nil {
-			return usageFilter{}, fmt.Errorf("to must be RFC3339")
+			return usageFilter{}, err
 		}
-		filter.To = filter.To.UTC()
 	}
 	if !filter.From.Before(filter.To) {
 		return usageFilter{}, errors.New("from must be earlier than to")

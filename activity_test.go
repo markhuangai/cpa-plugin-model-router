@@ -49,8 +49,8 @@ func TestActivityLeasesResetAndReconfigure(t *testing.T) {
 		t.Fatalf("live page = %#v, %v", live, err)
 	}
 	history, err := other.listActivity(false, 0, 5, now.Add(activityLease+time.Second))
-	if err != nil || history.Total != 2 || history.Items[0].Outcome != "unknown" {
-		t.Fatalf("expired page = %#v, %v", history, err)
+	if err != nil || history.Total != 0 {
+		t.Fatalf("a delayed heartbeat hid an admitted operation: %#v, %v", history, err)
 	}
 	if err := store.Reconfigure(filepath.Join(t.TempDir(), "replacement.db"), 30); err != nil {
 		t.Fatal(err)
@@ -95,23 +95,29 @@ func TestActivityLeasesResetAndReconfigure(t *testing.T) {
 }
 
 func TestActivityUsageLinkAndSQLUpgrade(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "v1.db")
+	path := filepath.Join(privateOfflineTestDirectory(t), "v1.db")
 	db, err := sql.Open("sqlite3", sqliteDSN(path, "WAL"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	book := modelPriceBook{SchemaVersion: usageSchemaVersion, Revision: 1,
+		Prices: map[string]modelPrice{"physical": {tokenRates: tokenRates{Input: 1}}}}
+	const legacyDetail = `{"sequence":1,"attribution":"direct","provider_model":"legacy","failed":false,"latency_ns":0,"ttft_ns":0,"input_tokens":4,"output_tokens":0,"reasoning_tokens":0,"cached_tokens":0,"cache_read_tokens":0,"cache_creation_tokens":0,"total_tokens":4}`
 	_, err = db.Exec(`CREATE TABLE store_state (
 		id INTEGER PRIMARY KEY, storage_schema_version INTEGER NOT NULL, next_sequence INTEGER NOT NULL,
 		last_prune_day TEXT, prices_json BLOB, preferences_json BLOB
-	); INSERT INTO store_state VALUES (1,1,1,NULL,'{"revision":1,"prices":{"physical":{"input":1}}}',NULL);
+	); INSERT INTO store_state VALUES (1,1,1,NULL,?,NULL);
 	CREATE TABLE requests (sequence INTEGER PRIMARY KEY, requested_at_ns INTEGER NOT NULL, payload BLOB NOT NULL);
-	INSERT INTO requests VALUES (1, ?, '{"sequence":1,"provider_model":"legacy","total_tokens":4}');`, time.Now().UnixNano())
+	INSERT INTO requests VALUES (1, ?, ?);`, recoveryFixtureJSON(t, book), time.Now().UnixNano(), legacyDetail)
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkpointFixtureForOfflineCopy(t, db)
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
+	path = rollbackCopyFromCheckpointedWALFixture(t, path)
+	prepareOfflineRecoveryFixture(t, path)
 	store, err := openUsageStore(path, 30)
 	if err != nil {
 		t.Fatal(err)
@@ -121,14 +127,15 @@ func TestActivityUsageLinkAndSQLUpgrade(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	record := storedUsageRecord{RequestedAt: now, Provider: "codex", ExecutorType: "CodexExecutor",
-		PhysicalModel: "physical", ProviderModel: "physical", InputTokens: 8, TotalTokens: 8}
+	record := storedUsageRecord{RequestedAt: now, Attribution: attributionRouted, RouterModel: "parent",
+		Provider: "codex", ExecutorType: "CodexExecutor", PhysicalModel: "physical", ProviderModel: "physical", InputTokens: 8, TotalTokens: 8}
 	if err := store.recordUsage(record, "linked", 1, activity); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.recordUsage(record, "linked", 1, activity); err != nil {
 		t.Fatal(err)
 	}
+	record.Attribution, record.RouterModel = attributionDirect, ""
 	if err := store.Record(record); err != nil {
 		t.Fatal(err)
 	}

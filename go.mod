@@ -3,6 +3,7 @@ module github.com/markhuangai/cpa-plugin-model-router
 go 1.26.10
 
 require (
+	github.com/gofrs/flock v0.13.1
 	github.com/mattn/go-sqlite3 v1.14.50
 	github.com/tidwall/gjson v1.18.0
 	github.com/tidwall/sjson v1.2.5
@@ -45,6 +46,6 @@ require (
 	github.com/router-for-me/CLIProxyAPI/v8 v8.1.12
 	github.com/tidwall/match v1.1.1 // indirect
 	github.com/tidwall/pretty v1.2.0 // indirect
-	golang.org/x/sys v0.49.0 // indirect
+	golang.org/x/sys v0.49.0
 	gonum.org/v1/gonum v0.17.0
 )

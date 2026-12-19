@@ -471,6 +471,10 @@ type routingFixture struct {
 
 func newRoutingFixture(t *testing.T, routes string) *routingFixture {
 	t.Helper()
+	return newRoutingFixtureFrom(t, ".", "", routes)
+}
+func newRoutingFixtureFrom(t *testing.T, routerSource, releaseVersion, routes string) *routingFixture {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("native fixtures use Unix")
 	}
@@ -489,7 +493,11 @@ func newRoutingFixture(t *testing.T, routes string) *routingFixture {
 	}
 	artifact := filepath.Join(pluginDir, "model-router"+sharedLibraryExtension())
 	binary := filepath.Join(dir, "cli-proxy-api")
-	runSmokeCommand(t, ".", "go", "build", "-buildmode=c-shared", "-o", artifact, ".")
+	args := []string{"build", "-buildmode=c-shared"}
+	if releaseVersion != "" {
+		args = append(args, "-trimpath", "-ldflags", "-s -w -X main.pluginVersion="+releaseVersion)
+	}
+	runSmokeCommand(t, routerSource, "go", append(args, "-o", artifact, ".")...)
 	runSmokeCommand(t, source, "go", "build", "-o", binary, "./cmd/server")
 	var lock sync.Mutex
 	var calls []string

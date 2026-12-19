@@ -81,17 +81,14 @@ func TestDecodeRouterConfigDefaults(t *testing.T) {
 
 func TestDecodeRouterConfigStorageOverrides(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "nested", "usage.db")
-	config, err := decodeRouterConfig([]byte("data_path: " + filepath.ToSlash(path) + "\nretention_days: 45\nroutes: []\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if config.DataPath != path || config.RetentionDays != 45 {
-		t.Fatalf("storage config = %#v", config)
-	}
-	for _, days := range []int{0, maxRetentionDays + 1} {
-		if _, err := decodeRouterConfig([]byte("retention_days: " + itoa(days) + "\nroutes: []\n")); err == nil || !strings.Contains(err.Error(), "retention_days") {
-			t.Fatalf("retention_days=%d error = %v", days, err)
+	for _, days := range []string{"7", "30", "365", "0", "-4", "9999999999999999999999999999", "obsolete"} {
+		config, err := decodeRouterConfig([]byte("data_path: " + filepath.ToSlash(path) + "\nretention_days: " + days + "\nroutes: []\n"))
+		if err != nil || config.DataPath != path || config.RetentionDays != 30 {
+			t.Fatalf("legacy retention_days=%s: config=%#v, err=%v", days, config, err)
 		}
+	}
+	if _, err := decodeRouterConfig([]byte("retention_dyas: 30")); err == nil {
+		t.Fatal("ignoring the legacy key disabled strict unknown-field validation")
 	}
 }
 
