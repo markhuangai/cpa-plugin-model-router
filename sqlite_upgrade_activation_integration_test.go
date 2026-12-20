@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -51,13 +52,10 @@ func exerciseUpgradeSelection(t *testing.T, release []byte, blocked bool) {
 	}
 	if !blocked {
 		var choice upgradeSelection
-		if err := readUpgradeReceipt(upgradeDirectory(path)+".selected", &choice); err != nil || choice.Generation != attempt {
+		if err := readUpgradeReceipt(upgradeDirectory(path)+".selected", &choice); err != nil || choice.Import.ID != attempt {
 			t.Fatal("missing durable selection", err)
 		}
-		var m usageImport
-		if err := readUpgradeReceipt(filepath.Join(upgradeDirectory(path), attempt, "verified.json"), &m); err != nil {
-			t.Fatal(err)
-		}
+		m := choice.Import
 		checkSnapshotRecords(t, m.Destination, 0)
 	}
 	if got := postSmokeChat(t, f.baseURL, "selected-router")["model"]; got != "selected-router" || !slices.Equal(f.calls(), []string{"west/shared"}) {
@@ -421,7 +419,7 @@ func exerciseUpgradeHandoff(t *testing.T, release []byte) {
 		if i == 0 {
 			selected = choice
 			saveUpgradeSettings(t, f.baseURL)
-		} else if choice != selected {
+		} else if !reflect.DeepEqual(choice, selected) {
 			t.Fatal("changed generation on reload")
 		}
 		if got := getSmokeManagementJSON[dashboardPreferences](t, f.baseURL, modelRouterUsageBasePath+"/preferences"); got.RequestPageSize != 17 {
@@ -440,10 +438,7 @@ func exerciseUpgradeHandoff(t *testing.T, release []byte) {
 		t.Fatal("unexpected provider calls, storage error or source replacement")
 	}
 	checkSnapshotRecords(t, path, 0)
-	var m usageImport
-	if err := readUpgradeReceipt(filepath.Join(upgradeDirectory(path), selected.Generation, "verified.json"), &m); err != nil {
-		t.Fatal(err)
-	}
+	m := selected.Import
 	checkSnapshotRecords(t, m.snapshot(), 0)
 	db, err := openExistingUsagePool(m.Destination)
 	if err != nil {

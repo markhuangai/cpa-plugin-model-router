@@ -45,18 +45,17 @@ func newModelRouterPlugin(configYAML []byte, previous *modelRouterPlugin) (*mode
 	if err != nil {
 		return nil, pluginapi.Metadata{}, err
 	}
-	var pending bool
+	var upgrade *usageUpgrade
 	retryBlocked := previous != nil && previous.upgrade != nil && previous.quiesced.Load() && reflect.DeepEqual(previous.config, cfg)
 	reopeningCurrent := previous != nil && previous.quiesced.Load() && previous.generation == nil && (previous.upgrade == nil || retryBlocked)
 	if previous == nil || reopeningCurrent || previous.upgrade == nil && previous.config.DataPath != cfg.DataPath {
-		pending, err = pendingUsageUpgrade(cfg.DataPath)
+		upgrade, err = resolveUsageUpgrade(cfg.DataPath)
 		if err != nil {
 			return nil, pluginapi.Metadata{}, err
 		}
 	}
 	runtime := newRouteRuntime(nil)
 	var store *usageStore
-	var upgrade *usageUpgrade
 	attribution := newAttributionTracker(nil)
 	var fetcher modelsDevCatalogFetcher
 	priceSync := &priceSyncState{}
@@ -70,7 +69,7 @@ func newModelRouterPlugin(configYAML []byte, previous *modelRouterPlugin) (*mode
 			priceSync = &priceSyncState{}
 		}
 		switch {
-		case retryBlocked && !pending && (previous.upgrade.original == nil || verifySnapshotIdentity(cfg.DataPath, previous.upgrade.original) != nil):
+		case retryBlocked && upgrade == nil && (previous.upgrade.original == nil || verifySnapshotIdentity(cfg.DataPath, previous.upgrade.original) != nil):
 			upgrade = newUsageUpgrade(cfg.DataPath)
 			upgrade.original = previous.upgrade.original
 			upgrade.admissionErr = errUsageOwnerIdentity
@@ -92,10 +91,9 @@ func newModelRouterPlugin(configYAML []byte, previous *modelRouterPlugin) (*mode
 			} else if err = store.Reconfigure(previous.generation.Destination, cfg.RetentionDays); err != nil {
 				return nil, pluginapi.Metadata{}, err
 			}
-		case pending && reopeningCurrent:
-			upgrade = newUsageUpgrade(cfg.DataPath)
+		case upgrade != nil && reopeningCurrent:
 			store = nil
-		case pending:
+		case upgrade != nil:
 			return nil, pluginapi.Metadata{}, errUsageOwnerIdentity
 		default:
 			if previous.quiesced.Load() {
@@ -110,18 +108,23 @@ func newModelRouterPlugin(configYAML []byte, previous *modelRouterPlugin) (*mode
 					return nil, pluginapi.Metadata{}, err
 				}
 				upgrade = newUsageUpgrade(cfg.DataPath)
-				upgrade.stop()
-				upgrade.log("rollback", "blocked", err)
+				if needsLegacyImport(err) {
+					upgrade.cold = true
+				} else {
+					upgrade.stop()
+					upgrade.log("rollback", "blocked", err)
+				}
 				store = nil
 			}
 		}
 	} else {
 		runtime.Sync(cfg.Routes)
-		if pending {
-			upgrade = newUsageUpgrade(cfg.DataPath)
-		} else {
+		if upgrade == nil {
 			store, err = openUsageStore(cfg.DataPath, cfg.RetentionDays)
-			if err != nil {
+			if needsLegacyImport(err) {
+				upgrade = newUsageUpgrade(cfg.DataPath)
+				upgrade.cold = true
+			} else if err != nil {
 				return nil, pluginapi.Metadata{}, err
 			}
 		}

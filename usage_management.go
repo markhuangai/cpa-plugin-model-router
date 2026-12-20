@@ -14,6 +14,21 @@ import (
 
 const maxPriceRequestBytes = 2 << 20
 
+func (m *usageImport) historyWarning(existing string) string {
+	if m == nil || len(m.Skipped) == 0 {
+		return existing
+	}
+	var malformed, dependent int64
+	for kind, count := range m.Skipped {
+		if strings.HasPrefix(kind, "orphan_") {
+			dependent += count
+		} else {
+			malformed += count
+		}
+	}
+	return strings.TrimSpace(fmt.Sprintf("%s History import skipped %d malformed records and %d dependent records.", existing, malformed, dependent))
+}
+
 func handleUsageManagement(plugin *modelRouterPlugin, path string, request pluginapi.ManagementRequest) pluginapi.ManagementResponse {
 	if plugin == nil || plugin.store == nil {
 		return modelRouterJSONResponse(http.StatusServiceUnavailable, map[string]string{"error": "usage_storage_unavailable", "message": "usage storage is not initialized"})
@@ -43,6 +58,7 @@ func handleUsageManagement(plugin *modelRouterPlugin, path string, request plugi
 		if err != nil {
 			return usageStorageError(err)
 		}
+		result.Overview.StorageError = plugin.generation.historyWarning(result.Overview.StorageError)
 		return modelRouterJSONResponse(http.StatusOK, result)
 	case modelRouterUsageBasePath + "/overview":
 		if !strings.EqualFold(request.Method, http.MethodGet) {
@@ -60,6 +76,7 @@ func handleUsageManagement(plugin *modelRouterPlugin, path string, request plugi
 		if err != nil {
 			return usageStorageError(err)
 		}
+		overview.StorageError = plugin.generation.historyWarning(overview.StorageError)
 		return modelRouterJSONResponse(http.StatusOK, overview)
 	case modelRouterUsageBasePath + "/groups":
 		if !strings.EqualFold(request.Method, http.MethodGet) {

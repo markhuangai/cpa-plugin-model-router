@@ -19,7 +19,7 @@ type usageUpgrade struct {
 	id, source, phase, snapshot, generation string
 	cancel                                  context.CancelFunc
 	done                                    chan struct{}
-	stopped, repeatReported                 bool
+	cold, stopped, repeatReported           bool
 	original                                os.FileInfo
 	admissionErr                            error
 }
@@ -27,43 +27,43 @@ type usageUpgrade struct {
 func upgradeDirectory(path string) string { return path + ".router-upgrade-v1" }
 
 // A process restart can remove every resident peer while leaving an unfinished attempt on disk.
-func pendingUsageUpgrade(path string) (bool, error) {
-	evidence := absentRecoveryFile(upgradeDirectory(path))
-	if evidence == nil {
-		evidence = absentRecoveryFile(upgradeDirectory(path) + ".selected")
-	}
-	if evidence == nil {
-		evidence = absentRecoveryFile(upgradeDirectory(path) + ".lock")
-	}
-	if errors.Is(evidence, errRecoveryIdentity) {
-		return true, nil
+func resolveUsageUpgrade(path string) (*usageUpgrade, error) {
+	root := upgradeDirectory(path)
+	var evidence error
+	for _, name := range []string{root, root + ".selected", root + ".lock"} {
+		evidence = absentRecoveryFile(name)
+		if errors.Is(evidence, errRecoveryIdentity) {
+			return newUsageUpgrade(path), nil
+		}
+		if evidence != nil {
+			break
+		}
 	}
 	image, err := residentLegacyImage()
-	if err == nil || image.peers > 1 {
-		if evidence != nil || !allStorageReleased(image) {
-			return true, nil
+	if err == nil || image.peers != 0 || err != errLegacyOwner {
+		if evidence == nil && (err == nil || image.peers > 1) && allStorageReleased(image) {
+			if _, identityErr := usageFileIdentity(path); identityErr == nil {
+				return nil, nil
+			}
 		}
-		_, identityErr := usageFileIdentity(path)
-		return identityErr != nil, nil
-	}
-	if image.peers != 0 || err != errLegacyOwner {
-		return true, nil
+		// Verify a possible single legacy owner only after CPA selects this candidate.
+		u := newUsageUpgrade(path)
+		if err != nil || evidence != nil {
+			u.admissionErr = errors.Join(u.admissionErr, errLegacyOwner, err, evidence)
+		}
+		return u, nil
 	}
 	if evidence != nil {
-		return false, newStorageOpenFailure(diagnosticOperationID(), "inspect_upgrade_directory", evidence)
+		return nil, newStorageOpenFailure(diagnosticOperationID(), "inspect_upgrade_directory", evidence)
 	}
 	if _, err = os.Lstat(path); errors.Is(err, os.ErrNotExist) {
-		// Only the isolated recovery verifier can admit a partially moved source.
-		if _, markerErr := os.Lstat(recoveryMarkerName(path)); markerErr == nil {
-			return false, nil
-		}
 		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
 			if absentRecoveryFile(path+suffix) != nil {
-				return true, nil
+				return newUsageUpgrade(path), nil
 			}
 		}
 	}
-	return false, nil
+	return nil, nil
 }
 
 func newUsageUpgrade(path string) *usageUpgrade {
@@ -210,7 +210,7 @@ func (u *usageUpgrade) capture(ctx context.Context, stageID string, attempt int)
 	if err = syncParentDirectory(stage); err != nil {
 		return "", err
 	}
-	snapshot, err := (snapshotCopyOptions{attempt: attempt, generation: u.generation}).capture(ctx, source, stage, u.id)
+	snapshot, err := (snapshotCopyOptions{cold: u.cold, attempt: attempt, generation: u.generation}).capture(ctx, source, stage, u.id)
 	if err != nil {
 		return "", err
 	}

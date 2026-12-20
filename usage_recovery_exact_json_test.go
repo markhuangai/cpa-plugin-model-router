@@ -4,70 +4,41 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 )
 
-func TestSQLiteOfflineIntentRequiresExactlyThreeTypedFields(t *testing.T) {
-	for _, tc := range []struct {
-		name, json string
-	}{
-		{"missing-wal", `{"version":1,"main_sha256":%q}`},
-		{"null-wal", `{"version":1,"main_sha256":%q,"wal_sha256":null}`},
-		{"numeric-wal", `{"version":1,"main_sha256":%q,"wal_sha256":0}`},
-		{"duplicate-wal", `{"version":1,"main_sha256":%q,"wal_sha256":"","wal_sha256":""}`},
-		{"duplicate-escaped-wal", `{"version":1,"main_sha256":%q,"wal_sha256":"","\u0077al_sha256":""}`},
-		{"duplicate-version", `{"version":1,"version":1,"main_sha256":%q,"wal_sha256":""}`},
-		{"unknown", `{"version":1,"main_sha256":%q,"wal_sha256":"","other":""}`},
-		{"wrong-version-type", `{"version":"1","main_sha256":%q,"wal_sha256":""}`},
-		{"trailing-object", `{"version":1,"main_sha256":%q,"wal_sha256":""}{}`},
-		{"explicit-empty", `{"version":1,"main_sha256":%q,"wal_sha256":""}`},
-		{"explicit-empty-reordered", `{"wal_sha256":"","version":1,"main_sha256":%q}`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			dir := privateOfflineTestDirectory(t)
-			path := filepath.Join(dir, "exact-intent.sqlite")
-			recoveryFixtureClose(t, recoveryFixtureNew(t, path, false))
-			main := recoveryFixtureStat(t, path)
-			fp, err := recoveryFingerprint(path)
-			if err != nil || !fp.Present {
-				t.Fatal("fixture main was not created", err)
+func openWithSavedSetting(t *testing.T, column string, value any, valid bool) *usageStore {
+	t.Helper()
+	dir := privateOfflineTestDirectory(t)
+	path := filepath.Join(dir, "settings.db")
+	db := recoveryFixtureNew(t, path, false)
+	recoveryFixtureExec(t, db, "UPDATE store_state SET "+column+"=? WHERE id=1", value)
+	recoveryFixtureClose(t, db)
+	before := snapshotRecoveryFiles(t, dir)
+	s, err := openUsageStore(path, 30)
+	if s != nil {
+		t.Cleanup(func() {
+			if err := s.Close(); err != nil {
+				t.Error(err)
 			}
-			oneShot := path + offlineRecoverySuffix
-			recoveryFixtureWriteNew(t, oneShot, []byte(fmt.Sprintf(tc.json, fp.SHA256)))
-			if err = restrictNewRecoveryMarker(oneShot); err != nil {
-				t.Fatal(err)
-			}
-			before := snapshotRecoveryFiles(t, dir)
-			s, err := openUsageStore(path, 30)
-			if tc.name == "explicit-empty" || tc.name == "explicit-empty-reordered" {
-				if err != nil {
-					t.Fatal("the documented explicit no-WAL shape must authorize the valid isolated fixture", err)
-				}
-				defer s.Close()
-				if os.SameFile(main, recoveryFixtureStat(t, path)) ||
-					recoveryFixtureInt(t, s.db, "SELECT retention_policy_version FROM store_state") != recoveryPolicyVersion ||
-					absentRecoveryFile(oneShot) != nil {
-					t.Fatal("honest explicit no-WAL marker did not complete and consume its exact approval")
-				}
-				return
-			}
-			if s != nil {
-				_ = s.Close()
-				t.Fatal("ambiguous JSON was accepted as offline authority")
-			}
-			if !errors.Is(err, errRecoveryIdentity) {
-				t.Fatalf("wrong pre-probe refusal: %v", err)
-			}
-			after := snapshotRecoveryFiles(t, dir)
-			delete(after, path+usageLockSuffix)
-			delete(after, path+usageOpenGateSuffix)
-			assertRecoveryFilesUnchanged(t, before, after)
 		})
 	}
+	if valid {
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	if s != nil || !errors.Is(err, errCriticalSQLiteState) {
+		t.Fatalf("expected refusal of invalid %s: %v", column, err)
+	}
+	after := snapshotRecoveryFiles(t, dir)
+	delete(after, path+usageLockSuffix)
+	assertRecoveryFilesUnchanged(t, before, after)
+	return nil
 }
 
 func TestSQLitePriceRevisionDoesNotInferZeroFromJSON(t *testing.T) {
@@ -88,19 +59,9 @@ func TestSQLitePriceRevisionDoesNotInferZeroFromJSON(t *testing.T) {
 		{"case-alias", `{"schema_version":1,"revision":0,"REVISION":null,"prices":{},"sync_settings":{}}`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := privateOfflineTestDirectory(t)
-			path := filepath.Join(dir, "revision.sqlite")
-			db := recoveryFixtureNew(t, path, false)
-			recoveryFixtureExec(t, db, "UPDATE store_state SET prices_json=? WHERE id=1", tc.value)
-			recoveryFixtureClose(t, db)
-			prepareOfflineRecoveryFixture(t, path)
-			before := snapshotRecoveryFiles(t, dir)
-			s, err := openUsageStore(path, 30)
-			if tc.valid {
-				if err != nil {
-					t.Fatal("explicit zero or legitimately absent price book was refused", err)
-				}
-				defer s.Close()
+
+			s := openWithSavedSetting(t, "prices_json", tc.value, tc.valid)
+			if s != nil {
 				if recoveryFixtureInt(t, s.db, "SELECT prices_json IS ? FROM store_state WHERE id=1", tc.value) != 1 {
 					t.Fatal("empty or explicit price representation changed across recovery")
 				}
@@ -110,17 +71,6 @@ func TestSQLitePriceRevisionDoesNotInferZeroFromJSON(t *testing.T) {
 				}
 				return
 			}
-			if s != nil {
-				s.Close()
-				t.Fatal("unsupported price revision was certified as zero")
-			}
-			if !errors.Is(err, errCriticalSQLiteState) {
-				t.Fatalf("critical revision refusal was not identified: %v", err)
-			}
-			after := snapshotRecoveryFiles(t, dir)
-			delete(after, path+usageLockSuffix)
-			delete(after, path+usageOpenGateSuffix)
-			assertRecoveryFilesUnchanged(t, before, after)
 		})
 	}
 }
@@ -151,20 +101,10 @@ func TestSQLiteSavedPriceInputsNeverDefaultToFree(t *testing.T) {
 		{"null-sync-list-entry", `{}`, `{"provider_priority":[null]}`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := privateOfflineTestDirectory(t)
-			path := filepath.Join(dir, "rates.sqlite")
-			db := recoveryFixtureNew(t, path, false)
 			raw := []byte(`{"schema_version":1,"revision":10,"prices":` + tc.prices + `,"sync_settings":` + tc.sync + `,"last_sync":null}`)
-			recoveryFixtureExec(t, db, "UPDATE store_state SET prices_json=? WHERE id=1", raw)
-			recoveryFixtureClose(t, db)
-			prepareOfflineRecoveryFixture(t, path)
-			before := snapshotRecoveryFiles(t, dir)
-			s, err := openUsageStore(path, 30)
-			if tc.valid {
-				if err != nil {
-					t.Fatal("explicit free rates and nil optional overrides are supported", err)
-				}
-				defer s.Close()
+
+			s := openWithSavedSetting(t, "prices_json", raw, tc.valid)
+			if s != nil {
 				book, err := s.QueryPriceBook()
 				price, exists := book.Prices["fixture"]
 				if err != nil || book.Revision != 10 || !exists || price.Input != 0 || price.CacheCreation5m != nil ||
@@ -174,17 +114,6 @@ func TestSQLiteSavedPriceInputsNeverDefaultToFree(t *testing.T) {
 				}
 				return
 			}
-			if s != nil {
-				_ = s.Close()
-				t.Fatal("a malformed price input was silently certified as free")
-			}
-			if !errors.Is(err, errCriticalSQLiteState) {
-				t.Fatalf("wrong critical state classification: %v", err)
-			}
-			after := snapshotRecoveryFiles(t, dir)
-			delete(after, path+usageLockSuffix)
-			delete(after, path+usageOpenGateSuffix)
-			assertRecoveryFilesUnchanged(t, before, after)
 		})
 	}
 }
@@ -202,20 +131,10 @@ func TestSQLiteSavedBillingSelectorsMustMatchReleasedWriter(t *testing.T) {
 		{"tier-surrounding-space", accountingModeInputIncludesCache, " flex ", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := privateOfflineTestDirectory(t)
-			path := filepath.Join(dir, "billing-selectors.sqlite")
-			db := recoveryFixtureNew(t, path, false)
 			raw := []byte(fmt.Sprintf(`{"schema_version":1,"revision":7,"prices":{"fixture":{"input":1,"output":0,"cache_read":0,"cache_creation":0,"cache_creation_5m":null,"accounting_mode":%q,"service_tiers":{%q:{"input":2,"output":0,"cache_read":0,"cache_creation":0,"cache_creation_1h":null,"context_tiers":null}}}},"sync_settings":{}}`, tc.mode, tc.tier))
-			recoveryFixtureExec(t, db, "UPDATE store_state SET prices_json=? WHERE id=1", raw)
-			recoveryFixtureClose(t, db)
-			prepareOfflineRecoveryFixture(t, path)
-			before := snapshotRecoveryFiles(t, dir)
-			s, err := openUsageStore(path, 30)
-			if tc.valid {
-				if err != nil {
-					t.Fatal("canonical billing overrides did not verify", err)
-				}
-				defer s.Close()
+
+			s := openWithSavedSetting(t, "prices_json", raw, tc.valid)
+			if s != nil {
 				book, err := s.QueryPriceBook()
 				if err != nil {
 					t.Fatal(err)
@@ -235,17 +154,6 @@ func TestSQLiteSavedBillingSelectorsMustMatchReleasedWriter(t *testing.T) {
 				}
 				return
 			}
-			if s != nil {
-				_ = s.Close()
-				t.Fatal("published price bytes that would bypass the selected billing rule")
-			}
-			if !errors.Is(err, errCriticalSQLiteState) {
-				t.Fatalf("wrong noncanonical billing refusal: %v", err)
-			}
-			after := snapshotRecoveryFiles(t, dir)
-			delete(after, path+usageLockSuffix)
-			delete(after, path+usageOpenGateSuffix)
-			assertRecoveryFilesUnchanged(t, before, after)
 		})
 	}
 }
@@ -264,19 +172,13 @@ func TestSQLiteRecoveredPriceOwnershipSurvivesStockSaveAndSync(t *testing.T) {
 		{"null-price-source", `,"source":null`, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := privateOfflineTestDirectory(t)
-			path := filepath.Join(dir, "price-ownership.sqlite")
 			// A real nonempty tier makes the stored and re-saved
 			// billing schedules structurally identical; this isolates
 			// only the source-label branch of the stock no-op save.
 			raw := []byte(`{"schema_version":1,"revision":17,"prices":{"fixture":{"input":1,"output":0,"cache_read":0,"cache_creation":0,"service_tiers":{"flex":{"input":2,"output":0,"cache_read":0,"cache_creation":0}}` +
 				tc.sourceMember + `}},"sync_settings":{}}`)
-			db := recoveryFixtureNew(t, path, false)
-			recoveryFixtureExec(t, db, "UPDATE store_state SET prices_json=?", raw)
-			recoveryFixtureClose(t, db)
-			prepareOfflineRecoveryFixture(t, path)
-			before := snapshotRecoveryFiles(t, dir)
-			s, err := openUsageStore(path, 30)
+
+			s := openWithSavedSetting(t, "prices_json", raw, tc.valid)
 			editAndSync := func(store *usageStore, wantCatalog bool) {
 				t.Helper()
 				book, err := store.QueryPriceBook()
@@ -305,28 +207,13 @@ func TestSQLiteRecoveredPriceOwnershipSurvivesStockSaveAndSync(t *testing.T) {
 					t.Fatalf("stock catalog synchronization did not preserve the saved ownership: %+v, %v", synced, err)
 				}
 			}
-			if tc.valid {
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer s.Close()
+			if s != nil {
 				if recoveryFixtureInt(t, s.db, "SELECT prices_json IS ? FROM store_state", raw) != 1 {
 					t.Fatal("successful recovery rewrote the price source bytes")
 				}
 				editAndSync(s, tc.catalog)
 				return
 			}
-			if s != nil {
-				_ = s.Close()
-				t.Fatal("uncertified price ownership was published")
-			}
-			if !errors.Is(err, errCriticalSQLiteState) {
-				t.Fatalf("wrong price-source state classification: %v", err)
-			}
-			after := snapshotRecoveryFiles(t, dir)
-			delete(after, path+usageLockSuffix)
-			delete(after, path+usageOpenGateSuffix)
-			assertRecoveryFilesUnchanged(t, before, after)
 			if tc.name == "padded-catalog-price" {
 				// Independent synthetic witness: bypass recovery in
 				// an already open disposable store to demonstrate the
@@ -358,20 +245,10 @@ func TestSQLiteGroupingVersionRequiresTypedPresentValue(t *testing.T) {
 		{"unsupported", `,"grouping_version":2`, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := privateOfflineTestDirectory(t)
-			path := filepath.Join(dir, "grouping.sqlite")
-			db := recoveryFixtureNew(t, path, false)
 			value := []byte(`{"request_page_size":23,"group_dimension":"provider_model"` + tc.field + `}`)
-			recoveryFixtureExec(t, db, "UPDATE store_state SET preferences_json=?", value)
-			recoveryFixtureClose(t, db)
-			prepareOfflineRecoveryFixture(t, path)
-			before := snapshotRecoveryFiles(t, dir)
-			s, err := openUsageStore(path, 30)
-			if tc.dimension != "" {
-				if err != nil {
-					t.Fatal("supported grouping preference did not verify", err)
-				}
-				defer s.Close()
+
+			s := openWithSavedSetting(t, "preferences_json", value, tc.dimension != "")
+			if s != nil {
 				prefs, err := s.QueryPreferences()
 				if err != nil || prefs.GroupDimension != tc.dimension || prefs.RequestPageSize != 23 ||
 					recoveryFixtureInt(t, s.db, "SELECT preferences_json IS ? FROM store_state", value) != 1 {
@@ -379,17 +256,6 @@ func TestSQLiteGroupingVersionRequiresTypedPresentValue(t *testing.T) {
 				}
 				return
 			}
-			if s != nil {
-				_ = s.Close()
-				t.Fatal("an ambiguous grouping format was published")
-			}
-			if !errors.Is(err, errCriticalSQLiteState) {
-				t.Fatalf("wrong grouping format refusal: %v", err)
-			}
-			after := snapshotRecoveryFiles(t, dir)
-			delete(after, path+usageLockSuffix)
-			delete(after, path+usageOpenGateSuffix)
-			assertRecoveryFilesUnchanged(t, before, after)
 		})
 	}
 }
@@ -431,20 +297,10 @@ func TestSQLiteSavedPreferencesRequireRecognizedTypedScalars(t *testing.T) {
 		{"unknown-scalar", `{"unrecognized_preference":23}`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := privateOfflineTestDirectory(t)
-			path := filepath.Join(dir, "preferences.sqlite")
-			db := recoveryFixtureNew(t, path, false)
 			raw := []byte(tc.value)
-			recoveryFixtureExec(t, db, "UPDATE store_state SET preferences_json=?", raw)
-			recoveryFixtureClose(t, db)
-			prepareOfflineRecoveryFixture(t, path)
-			before := snapshotRecoveryFiles(t, dir)
-			s, err := openUsageStore(path, 30)
-			if tc.valid {
-				if err != nil {
-					t.Fatal("legitimately absent or normalized stored settings did not verify", err)
-				}
-				defer s.Close()
+
+			s := openWithSavedSetting(t, "preferences_json", raw, tc.valid)
+			if s != nil {
 				prefs, err := s.QueryPreferences()
 				want := defaultDashboardPreferences()
 				if e := json.Unmarshal(raw, &want); e != nil {
@@ -458,17 +314,6 @@ func TestSQLiteSavedPreferencesRequireRecognizedTypedScalars(t *testing.T) {
 				}
 				return
 			}
-			if s != nil {
-				_ = s.Close()
-				t.Fatal("published an ambiguous stored setting")
-			}
-			if !errors.Is(err, errCriticalSQLiteState) {
-				t.Fatalf("wrong unsupported persisted format refusal: %v", err)
-			}
-			after := snapshotRecoveryFiles(t, dir)
-			delete(after, path+usageLockSuffix)
-			delete(after, path+usageOpenGateSuffix)
-			assertRecoveryFilesUnchanged(t, before, after)
 		})
 	}
 }

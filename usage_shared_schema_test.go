@@ -109,7 +109,7 @@ func seedReleasedUsageFixtureAt(t *testing.T, layout string, stamp time.Time) re
 	return releasedUsageFixture{path: path, db: db, stamp: stamp, key: key, record: record, aggregate: aggregate}
 }
 
-func TestSQLiteOrdinaryOpenCompletesReleasedUsageLayoutsInPlace(t *testing.T) {
+func TestMigrationColdReleasedLayouts(t *testing.T) {
 	for _, release := range []string{"v0.4.0", "v0.5.9", "v0.7.1"} {
 		t.Run(release, func(t *testing.T) {
 			fixture := seedReleasedUsageFixture(t, release)
@@ -117,30 +117,26 @@ func TestSQLiteOrdinaryOpenCompletesReleasedUsageLayoutsInPlace(t *testing.T) {
 				t.Fatal("fixture does not match its pinned release")
 			}
 			old := recoveryFixtureStat(t, fixture.path)
-			store, err := openUsageStore(fixture.path, 365)
-			if err != nil {
-				t.Fatal(err)
+			resetModelRouterABIState(t)
+			plugin := selectUpgradeFixture(t, fixture.path)
+			if plugin.store == nil || plugin.store.path == fixture.path || !os.SameFile(old, recoveryFixtureStat(t, fixture.path)) {
+				t.Fatal("expected separate verified destination")
 			}
-			defer store.Close()
-			if !os.SameFile(old, recoveryFixtureStat(t, fixture.path)) ||
-				recoveryFixtureInt(t, fixture.db, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name LIKE 'route_activity%'") != 4 ||
-				recoveryFixtureInt(t, fixture.db, "SELECT count(*) FROM sqlite_schema WHERE name='route_activity_usage_sequence'") != 1 ||
-				recoveryFixtureInt(t, fixture.db, "SELECT count(*) FROM pragma_table_info('store_state') WHERE name='retention_policy_version'") != 0 {
-				t.Fatal("ordinary open did not add only the compatible activity schema in place")
-			}
+			store := plugin.store
+			var err error
 			var rawRequest, rawMinute, prices, prefs []byte
-			if err = fixture.db.QueryRow("SELECT payload FROM requests WHERE sequence=7").Scan(&rawRequest); err != nil {
+			if err = store.db.QueryRow("SELECT payload FROM requests WHERE sequence=7").Scan(&rawRequest); err != nil {
 				t.Fatal(err)
 			}
-			if err = fixture.db.QueryRow("SELECT payload FROM minute_aggregates WHERE key=?", fixture.key).Scan(&rawMinute); err != nil {
+			if err = store.db.QueryRow("SELECT payload FROM minute_aggregates WHERE key=?", fixture.key).Scan(&rawMinute); err != nil {
 				t.Fatal(err)
 			}
-			if err = fixture.db.QueryRow("SELECT prices_json,preferences_json FROM store_state WHERE id=1").Scan(&prices, &prefs); err != nil {
+			if err = store.db.QueryRow("SELECT prices_json,preferences_json FROM store_state WHERE id=1").Scan(&prices, &prefs); err != nil {
 				t.Fatal(err)
 			}
 			if !bytes.Equal(rawRequest, fixture.record) || !bytes.Equal(rawMinute, fixture.aggregate) ||
 				string(prices) != releasedUsageFixturePrices || string(prefs) != releasedUsageFixturePrefs ||
-				recoveryFixtureInt(t, fixture.db, "SELECT next_sequence FROM store_state WHERE id=1") != 27 {
+				recoveryFixtureInt(t, store.db, "SELECT next_sequence FROM store_state WHERE id=1") != 27 {
 				t.Fatal("historic request, minute, price, preferences or sequence changed")
 			}
 			page, err := store.Requests(usageFilter{From: fixture.stamp.Add(-time.Minute), To: fixture.stamp.Add(time.Minute)}, "time", "asc", 0, 10)
@@ -151,7 +147,7 @@ func TestSQLiteOrdinaryOpenCompletesReleasedUsageLayoutsInPlace(t *testing.T) {
 			if release == "v0.7.1" {
 				links = 1
 			}
-			if recoveryFixtureInt(t, fixture.db, "SELECT count(*) FROM route_activity_usage WHERE sequence=7") != links {
+			if recoveryFixtureInt(t, store.db, "SELECT count(*) FROM route_activity_usage WHERE sequence=7") != links {
 				t.Fatal("preexisting linked history was lost or invented")
 			}
 			stamp := time.Now().UTC()
@@ -165,27 +161,28 @@ func TestSQLiteOrdinaryOpenCompletesReleasedUsageLayoutsInPlace(t *testing.T) {
 			if err = route.finish("success", stamp.Add(time.Second)); err != nil {
 				t.Fatal(err)
 			}
-			if recoveryFixtureInt(t, fixture.db, "SELECT count(*) FROM route_activity_usage WHERE operation_id='new-ordinary-route' AND sequence=28") != 1 {
-				t.Fatal("late old connection did not observe writable linked activity on the same file")
+			if recoveryFixtureInt(t, store.db, "SELECT count(*) FROM route_activity_usage WHERE operation_id='new-ordinary-route' AND sequence=28") != 1 {
+				t.Fatal("imported database did not accept linked activity")
 			}
 			if len(recoveryFixtureArchives(t, fixture.path)) != 0 || absentRecoveryFile(recoveryMarkerName(fixture.path)) != nil {
 				t.Fatal("ordinary additive schema enablement started raw recovery")
 			}
-			recoveryFixtureIntegrity(t, fixture.db)
+			recoveryFixtureIntegrity(t, store.db)
 		})
 	}
 }
 
 func TestSQLiteOrdinaryOpenDoesNotPromoteUnprovedReleasedLookalikes(t *testing.T) {
+	const retentionScheduleDDL = "CREATE TABLE " + retentionScheduleTable + " (" + retentionScheduleColumns + ")"
 	const activityAndIndex = releasedActivityFixtureDDL + ";" + activityUsageSequenceDDL + ";"
 	for _, tc := range []struct {
 		name, mutation string
 		want           error
 	}{
-		{"partial-routing-schema", "CREATE TABLE route_activity_owners(id TEXT PRIMARY KEY,heartbeat_ns INTEGER NOT NULL)", errRecoveryOfflineRequired},
-		{"missing-core-index", "DROP INDEX minute_aggregates_minute", errRecoveryOfflineRequired},
+		{"partial-routing-schema", "CREATE TABLE route_activity_owners(id TEXT PRIMARY KEY,heartbeat_ns INTEGER NOT NULL)", errCriticalSQLiteState},
+		{"missing-core-index", "DROP INDEX minute_aggregates_minute", errCriticalSQLiteState},
 		{"foreign-table", "CREATE TABLE unrelated_store(id INTEGER PRIMARY KEY)", errCriticalSQLiteState},
-		{"damaged-request", "UPDATE requests SET payload='not-json' WHERE sequence=7", errInvalidSQLiteHistory},
+
 		{"schedule-without-activity", retentionScheduleDDL + "; INSERT INTO usage_retention_schedule VALUES(1,'2026-12-18')", errCriticalSQLiteState},
 		{"unrecognized-schedule-definition", activityAndIndex + "CREATE TABLE usage_retention_schedule(id INTEGER PRIMARY KEY, completed_utc_day TEXT NOT NULL, foreign_flag BLOB)", errCriticalSQLiteState},
 		{"empty-schedule-singleton", activityAndIndex + retentionScheduleDDL, errCriticalSQLiteState},
@@ -236,29 +233,11 @@ func TestSQLiteReleasedCacheMismatchRequiresAuthorizedCopy(t *testing.T) {
 		_ = s.Close()
 		t.Fatal("ordinary open silently normalized older accounting")
 	}
-	if !errors.Is(err, errRecoveryOfflineRequired) || !errors.Is(err, errInvalidSQLiteHistory) ||
+	if !errors.Is(err, errLegacyImport) ||
 		!os.SameFile(identity, recoveryFixtureStat(t, fixture.path)) || len(recoveryFixtureArchives(t, fixture.path)) != 0 ||
 		recoveryFixtureInt(t, fixture.db, "SELECT count(*) FROM requests WHERE sequence=7 AND payload=?", raw) != 1 ||
 		recoveryFixtureInt(t, fixture.db, "SELECT json_extract(payload,'$.effective_cache_read_tokens') FROM minute_aggregates") != 3 {
 		t.Fatalf("ordinary open did not preserve the source mismatch: %v", err)
 	}
 
-	checkpointFixtureForOfflineCopy(t, fixture.db)
-	recoveryFixtureClose(t, fixture.db)
-	copyPath := rollbackCopyFromCheckpointedWALFixture(t, fixture.path)
-	copyOriginal := recoveryFixtureFile(t, copyPath)
-	prepareOfflineRecoveryFixture(t, copyPath)
-	s, err = openUsageStore(copyPath, 30)
-	if err != nil {
-		t.Fatal("authorized isolated copy should rebuild from the intact raw inputs", err)
-	}
-	defer s.Close()
-	if recoveryFixtureInt(t, s.db, "SELECT count(*) FROM requests WHERE sequence=7 AND payload=?", raw) != 1 ||
-		recoveryFixtureInt(t, s.db, "SELECT json_extract(payload,'$.effective_cache_read_tokens') FROM minute_aggregates") != 0 ||
-		recoveryFixtureInt(t, s.db, "SELECT next_sequence=27 AND prices_json=? AND preferences_json=? FROM store_state",
-			[]byte(releasedUsageFixturePrices), releasedUsageFixturePrefs) != 1 {
-		t.Fatal("isolated rebuild failed survivor/settings/sequence parity")
-	}
-	recoveryFixtureOnlyArchive(t, copyPath, copyOriginal)
-	recoveryFixtureIntegrity(t, s.db)
 }

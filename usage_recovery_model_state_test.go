@@ -3,9 +3,7 @@ package main
 import (
 	"bytes"
 	"database/sql"
-	"errors"
 	"os"
-	"path/filepath"
 	"testing"
 	"time"
 )
@@ -54,7 +52,7 @@ func TestSQLiteUsageIdentityRequiresReleasedModelStateAndAttribution(t *testing.
 			}
 			for _, strict := range []bool{false, true} {
 				var decoded storedUsageRecord
-				_, ok := decodeRecoveryRequest(wire(row), &decoded, false, strict)
+				ok := decodeRecoveryRequest(wire(row), &decoded, strict)
 				if ok != tc.detailOK {
 					t.Fatalf("detail strict=%v accepted=%v, want %v", strict, ok, tc.detailOK)
 				}
@@ -67,20 +65,19 @@ func TestSQLiteUsageIdentityRequiresReleasedModelStateAndAttribution(t *testing.
 	}
 }
 
-func TestSQLiteOrdinaryAndOfflineModelStatePreservePricing(t *testing.T) {
+func TestSQLiteOrdinaryAndImportedModelStatePreservePricing(t *testing.T) {
 	for _, tc := range []struct {
 		name                   string
 		malformed              bool
 		model, physical, state string
-		invalidMinutes         uint64
 	}{
-		{"released", false, "", "", "", 0},
-		{"coherent-unverified-request-and-minute", true, "unknown", "", "unsupported", 1},
-		{"identified-physical-without-provider", true, "", "unknown", "", 0},
+		{"released", false, "", "", ""},
+		{"coherent-unverified-request-and-minute", true, "unknown", "", "unsupported"},
+		{"identified-physical-without-provider", true, "", "unknown", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			path := filepath.Join(privateOfflineTestDirectory(t), "model-state.sqlite")
-			db := recoveryFixtureNew(t, path, false)
+			f := emptyImportFixture(t)
+			path, db := f.path, f.db
 			stamp := time.Now().UTC().Add(-time.Hour).Truncate(time.Minute)
 			// Historical known model literally named "unknown": no state
 			// or physical model was encoded and real pricing must survive.
@@ -113,22 +110,17 @@ func TestSQLiteOrdinaryAndOfflineModelStatePreservePricing(t *testing.T) {
 				}
 				recoveryFixtureExec(t, tx, "UPDATE store_state SET next_sequence=9,prices_json=?", recoveryFixtureJSON(t, book))
 			})
-			recoveryFixtureClose(t, db)
+			u, snapshot := detachedImportFixture(t, f)
 			before := recoveryFixtureFile(t, path)
 			id := recoveryFixtureStat(t, path)
-			s, err := openUsageStore(path, 30)
-			if tc.malformed {
-				if s != nil {
-					_ = s.Close()
-					t.Fatal("ordinary open certified an unsupported model identity as intentionally unpriced")
-				}
-				if !errors.Is(err, errRecoveryOfflineRequired) || !os.SameFile(id, recoveryFixtureStat(t, path)) ||
-					!bytes.Equal(before, recoveryFixtureFile(t, path)) || len(recoveryFixtureArchives(t, path)) != 0 {
-					t.Fatalf("ordinary refusal did not preserve malformed history: %v", err)
-				}
-				prepareOfflineRecoveryFixture(t, path)
-				s, err = openUsageStore(path, 30)
+			m, err := u.buildImport(t.Context(), snapshot, time.Now().UTC(), u.id, 1)
+			if err != nil {
+				t.Fatal(err)
 			}
+			if (m.Skipped["requests"] == 1) != tc.malformed || !bytes.Equal(before, recoveryFixtureFile(t, path)) {
+				t.Fatal("wrong omission count or changed source")
+			}
+			s, err := openUsageStore(m.Destination, 30)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -155,17 +147,9 @@ func TestSQLiteOrdinaryAndOfflineModelStatePreservePricing(t *testing.T) {
 				}
 				return
 			}
-			archive := recoveryFixtureOnlyArchive(t, path, before)
-			proof, err := decodeRecoveryFile(filepath.Join(filepath.Dir(archive), "verified.json"))
-			// An otherwise valid historical-shaped minute cannot
-			// encode or refute a physical/provider contradiction. Only
-			// mark its original payload invalid when its own state is
-			// unsupported; rebuild derived history from accepted detail.
-			if err != nil || proof == nil || !proof.Damaged || proof.Loss.Invalid["requests"] != 1 ||
-				proof.Loss.Invalid["minute_aggregates"] != tc.invalidMinutes || len(proof.Loss.Unknown) != 0 ||
-				recoveryFixtureInt(t, s.db, "SELECT next_sequence FROM store_state") != 9 ||
+			if recoveryFixtureInt(t, s.db, "SELECT next_sequence FROM store_state") != 9 ||
 				recoveryFixtureInt(t, s.db, "SELECT count(*) FROM minute_aggregates") != 3 {
-				t.Fatalf("isolated recovery misstated the unusable detail or original minute, or kept a derived orphan: %v", err)
+				t.Fatalf("wrong high-water or retained groups: %v", err)
 			}
 		})
 	}

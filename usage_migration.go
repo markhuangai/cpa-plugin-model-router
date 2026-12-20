@@ -688,7 +688,7 @@ func readMigrationMarker(path string) (*legacyMigrationMarker, error) {
 	if err := d.Decode(&m); err != nil {
 		return nil, fmt.Errorf("decode legacy migration marker: %w", err)
 	}
-	if err := d.Decode(new(any)); err != io.EOF || m.Version != 1 || m.SourceSize <= 0 || !validOfflineSHA(m.SourceSHA256) {
+	if err := d.Decode(new(any)); err != io.EOF || m.Version != 1 || m.SourceSize <= 0 || !validMigrationSHA(m.SourceSHA256) {
 		return nil, errRecoveryIdentity
 	}
 	switch m.Phase {
@@ -697,7 +697,7 @@ func readMigrationMarker(path string) (*legacyMigrationMarker, error) {
 			return nil, errRecoveryIdentity
 		}
 	case "ready", "backed_up", "installed":
-		if m.RequestCount < 0 || m.MinuteCount < 0 || !validOfflineSHA(m.RequestDigest) || !validOfflineSHA(m.MinuteDigest) || !validOfflineSHA(m.MetaDigest) {
+		if m.RequestCount < 0 || m.MinuteCount < 0 || !validMigrationSHA(m.RequestDigest) || !validMigrationSHA(m.MinuteDigest) || !validMigrationSHA(m.MetaDigest) {
 			return nil, errRecoveryIdentity
 		}
 	default:
@@ -820,4 +820,11 @@ func legacyDecodeUint64(raw []byte) uint64 {
 		return 0
 	}
 	return binary.BigEndian.Uint64(raw[len(raw)-8:])
+}
+func validMigrationSHA(s string) bool {
+	if len(s) != 64 || s != strings.ToLower(s) {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
 }

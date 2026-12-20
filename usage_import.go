@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -25,14 +24,11 @@ type usageImport struct {
 	Revision                            uint64
 	Retained, Expired, Unfinished       int64
 	Tables                              map[string]recoveryDigest
+	Skipped                             map[string]int64 `json:",omitempty"`
 }
 
-func (m *usageImport) directory() string { return filepath.Join(upgradeDirectory(m.Source), m.ID) }
 func (m *usageImport) snapshot() string {
-	if m.CaptureID != "" {
-		return filepath.Join(upgradeDirectory(m.Source), m.CaptureID, "snapshot.db")
-	}
-	return filepath.Join(m.directory(), "snapshot.db")
+	return filepath.Join(upgradeDirectory(m.Source), m.CaptureID, "snapshot.db")
 }
 
 func checkImportCapacity(source string, copies uint64) error {
@@ -96,11 +92,11 @@ func writeUpgradeReceipt(path string, value any) error {
 	return syncParentDirectory(path)
 }
 
-func (m *usageImport) checkFiles() error {
+func (m *usageImport) checkDestination() error {
 	if err := privateRecoveryDir(upgradeDirectory(m.Source)); err != nil {
 		return err
 	}
-	if err := privateRecoveryDir(m.directory()); err != nil {
+	if err := privateRecoveryDir(filepath.Dir(m.snapshot())); err != nil {
 		return err
 	}
 	info, err := usageFileIdentity(m.Source)
@@ -111,27 +107,36 @@ func (m *usageImport) checkFiles() error {
 	if err != nil || id != m.SourceID {
 		return errors.Join(errUsageOwnerIdentity, err)
 	}
-	for path, want := range map[string]string{m.snapshot(): m.SnapshotID, m.Destination: m.DestinationID} {
-		sidecars, err := sqliteAdmissionSidecars(path)
-		if err != nil {
-			return err
-		}
-		for i, suffix := range []string{"-wal", "-shm"} {
-			if sidecars[i] != nil {
-				if _, err = privateImportID(path + suffix); err != nil {
-					return err
-				}
-				if path == m.snapshot() && i == 0 && sidecars[i].Size() != 0 {
-					return errRecoveryIdentity
-				}
+	return checkImportFile(m.Destination, m.DestinationID, false)
+}
+
+func checkImportFile(path, want string, snapshot bool) error {
+	sidecars, err := sqliteAdmissionSidecars(path)
+	if err != nil {
+		return err
+	}
+	for i, suffix := range []string{"-wal", "-shm"} {
+		if sidecars[i] != nil {
+			if _, err = privateImportID(path + suffix); err != nil {
+				return err
+			}
+			if snapshot && i == 0 && sidecars[i].Size() != 0 {
+				return errRecoveryIdentity
 			}
 		}
-		got, err := privateImportID(path)
-		if err != nil || got != want {
-			return errors.Join(errUsageOwnerIdentity, err)
-		}
 	}
-	return matchesRecoveryFile(m.snapshot(), m.Snapshot)
+	got, err := privateImportID(path)
+	if err != nil || got != want {
+		return errors.Join(errUsageOwnerIdentity, err)
+	}
+	return nil
+}
+
+func (m *usageImport) checkFiles() error {
+	if err := m.checkDestination(); err != nil {
+		return err
+	}
+	return checkImportFile(m.snapshot(), m.SnapshotID, true)
 }
 
 func (u *usageUpgrade) buildImport(ctx context.Context, snapshot string, reference time.Time, generation string, attempt int) (*usageImport, error) {
@@ -150,20 +155,6 @@ func (u *usageUpgrade) buildImport(ctx context.Context, snapshot string, referen
 	if err = privateRecoveryDir(filepath.Dir(snapshot)); err != nil {
 		return nil, err
 	}
-	if m.ID != m.CaptureID {
-		if err = createRecoveryDirectory(m.directory()); err != nil {
-			return nil, err
-		}
-		if err = syncParentDirectory(m.directory()); err != nil {
-			return nil, err
-		}
-	}
-	if err = privateRecoveryDir(m.directory()); err != nil {
-		return nil, err
-	}
-	if err = checkRecoveryDirectoryContents(m.directory(), map[string]bool{"snapshot.db": true}); err != nil {
-		return nil, err
-	}
 	if m.SourceID, err = upgradeFileID(source, u.original); err != nil {
 		return nil, err
 	}
@@ -180,7 +171,7 @@ func (u *usageUpgrade) buildImport(ctx context.Context, snapshot string, referen
 		return nil, err
 	}
 	m.Destination = source + "." + m.Reference.Format("20060102") + "." + m.ID + ".db"
-	for _, suffix := range []string{"-wal", "-shm", "-journal", usageLockSuffix, usageOpenGateSuffix, offlineRecoverySuffix, ".recovery-v1.json"} {
+	for _, suffix := range []string{"-wal", "-shm", "-journal", usageLockSuffix, offlineRecoverySuffix, ".recovery-v1.json"} {
 		if err = absentRecoveryFile(m.Destination + suffix); err != nil {
 			return nil, err
 		}
@@ -206,9 +197,6 @@ func (u *usageUpgrade) buildImport(ctx context.Context, snapshot string, referen
 		return nil, err
 	}
 	if err = syncParentDirectory(m.Destination); err != nil {
-		return nil, err
-	}
-	if err = writeUpgradeReceipt(filepath.Join(m.directory(), "copy.json"), m); err != nil {
 		return nil, err
 	}
 	op := &recoverOp{id: u.id, generation: m.ID, start: time.Now(), attempt: attempt}
@@ -244,14 +232,8 @@ func (u *usageUpgrade) buildImport(ctx context.Context, snapshot string, referen
 	if err = errors.Join(err, closeRecoveryDB(db)); err != nil {
 		return nil, err
 	}
-	if err = m.checkFiles(); err != nil {
-		return nil, err
-	}
 	op.set("verify", "")
 	op.log("info", "storage.migration", "started", m.counts())
-	if err = m.verify(ctx, op, m.Reference); err != nil {
-		return nil, err
-	}
 	if err = m.recheck(ctx, op, time.Now().UTC()); err != nil {
 		return nil, err
 	}
@@ -267,13 +249,16 @@ func (u *usageUpgrade) buildImport(ctx context.Context, snapshot string, referen
 	if err = m.checkFiles(); err != nil {
 		return nil, err
 	}
+	if err = matchesRecoveryFile(snapshot, m.Snapshot); err != nil {
+		return nil, err
+	}
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err = writeUpgradeReceipt(filepath.Join(m.directory(), "verified.json"), m); err != nil {
-		return nil, err
-	}
 	op.durable("verify")
+	if len(m.Skipped) > 0 {
+		op.log("warn", "storage.migration", "skipped_invalid_history", m.counts())
+	}
 	op.log("info", "storage.migration", "verified", m.counts())
 	return m, nil
 }
@@ -285,7 +270,7 @@ func (m *usageImport) counts() map[string]any {
 	}
 	return map[string]any{
 		"cutoff_ns": usageRetentionCutoff(at).UnixNano(), "retained_requests": m.Retained, "expired_requests": m.Expired,
-		"omitted_unfinished": m.Unfinished, "sequence": m.Sequence, "price_revision": m.Revision,
+		"omitted_unfinished": m.Unfinished, "skipped_history": m.Skipped, "sequence": m.Sequence, "price_revision": m.Revision,
 		"tracking": false, "editable": false, "source_generation": "legacy", "destination_generation": m.ID,
 	}
 }
@@ -302,13 +287,24 @@ func checkImportWriter(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
-func validateImportDB(ctx context.Context, tx *sql.Tx, op *recoverOp, source bool) (recoveryState, error) {
+func validateImportDB(ctx context.Context, tx *sql.Tx, source bool) (recoveryState, error) {
 	schema, state, err := readRecoveryLayout(tx)
 	if err != nil {
 		return state, err
 	}
-	if source && !legacyBoundaryLayout(schema) || !source && (!currentRecoveryLayout(schema) || state.Policy != recoveryPolicyVersion) {
+	if source != schema["released_state_before_policy"] || !source && (!schema["policy"] || state.Policy != recoveryPolicyVersion) {
 		return state, errInvalidSQLiteHistory
+	}
+	// Dangling history links can be discarded only on the detached source.
+	if source {
+		bad, err := checkSQLite(ctx, tx, "PRAGMA integrity_check")
+		if err != nil {
+			return state, err
+		}
+		if bad {
+			return state, errInvalidSQLiteHistory
+		}
+		return state, nil
 	}
 	bad, err := recoveryChecksContext(ctx, tx)
 	if err != nil {
@@ -317,15 +313,7 @@ func validateImportDB(ctx context.Context, tx *sql.Tx, op *recoverOp, source boo
 	if bad {
 		return state, errInvalidSQLiteHistory
 	}
-	walk := newRecoveryWalk(state, schema, nil, 0, op)
-	if err = walk.walkTables(ctx, tx, true); err != nil {
-		return state, err
-	}
-	if walk.loss.hasDamage() {
-		return state, errInvalidSQLiteHistory
-	}
-	_, err = inspectUsageMinutes(ctx, tx, state.Sequence, 0, &state)
-	return state, err
+	return state, verifyImportedMinutes(ctx, tx, state.Sequence)
 }
 
 func (m *usageImport) copy(ctx context.Context, db *sql.DB, op *recoverOp) error {
@@ -333,7 +321,7 @@ func (m *usageImport) copy(ctx context.Context, db *sql.DB, op *recoverOp) error
 		return err
 	}
 	return withRecoverySnapshot(m.snapshot(), func(tx *sql.Tx) error {
-		state, err := validateImportDB(ctx, tx, op, true)
+		state, err := validateImportDB(ctx, tx, true)
 		if err != nil {
 			return err
 		}
@@ -348,29 +336,103 @@ func (m *usageImport) copy(ctx context.Context, db *sql.DB, op *recoverOp) error
 	})
 }
 
-type importTable struct{ name, columns, eligible string }
+type importTable struct{ name, columns, parents string }
+
+// The source transaction is read-only. Its temporary table records only
+// rejected parents, keeping the amount of Go memory independent of history size.
+const activityParent = `CASE
+ WHEN NOT EXISTS (SELECT 1 FROM route_activity WHERE id=operation_id)
+ OR EXISTS (SELECT 1 FROM temp.rejected WHERE kind='route_activity' AND key=operation_id) THEN 'orphan'
+ WHEN EXISTS (SELECT 1 FROM route_activity WHERE id=operation_id AND (finish_ns IS NULL OR start_ns<?1)) THEN 'excluded'
+ ELSE '' END`
 
 var importTables = []importTable{
-	{"requests", "sequence,requested_at_ns,payload", "requested_at_ns>=?1"},
-	{"route_activity", "id,owner_id,start_ns,finish_ns,route,stream,outcome", "start_ns>=?1 AND finish_ns IS NOT NULL"},
-	{"route_activity_events", "operation_id,ordinal,payload", "operation_id IN (SELECT id FROM route_activity WHERE start_ns>=?1 AND finish_ns IS NOT NULL)"},
-	{"route_activity_usage", "operation_id,attempt,sequence", "operation_id IN (SELECT id FROM route_activity WHERE start_ns>=?1 AND finish_ns IS NOT NULL) AND sequence IN (SELECT sequence FROM requests WHERE requested_at_ns>=?1)"},
+	{"requests", "sequence,requested_at_ns,payload", ""},
+	{"route_activity", "id,owner_id,start_ns,finish_ns,route,stream,outcome", ""},
+	{"route_activity_events", "operation_id,ordinal,payload", activityParent},
+	{"route_activity_usage", "operation_id,attempt,sequence", `CASE
+ WHEN NOT EXISTS (SELECT 1 FROM requests r WHERE r.sequence=route_activity_usage.sequence)
+ OR EXISTS (SELECT 1 FROM temp.rejected WHERE kind='requests' AND key=route_activity_usage.sequence) THEN 'orphan'
+ WHEN EXISTS (SELECT 1 FROM requests r WHERE r.sequence=route_activity_usage.sequence AND requested_at_ns<?1) THEN 'excluded'
+ ELSE ` + activityParent + ` END`},
+}
+
+func (m *usageImport) acceptRow(ctx context.Context, tx *sql.Tx, table string, v []any, parent string, cutoff int64) (bool, error) {
+	valid := false
+	switch table {
+	case "requests":
+		seq, _ := v[0].(int64)
+		if seq > m.Sequence {
+			return false, errInvalidSQLiteHistory
+		}
+		_, valid = historyRequest(v, m.Sequence)
+		stamp, _ := v[1].(int64)
+		if valid && stamp < cutoff {
+			m.Expired++
+			return false, nil
+		}
+	case "route_activity":
+		valid = validActivity(v)
+		if valid && v[3] == nil {
+			m.Unfinished++
+			return false, nil
+		}
+		if valid && v[2].(int64) < cutoff {
+			return false, nil
+		}
+	case "route_activity_events":
+		valid = validActivityEvent(v)
+	case "route_activity_usage":
+		valid = validActivityLink(v)
+	}
+	if !valid {
+		m.Skipped[table]++
+		if (table == "requests" || table == "route_activity") && v[0] != nil {
+			_, err := tx.ExecContext(ctx, "INSERT INTO temp.rejected VALUES(?,?)", table, v[0])
+			return false, err
+		}
+		return false, nil
+	}
+	if parent == "orphan" {
+		m.Skipped["orphan_"+table]++
+	}
+	return parent == "", nil
 }
 
 func (m *usageImport) scan(ctx context.Context, tx *sql.Tx, dst *sql.DB, op *recoverOp, at time.Time) (map[string]recoveryDigest, error) {
 	tables := make(map[string]recoveryDigest)
-	for _, spec := range importTables {
-		query := "SELECT " + spec.columns + " FROM " + spec.name
-		var args []any
-		if !at.IsZero() {
-			query += " WHERE " + spec.eligible
-			args = append(args, usageRetentionCutoff(at).UnixNano())
+	var cutoff int64
+	if !at.IsZero() {
+		cutoff = usageRetentionCutoff(at).UnixNano()
+		m.Skipped = make(map[string]int64)
+		m.Expired, m.Unfinished = 0, 0
+		if _, err := tx.ExecContext(ctx, "CREATE TEMP TABLE rejected(kind TEXT,key,PRIMARY KEY(kind,key)) WITHOUT ROWID"); err != nil {
+			return nil, err
 		}
+	}
+	tablesToScan := importTables
+	if !at.IsZero() {
+		var activity bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='route_activity')").Scan(&activity); err != nil {
+			return nil, err
+		}
+		if !activity {
+			tablesToScan = importTables[:1]
+		}
+	}
+	for _, spec := range tablesToScan {
+		columns := spec.columns
+		var args []any
+		if !at.IsZero() && spec.parents != "" {
+			columns += "," + spec.parents
+			args = append(args, cutoff)
+		}
+		query := "SELECT " + columns + " FROM " + spec.name
 		rows, err := tx.QueryContext(ctx, query, args...)
 		if err != nil {
 			return nil, err
 		}
-		digest, err := m.scanTable(ctx, rows, dst, op, spec)
+		digest, err := m.scanTable(ctx, tx, rows, dst, op, spec, at)
 		if err = errors.Join(err, rows.Close()); err != nil {
 			return nil, err
 		}
@@ -379,12 +441,16 @@ func (m *usageImport) scan(ctx context.Context, tx *sql.Tx, dst *sql.DB, op *rec
 	return tables, nil
 }
 
-func (m *usageImport) scanTable(ctx context.Context, rows *sql.Rows, db *sql.DB, op *recoverOp, spec importTable) (d recoveryDigest, retErr error) {
+func (m *usageImport) scanTable(ctx context.Context, tx *sql.Tx, rows *sql.Rows, db *sql.DB, op *recoverOp, spec importTable, at time.Time) (d recoveryDigest, retErr error) {
 	n := strings.Count(spec.columns, ",") + 1
 	insert := "INSERT INTO " + spec.name + "(" + spec.columns + ") VALUES(?" + strings.Repeat(",?", n-1) + ")"
 	values, ptrs := make([]any, n), make([]any, n)
 	for i := range values {
 		ptrs[i] = &values[i]
+	}
+	var parent string
+	if !at.IsZero() && spec.parents != "" {
+		ptrs = append(ptrs, &parent)
 	}
 	var batch *sql.Tx
 	defer func() {
@@ -397,10 +463,6 @@ func (m *usageImport) scanTable(ctx context.Context, rows *sql.Rows, db *sql.DB,
 	commit := func() error {
 		if batch == nil {
 			return nil
-		}
-		// The unpublished database carries its own committed batch count until verification.
-		if _, err := batch.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", op.batches+1)); err != nil {
-			return err
 		}
 		if err := batch.Commit(); err != nil {
 			return err
@@ -421,6 +483,15 @@ func (m *usageImport) scanTable(ctx context.Context, rows *sql.Rows, db *sql.DB,
 	for rows.Next() {
 		if err := rows.Scan(ptrs...); err != nil {
 			return d, err
+		}
+		if !at.IsZero() {
+			accept, err := m.acceptRow(ctx, tx, spec.name, values, parent, usageRetentionCutoff(at).UnixNano())
+			if err != nil {
+				return d, err
+			}
+			if !accept {
+				continue
+			}
 		}
 		if err := d.add(values); err != nil {
 			return d, err
@@ -479,20 +550,15 @@ func (m *usageImport) verify(ctx context.Context, op *recoverOp, at time.Time) e
 				want.Prune = recoveryValue{Kind: "text", Data: []byte(day)}
 			}
 		}
-		cutoff := usageRetentionCutoff(at).UnixNano()
-		if err = tx.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM requests WHERE requested_at_ns>=?1),
-            (SELECT count(*) FROM requests WHERE requested_at_ns<?1),
-            (SELECT count(*) FROM route_activity WHERE finish_ns IS NULL)`, cutoff).Scan(&m.Retained, &m.Expired, &m.Unfinished); err != nil {
-			return err
-		}
 		m.Tables, err = m.scan(ctx, tx, nil, op, at)
+		m.Retained = int64(m.Tables["requests"].Count)
 		return err
 	})
 	if err != nil {
 		return err
 	}
 	return withRecoverySnapshot(m.Destination, func(tx *sql.Tx) error {
-		state, err := validateImportDB(ctx, tx, op, false)
+		state, err := validateImportDB(ctx, tx, false)
 		if err != nil {
 			return err
 		}
@@ -511,8 +577,8 @@ func (m *usageImport) verify(ctx context.Context, op *recoverOp, at time.Time) e
 		if err != nil {
 			return err
 		}
-		for table, want := range m.Tables {
-			if got[table] != want {
+		for table, actual := range got {
+			if actual != m.Tables[table] {
 				return invalidRecoveryState("import parity " + table)
 			}
 		}
@@ -535,9 +601,6 @@ func (m *usageImport) recheck(ctx context.Context, op *recoverOp, now time.Time)
 	db.SetMaxOpenConns(1)
 	if err = checkImportWriter(ctx, db); err == nil {
 		err = pruneUsageRetention(ctx, db, now, m.ID)
-	}
-	if err == nil {
-		_, err = db.ExecContext(ctx, "PRAGMA user_version=0")
 	}
 	if err = errors.Join(err, closeRecoveryDB(db)); err != nil {
 		return err

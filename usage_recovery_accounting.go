@@ -5,9 +5,7 @@ import (
 	"strings"
 )
 
-// The common released wire contract for ordinary verification, offline
-// copying and stage/installed verification. Require only fields consumed
-// by key or accounting, not later optional dimensions or unused flags.
+// Older records can omit optional dimensions but must contain every accounting field.
 var recoveredDetailRequired = [...]string{
 	"sequence", "attribution", "provider_model", "failed", "latency_ns", "ttft_ns",
 	"input_tokens", "output_tokens", "reasoning_tokens", "cached_tokens", "cache_read_tokens", "cache_creation_tokens", "total_tokens",
@@ -15,6 +13,7 @@ var recoveredDetailRequired = [...]string{
 var recoveredDetailOptional = [...]string{
 	"requested_at", "router_model", "provider", "provider_model_state", "source", "service_tier", "status_code",
 	"accounting_mode", "reasoning_mode", "executor_type", "physical_model", "provider_alias",
+	"route_attempt", "reasoning_effort", "masked_api_key", "generate",
 	"cache_creation_5m_tokens", "cache_creation_1h_tokens",
 }
 var recoveredAggregateRequired = [...]string{
@@ -26,34 +25,34 @@ var recoveredAggregateOptional = [...]string{
 	"router_model", "provider", "provider_model_state", "source", "service_tier",
 }
 
-func decodeRecoveryRequest(raw []byte, record *storedUsageRecord, allowMissingTime, strict bool) (map[string]json.RawMessage, bool) {
+func decodeRecoveryRequest(raw []byte, record *storedUsageRecord, strict bool) bool {
 	members, ok := recoveryAccountingMembers(raw, recoveredDetailRequired[:], recoveredDetailOptional[:], strict)
-	if !ok || !allowMissingTime && !nonNullRecoveryMember(members["requested_at"]) {
-		return nil, false
+	if !ok || !nonNullRecoveryMember(members["requested_at"]) {
+		return false
 	}
 	if strict {
 		if !decodeRecoverySettings(raw, record) {
-			return nil, false
+			return false
 		}
 	} else if json.Unmarshal(raw, record) != nil {
-		return nil, false
+		return false
 	}
 	if !releasedRecoveryAttribution(record.Attribution) ||
 		!releasedRecoveryModelState(members, record.ProviderModelState, record.ProviderModel, record.PhysicalModel) {
-		return nil, false
+		return false
 	}
 	// These optional fields are omitted on older rows. When present they
 	// select real billing rules; an empty or unknown mode is not evidence
 	// of the provider's default. Other readable extension fields stay opaque.
 	if _, present := members["accounting_mode"]; present &&
 		record.AccountingMode != accountingModeInputIncludesCache && record.AccountingMode != accountingModeInputExcludesCache {
-		return nil, false
+		return false
 	}
 	if _, present := members["reasoning_mode"]; present &&
 		record.ReasoningMode != reasoningModeIncluded && record.ReasoningMode != reasoningModeSeparate {
-		return nil, false
+		return false
 	}
-	return members, true
+	return true
 }
 
 func decodeRecoveryAggregate(raw []byte, aggregate *minuteAggregate, strict bool) bool {

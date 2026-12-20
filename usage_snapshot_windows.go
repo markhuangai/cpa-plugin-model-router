@@ -4,13 +4,10 @@ package main
 
 import (
 	"context"
-	"database/sql"
 	"errors"
-	"fmt"
 	"os"
 	"strings"
 
-	"github.com/mattn/go-sqlite3"
 	"golang.org/x/sys/windows"
 )
 
@@ -69,87 +66,5 @@ func (image legacyImage) backup(ctx context.Context, source, target string, o *s
 	if uintptr(owner) != image.base {
 		return errLegacyOwner
 	}
-	return withSnapshotConnection(ctx, source, "ro", func(src *sql.Conn) (err error) {
-		if _, err = src.ExecContext(ctx, "BEGIN"); err != nil {
-			return err
-		}
-		defer func() { _, e := src.ExecContext(context.Background(), "ROLLBACK"); err = snapshotCleanup(err, e) }()
-		o.vfs = "win32"
-		var high int64
-		if err = src.QueryRowContext(ctx, "SELECT next_sequence FROM store_state WHERE id=1").Scan(&high); err != nil {
-			return err
-		}
-		var mode string
-		if err = src.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode); err != nil {
-			return err
-		}
-		o.journal = mode
-		if mode != "wal" {
-			return errLegacyJournal
-		}
-		o.decision = "accepted"
-		return withSnapshotConnection(ctx, target, "rw", func(dst *sql.Conn) error {
-			if o.pageLimit > 0 {
-				if _, err := dst.ExecContext(ctx, fmt.Sprintf("PRAGMA max_page_count=%d", o.pageLimit)); err != nil {
-					return err
-				}
-			}
-			return src.Raw(func(s any) error {
-				return dst.Raw(func(d any) (err error) {
-					copy, err := d.(*sqlite3.SQLiteConn).Backup("main", s.(*sqlite3.SQLiteConn), "main")
-					if err != nil {
-						return err
-					}
-					var stepCode int
-					defer func() {
-						finishErr, finishCode := windowsBackupResult(copy.Finish())
-						if !repeatedBackupFailure(stepCode, finishCode) {
-							err = snapshotCleanup(err, finishErr)
-						}
-					}()
-					return o.stepLegacyBackup(ctx, func() (bool, error) {
-						before := copy.Remaining()
-						done, err := copy.Step(128)
-						err, stepCode = windowsBackupResult(err)
-						if !done && err == nil && copy.Remaining() == before {
-							// The driver reports both BUSY and LOCKED as unfinished without an error.
-							return false, errUsageOwnerBusy
-						}
-						return done, err
-					})
-				})
-			})
-		})
-	})
-}
-
-func withSnapshotConnection(ctx context.Context, path, mode string, fn func(*sql.Conn) error) (err error) {
-	uri := sqliteFileURL(path)
-	uri.RawQuery = "mode=" + mode + "&vfs=win32&_busy_timeout=100"
-	db, err := sql.Open("sqlite3", uri.String())
-	if err != nil {
-		return err
-	}
-	db.SetMaxOpenConns(1)
-	defer func() { err = snapshotCleanup(err, db.Close()) }()
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { err = snapshotCleanup(err, conn.Close()) }()
-	return fn(conn)
-}
-
-// go-sqlite3 v1.14.50 puts the full backup return value in Code alone.
-func windowsBackupResult(err error) (error, int) {
-	var e sqlite3.Error
-	if !errors.As(err, &e) {
-		return err, 0
-	}
-	code := int(e.Code)
-	if e.ExtendedCode != 0 {
-		code = int(e.ExtendedCode)
-	}
-	e.Code, e.ExtendedCode = sqlite3.ErrNo(code&255), sqlite3.ErrNoExtended(code)
-	return e, code
+	return backupSQLite(ctx, source, target, o)
 }

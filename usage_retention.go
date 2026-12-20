@@ -95,7 +95,10 @@ func nextRetentionMidnight(stamp time.Time) time.Time {
 
 func startRetentionMaintenance(h *usageDatabaseHandle, runIfAdmitted func(func()) bool, onError func(error), lastPass time.Time) *retentionMaintenance {
 	return runRetentionTimer(nextRetentionMidnight(lastPass), time.Now, waitRetention, runIfAdmitted, onError, func(ctx context.Context, now time.Time) error {
-		return newRetentionPass(h.db, now, h.id).runScheduled(ctx, h.path, h.file)
+		if err := h.verifyIdentity(); err != nil {
+			return err
+		}
+		return pruneUsageRetention(ctx, h.db, now, h.id)
 	})
 }
 
@@ -116,20 +119,11 @@ func runRetentionTimer(firstDue time.Time, now func() time.Time, wait func(conte
 			if ctx.Err() != nil || !admitted(func() { err = prune(ctx, stamp) }) {
 				return
 			}
-			if errors.Is(err, errRetentionScheduleBusy) {
-				// Let an independently retained native library finish. If
-				// it fails or disappears we can take over the same UTC day.
-				due = stamp.Add(retentionScheduleRetry)
-				if midnight := nextRetentionMidnight(stamp); midnight.Before(due) {
-					due = midnight
-				}
-				continue
-			}
 			if err != nil && ctx.Err() == nil {
 				if report != nil {
 					report(err)
 				}
-				if retentionCorrupt(err) {
+				if isSQLiteCorruption(err) {
 					return
 				} // only verified reopen can repair
 			}
@@ -142,31 +136,8 @@ func runRetentionTimer(firstDue time.Time, now func() time.Time, wait func(conte
 func invalidRetentionData(reason string) error {
 	return fmt.Errorf("%s: %w", reason, errInvalidSQLiteHistory)
 }
-func retentionCorrupt(err error) bool {
-	return isSQLiteCorruption(err)
-}
 func retentionTransient(err error) bool {
-	if err == errRetentionInputsChanged {
-		return true
-	}
-	switch e := err.(type) {
-	case interface{ Unwrap() []error }:
-		children := e.Unwrap()
-		for _, child := range children {
-			if !retentionTransient(child) {
-				return false
-			}
-		}
-		return len(children) > 0
-	case sqlite3.Error:
-		return e.Code == sqlite3.ErrBusy || e.Code == sqlite3.ErrLocked
-	case *sqlite3.Error:
-		return e != nil && retentionTransient(*e)
-	}
-	if wrapped := errors.Unwrap(err); wrapped != nil {
-		return retentionTransient(wrapped)
-	}
-	return false
+	return onlyStorageErrors(err, errRetentionInputsChanged, sqlite3.ErrBusy, sqlite3.ErrLocked)
 }
 
 type retentionCounts struct {
@@ -192,61 +163,12 @@ func (c *retentionCounts) add(x retentionCounts) {
 // State for one scheduled day, including all safe contention retries. Only
 // committed batches advance counts; raw SQLite messages and paths never escape.
 type retentionPass struct {
-	progress                     *retentionProgress
 	db                           *sql.DB
 	now, cutoff, started         time.Time
 	generation, operation, phase string
 	counts                       retentionCounts
 	attempt                      int
-	scheduled                    bool
 	afterCommit                  func(phase string) error // deterministic synthetic interruption
-	afterBoundaryBatch           func() error             // deterministic interleaving inside a WAL read snapshot
-}
-
-// Log long-running maintenance without racing asynchronous SQLite work or
-// dumping rows. The watcher retains only the last completed batch receipt.
-type retentionProgress struct {
-	sync.Mutex
-	at      time.Time
-	phase   string
-	batch   int64
-	attempt int
-	counts  retentionCounts
-}
-
-func (p *retentionPass) watch() func() {
-	if !nativeDiagnosticsAvailable() {
-		return func() {}
-	}
-	w := &retentionProgress{at: time.Now(), phase: "start", attempt: 1}
-	p.progress = w
-	stop, done := make(chan struct{}), make(chan struct{})
-	go func() {
-		defer close(done)
-		t := time.NewTicker(30 * time.Second)
-		defer t.Stop()
-		for {
-			select {
-			case <-stop:
-				return
-			case <-t.C:
-				w.Lock()
-				level, outcome, action := "info", "progress", "continue"
-				if time.Since(w.at) >= 30*time.Second {
-					level, outcome, action = "warn", "stalled", "inspect_storage_io"
-				}
-				phase, batch, attempt, counts := w.phase, w.batch, w.attempt, w.counts
-				w.Unlock()
-				logModelRouterEvent("", level, "model_router.storage.prune", map[string]any{
-					"operation_id": p.operation, "store_generation": p.generation, "phase": phase, "attempt": attempt,
-					"elapsed_ms": time.Since(p.started).Milliseconds(), "outcome": outcome, "next_action": action,
-					"last_completed_batch": batch, "committed": counts, "utc_day": p.now.UTC().Format(time.DateOnly),
-					"cutoff_utc": p.cutoff.Format(time.RFC3339Nano), "retention_days": defaultRetentionDays,
-				})
-			}
-		}
-	}()
-	return func() { close(stop); <-done }
 }
 
 func (p *retentionPass) log(level, outcome, next string, err error) {
@@ -275,8 +197,6 @@ func pruneUsageRetention(ctx context.Context, db *sql.DB, now time.Time, generat
 }
 
 func (p *retentionPass) execute(ctx context.Context) error {
-	stop := p.watch()
-	defer stop()
 	return p.retry(ctx, p.run, waitRetention)
 }
 
@@ -304,7 +224,7 @@ func (p *retentionPass) retry(ctx context.Context, run func(context.Context) err
 			continue
 		}
 		action := "inspect_and_retry"
-		if retentionCorrupt(err) {
+		if isSQLiteCorruption(err) {
 			action = "reopen_for_verification"
 		}
 		p.log("error", "failed", action, err)
@@ -312,25 +232,8 @@ func (p *retentionPass) retry(ctx context.Context, run func(context.Context) err
 	}
 }
 
-func (p *retentionPass) setPhase(phase string) {
-	p.phase = phase
-	if p.progress != nil {
-		p.progress.Lock()
-		p.progress.phase = phase
-		p.progress.attempt = p.attempt
-		p.progress.Unlock()
-	}
-}
-
 func (p *retentionPass) committed(phase string, counts retentionCounts) error {
 	p.counts.add(counts)
-	if p.progress != nil {
-		p.progress.Lock()
-		p.progress.at = time.Now()
-		p.progress.batch++
-		p.progress.counts = p.counts
-		p.progress.Unlock()
-	}
 	if p.afterCommit != nil {
 		return p.afterCommit(phase)
 	}
@@ -338,7 +241,7 @@ func (p *retentionPass) committed(phase string, counts retentionCounts) error {
 }
 
 func (p *retentionPass) batch(ctx context.Context, phase string, fn func(*sql.Tx) (retentionCounts, bool, error)) (bool, error) {
-	p.setPhase(phase)
+	p.phase = phase
 	tx, err := p.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err

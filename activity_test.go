@@ -102,26 +102,19 @@ func TestActivityUsageLinkAndSQLUpgrade(t *testing.T) {
 	}
 	book := modelPriceBook{SchemaVersion: usageSchemaVersion, Revision: 1,
 		Prices: map[string]modelPrice{"physical": {tokenRates: tokenRates{Input: 1}}}}
-	const legacyDetail = `{"sequence":1,"attribution":"direct","provider_model":"legacy","failed":false,"latency_ns":0,"ttft_ns":0,"input_tokens":4,"output_tokens":0,"reasoning_tokens":0,"cached_tokens":0,"cache_read_tokens":0,"cache_creation_tokens":0,"total_tokens":4}`
-	_, err = db.Exec(`CREATE TABLE store_state (
-		id INTEGER PRIMARY KEY, storage_schema_version INTEGER NOT NULL, next_sequence INTEGER NOT NULL,
-		last_prune_day TEXT, prices_json BLOB, preferences_json BLOB
-	); INSERT INTO store_state VALUES (1,1,1,NULL,?,NULL);
-	CREATE TABLE requests (sequence INTEGER PRIMARY KEY, requested_at_ns INTEGER NOT NULL, payload BLOB NOT NULL);
-	INSERT INTO requests VALUES (1, ?, ?);`, recoveryFixtureJSON(t, book), time.Now().UnixNano(), legacyDetail)
-	if err != nil {
-		t.Fatal(err)
+	recoveryFixtureExec(t, db, releasedPreActivityFixtureDDL)
+	recoveryFixtureExec(t, db, "INSERT INTO store_state VALUES (1,1,1,NULL,?,NULL)", recoveryFixtureJSON(t, book))
+	recoveryFixtureTx(t, db, func(tx *sql.Tx) {
+		recoveryFixturePut(t, tx, storedUsageRecord{Sequence: 1, RequestedAt: time.Now().UTC(), Attribution: attributionDirect, ProviderModel: "legacy", InputTokens: 4, TotalTokens: 4})
+	})
+	recoveryFixtureClose(t, db)
+	resetModelRouterABIState(t)
+	plugin := selectUpgradeFixture(t, path)
+	if plugin.store == nil {
+		t.Fatal("cold upgrade failed")
 	}
-	checkpointFixtureForOfflineCopy(t, db)
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	path = rollbackCopyFromCheckpointedWALFixture(t, path)
-	prepareOfflineRecoveryFixture(t, path)
-	store, err := openUsageStore(path, 30)
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := plugin.store
+	path = store.path
 	now := time.Now().UTC()
 	activity, err := store.beginActivity("linked", "parent", false, now)
 	if err != nil {

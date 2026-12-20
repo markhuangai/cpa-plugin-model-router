@@ -2,11 +2,11 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -22,36 +22,35 @@ var errRecoveryIdentity = errors.New("usage store recovery identity is ambiguous
 var errRecoveryJournal = errors.New("unrecognized or ambiguous durable recovery journal")
 var errRecoveryPrivacy = errors.New("usage store recovery file privacy cannot be verified")
 
-// Only positive evidence of corruption warrants recovery. Never rebuild on
-// busy, I/O, permissions, space, invalid metadata, or an uncertain write.
-func isSQLiteCorruption(err error) bool {
+// A joined close or I/O failure must veto an otherwise safe retry or format handoff.
+func onlyStorageErrors(err, sentinel error, codes ...sqlite3.ErrNo) bool {
 	if err == nil {
 		return false
 	}
 	if group, ok := err.(interface{ Unwrap() []error }); ok {
-		members := group.Unwrap()
-		if len(members) == 0 {
-			return false
-		}
-		for _, item := range members {
-			if !isSQLiteCorruption(item) {
+		children := group.Unwrap()
+		for _, child := range children {
+			if !onlyStorageErrors(child, sentinel, codes...) {
 				return false
 			}
 		}
-		return true
-	}
-	if err == errInvalidSQLiteHistory {
-		return true
+		return len(children) > 0
 	}
 	if inner := errors.Unwrap(err); inner != nil {
-		return isSQLiteCorruption(inner)
+		return onlyStorageErrors(inner, sentinel, codes...)
 	}
-	if ptr, ok := err.(*sqlite3.Error); ok && ptr != nil {
-		return ptr.Code == sqlite3.ErrCorrupt
+	switch e := err.(type) {
+	case sqlite3.Error:
+		return slices.Contains(codes, e.Code)
+	case *sqlite3.Error:
+		return e != nil && slices.Contains(codes, e.Code)
 	}
-	var e sqlite3.Error
-	return errors.As(err, &e) && e.Code == sqlite3.ErrCorrupt
+	return err == sentinel
 }
+func isSQLiteCorruption(err error) bool {
+	return onlyStorageErrors(err, errInvalidSQLiteHistory, sqlite3.ErrCorrupt)
+}
+func needsLegacyImport(err error) bool { return onlyStorageErrors(err, errLegacyImport) }
 
 // A live warning records evidence, not authority to retry or salvage.
 // A joined operational error can veto every repair action without erasing
@@ -79,12 +78,6 @@ type recoverOp struct {
 	progress                   time.Time
 	attempt                    int
 	batches                    uint64
-	checkpoint                 func(string) error // injected by disposable interruption tests only
-
-	// Fixture-only configuration of a newly initialized stage. Normal
-	// recovery leaves this nil; it never receives the source database.
-	beforeStageCopy func(*sql.DB) error
-	offline         *offlineRecoveryIntent
 }
 
 func (op *recoverOp) set(phase, table string) {
@@ -99,18 +92,11 @@ func (op *recoverOp) durable(phase string) {
 	op.phase, op.durablePhase, op.table, op.progress = phase, phase, "", time.Now()
 	op.mu.Unlock()
 }
-func (op *recoverOp) tick() { op.mu.Lock(); op.progress = time.Now(); op.mu.Unlock() }
 func (op *recoverOp) batchDone() {
 	op.mu.Lock()
 	op.progress = time.Now()
 	op.batches++
 	op.mu.Unlock()
-}
-func (op *recoverOp) after(point string) error {
-	if op.checkpoint != nil {
-		return op.checkpoint(point)
-	}
-	return nil
 }
 func (op *recoverOp) log(level, event, outcome string, extra map[string]any) {
 	op.mu.Lock()
@@ -133,9 +119,7 @@ func recoveryCause(err error) map[string]any {
 		f["next_action"] = "preserve_files_and_inspect_store"
 	}
 	var e sqlite3.Error
-	if errors.Is(err, errRecoveryBareMode) {
-		f["cause"], f["next_action"] = "unverified_offline_journal", "preserve_files_and_prepare_separate_rollback_copy"
-	} else if errors.As(err, &e) {
+	if errors.As(err, &e) {
 		f["sqlite_code"] = int(e.Code)
 		f["sqlite_extended_code"] = int(e.ExtendedCode)
 		switch e.Code {
@@ -153,7 +137,7 @@ func recoveryCause(err error) map[string]any {
 			f["cause"] = "io_failure"
 		}
 	} else if errors.Is(err, errRecoveryOfflineRequired) {
-		f["cause"], f["next_action"] = "unproven_offline_maintenance", "authorize_recovery_of_an_isolated_complete_copy"
+		f["cause"], f["next_action"] = "unsafe_store", "preserve_files_and_inspect_store"
 	} else if errors.Is(err, errRecoveryPrivacy) {
 		f["cause"], f["next_action"] = "unverified_file_privacy", "restrict_store_acl_before_retry"
 	} else if errors.Is(err, os.ErrPermission) {
@@ -193,20 +177,18 @@ func (op *recoverOp) watchEvent(event string) func() {
 	return func() { close(stop); <-done }
 }
 
-// Inspect all unmarked existing SQLite stores without moving raw files.
-// An older library can be alive even with no WAL/SHM, and can attach later
-// after a one-time lock probe. Ordinary SQLite writes remain available.
-var errRecoveryOfflineRequired = errors.New("SQLite replacement requires an explicitly authorized isolated copy")
+var errLegacyImport = errors.New("legacy SQLite import required")
+var errRecoveryOfflineRequired = errors.New("usage database cannot be safely opened")
 
-func openSharedVerifiedUsage(path, operation string, boundary *bool) (db *sql.DB, resultErr error) {
+func openVerifiedUsage(path, operation string) (db *sql.DB, resultErr error) {
 	op := &recoverOp{id: operation, generation: operation, start: time.Now(), attempt: 1}
 	op.durable("none")
-	op.set("inspect_shared", "")
+	op.set("inspect", "")
 	stop := op.watch()
 	defer stop()
 	op.log("info", "storage.open", "started", nil)
 	defer func() {
-		if resultErr != nil {
+		if resultErr != nil && !needsLegacyImport(resultErr) {
 			op.log("error", "storage.open", "blocked", recoveryCause(resultErr))
 			resultErr = &reportedStorageOpen{id: op.id, err: resultErr}
 		}
@@ -214,14 +196,13 @@ func openSharedVerifiedUsage(path, operation string, boundary *bool) (db *sql.DB
 	if _, err := usageFileIdentity(path); err != nil {
 		return nil, err
 	}
-	if _, err := inspectRecoverySidecars(path); err != nil {
+	if _, err := sqliteAdmissionSidecars(path); err != nil {
 		return nil, err
 	}
 	if err := rejectSQLiteMigrationArtifacts(path); err != nil {
 		return nil, err
 	}
-	var pending, candidate bool
-	var activityUpdate sharedActivityUpdate
+	var pending bool
 	var mode string
 	err := withRecoverySnapshot(path, func(tx *sql.Tx) error {
 		if err := tx.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil {
@@ -230,39 +211,23 @@ func openSharedVerifiedUsage(path, operation string, boundary *bool) (db *sql.DB
 		if !strings.EqualFold(mode, "wal") && !strings.EqualFold(mode, "delete") {
 			return errRecoveryOfflineRequired
 		}
-		schema, state, err := readRecoveryLayout(tx)
+		schema, err := readUsageSchema(tx)
+		if err != nil {
+			return err
+		}
+		if schema["released_state_before_policy"] {
+			return errLegacyImport
+		}
+		_, state, err := readUsageState(tx, schema)
 		if err != nil {
 			return err
 		}
 		pending = state.Policy < recoveryPolicyVersion
-		bad, err := recoveryChecks(tx)
+		bad, err := checkSQLite(context.Background(), tx, "PRAGMA quick_check")
 		if err != nil {
 			return err
 		}
 		if bad {
-			return errors.Join(errInvalidSQLiteHistory, errRecoveryOfflineRequired)
-		}
-		activityUpdate, err = sharedActivityUpdateFor(schema, pending)
-		if err != nil {
-			return err
-		}
-		if boundary != nil && strings.EqualFold(mode, "wal") && legacyBoundaryLayout(schema) {
-			candidate, err = probeLegacyBoundary(tx, state.Sequence)
-			if err != nil {
-				return err
-			}
-			if candidate {
-				// Do not perform the ordinary aggregate scan and then a second
-				// logical walk. The candidate must pass exact streaming validation
-				// on the later single read/write SQLite snapshot.
-				return nil
-			}
-		}
-		walk := newRecoveryWalk(state, schema, nil, 0, op)
-		if err := walk.run(tx); err != nil {
-			return err
-		}
-		if walk.correctedRequests != 0 || walk.loss.hasDamage() || !walk.consistentTotals() {
 			return errors.Join(errInvalidSQLiteHistory, errRecoveryOfflineRequired)
 		}
 		return nil
@@ -290,224 +255,44 @@ func openSharedVerifiedUsage(path, operation string, boundary *bool) (db *sql.DB
 			return nil, errors.Join(err, closeRecoveryDB(db))
 		}
 	}
-	if activityUpdate != sharedActivityCurrent {
-		if err = applySharedActivityUpdate(db, activityUpdate); err != nil {
-			return nil, errors.Join(err, closeRecoveryDB(db))
-		}
-	}
-	if candidate {
-		// R8's normal additive index is a separate schema operation. It
-		// may survive a later exact-validation failure, with no usage edit.
-		*boundary = true
-		op.log("info", "storage.open", "legacy_boundary_candidate", map[string]any{"next_action": "verify_derived_history"})
-		return db, nil
-	}
-	outcome, action := "healthy_wal_overlap", "none"
-	if pending {
-		outcome, action = "compaction_deferred", "authorize_recovery_of_an_isolated_complete_copy"
-	}
-	op.log("info", "storage.open", outcome, map[string]any{"source_integrity": "ok", "current_policy": !pending, "next_action": action})
+	op.log("info", "storage.open", "ready", map[string]any{"source_integrity": "ok", "current_policy": !pending, "next_action": "none"})
 	return db, nil
 }
 
-// A production caller must either be creating a missing store or hold the
-// explicit offline copy authorization under the exclusive per-file guard.
-func openUsageDatabase(path, operation string, offline *offlineRecoveryIntent, onlyNew bool) (*sql.DB, error) {
-	return openVerifiedUsageDatabaseWithIntent(path, time.Now().UTC(), nil, operation, nil, offline, onlyNew)
-}
-
-func openVerifiedUsageDatabaseWithIntent(path string, now time.Time, checkpoint func(string) error, generation string, beforeStageCopy func(*sql.DB) error, offline *offlineRecoveryIntent, onlyNew bool) (db *sql.DB, retErr error) {
-	id := rand.Text()
-	if generation == "" {
-		generation = id
+func createUsageDatabase(path string) (*sql.DB, error) {
+	if err := rejectSQLiteMigrationArtifacts(path); err != nil {
+		return nil, err
 	}
-	op := &recoverOp{id: id, generation: generation, start: time.Now(), attempt: 1, checkpoint: checkpoint, beforeStageCopy: beforeStageCopy, offline: offline}
-	marker, err := readRecoveryMarker(path)
-	op.durable("none")
-	if marker != nil {
-		op.id = marker.ID
-		op.attempt++
-		op.durable(marker.Phase)
+	if err := absentRecoveryFile(path + ".bbolt-v1.bak"); err != nil {
+		return nil, err
 	}
-	op.set("admission", "")
-	stop := op.watch()
-	defer stop()
-	op.log("info", "storage.open", "started", nil)
-	defer func() {
-		if retErr != nil {
-			op.log("error", "storage.open", "blocked", recoveryCause(retErr))
-			retErr = &reportedStorageOpen{id: op.id, err: retErr}
-		} else {
-			op.log("info", "storage.open", "verified", nil)
-		}
-	}()
+	if err := rejectRecoverySidecars(path); err != nil {
+		return nil, err
+	}
+	if err := requireBareRecoveryMain(path); err != nil {
+		return nil, err
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return nil, err
 	}
-	if onlyNew {
-		if marker != nil {
-			return nil, errRecoveryOfflineRequired
-		}
-		if err = absentRecoveryFile(path); err != nil {
-			return nil, errRecoveryOfflineRequired
-		}
-	}
-	if offline != nil || marker != nil && marker.IsolatedCopy {
-		if err = rejectSQLiteMigrationArtifacts(path); err != nil {
-			return nil, err
-		}
-	}
-	if offline != nil {
-		op.set("check_offline_authority", "")
-		if marker != nil {
-			if !offline.matches(marker.Original) {
-				return nil, errRecoveryIdentity
-			}
-		} else if err = checkOfflineWriter(path, false, offline.WAL != "", offline.matches); err != nil {
-			return nil, err
-		}
-		op.set("admission", "")
-	}
-	if marker != nil {
-		if marker.IsolatedCopy && marker.Phase != "ready" {
-			op.set("check_offline_resume", "")
-			if err = checkOfflineResumeWriter(path, marker); err != nil {
-				return nil, err
-			}
-		}
-		if err = finishUsageRecovery(path, marker, op); err != nil {
-			return nil, err
-		}
-		return openVerifiedUsageForWrites(path, op)
-	}
-	previouslyUsed, err := inspectRecoverySidecars(path)
-	if err != nil {
+	if err = file.Close(); err != nil {
 		return nil, err
 	}
-	kind := usageDatabaseMissing
-	if onlyNew {
-		if err = rejectSQLiteMigrationArtifacts(path); err != nil {
-			return nil, err
-		}
-		if err = absentRecoveryFile(path + ".bbolt-v1.bak"); err != nil {
-			return nil, err
-		}
-	} else if offline != nil {
-		// Do not change the authorized bytes before beginUsageRecovery joins
-		// the exact digest. A bbolt transition is a separate migration.
-		kind, err = usageDatabaseKind(path)
-	} else {
-		kind, err = prepareUsageDatabase(path)
-	}
-	if err != nil {
-		return nil, err
-	}
-	if kind == usageDatabaseMissing {
-		if previouslyUsed {
-			return nil, fmt.Errorf("%w: primary missing after an earlier verified recovery", errRecoveryIdentity)
-		}
-		// Never let sqlite create a primary next to a stranded WAL/SHM.
-		for _, suffix := range []string{"-wal", "-shm"} {
-			if _, err := os.Lstat(path + suffix); err == nil {
-				return nil, errRecoveryIdentity
-			} else if !errors.Is(err, os.ErrNotExist) {
-				return nil, err
-			}
-		}
-		file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if err != nil {
-			return nil, err
-		}
-		if err = file.Close(); err != nil {
-			return nil, err
-		}
-		db, err := openSQLiteDatabase(path, "WAL")
-		if err != nil {
-			return nil, err
-		}
-		if _, err = db.Exec("UPDATE store_state SET retention_policy_version=? WHERE id=1", recoveryPolicyVersion); err != nil {
-			return nil, errors.Join(err, closeRecoveryDB(db))
-		}
-		if err = syncParentDirectory(path); err != nil {
-			return nil, errors.Join(err, closeRecoveryDB(db))
-		}
-		return db, nil
-	}
-	if kind != usageDatabaseSQLite {
-		return nil, errCriticalSQLiteState
-	}
-	op.set("inspect", "")
-	var damaged, upgrade bool
-	err = withRecoverySnapshot(path, func(tx *sql.Tx) error {
-		schema, state, e := readRecoverySourceLayout(tx, offline != nil)
-		if e != nil {
-			return e
-		}
-		upgrade = state.Policy < recoveryPolicyVersion
-		bad, e := recoveryChecks(tx)
-		if e != nil {
-			return e
-		}
-		status := "ok"
-		if bad {
-			status = "damaged"
-		}
-		op.log("info", "storage.open", "source_integrity_checked", map[string]any{"source_integrity": status, "current_policy": !upgrade})
-		damaged = bad || !upgrade && !supportedRecoveryLayout(schema) || len(missingRecoveryHistory(schema)) != 0 ||
-			len(missingRecoveryIndexes(schema, state.Policy)) != 0
-		// Pending/physically damaged sources receive a complete table walk
-		// during stage creation. Healthy current opens never write a stage.
-		if !upgrade && !damaged {
-			walk := newRecoveryWalk(state, schema, nil, 0, op)
-			if e = walk.run(tx); e != nil {
-				return e
-			}
-			damaged = walk.correctedRequests != 0 || walk.loss.hasDamage() || !walk.consistentTotals()
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	if upgrade || damaged {
-		marker, err = beginUsageRecovery(path, usageRetentionCutoff(now).UnixNano(), damaged, op)
-		if err != nil {
-			return nil, err
-		}
-		if err = finishUsageRecovery(path, marker, op); err != nil {
-			return nil, err
-		}
-	}
-	if op.offline != nil {
-		if err = op.offline.consume(path); err != nil {
-			return nil, err
-		}
-	}
-	return openVerifiedUsageForWrites(path, op)
-}
-
-// At a genuine cold open only, no other serving SQLite participant remains.
-// Never use this path for an overlapping legacy or current WAL. Retire them after verification, without
-// rebuilding healthy history merely because a valid clock value is skewed.
-func openVerifiedUsageForWrites(path string, op *recoverOp) (*sql.DB, error) {
 	db, err := openSQLiteDatabase(path, "WAL")
 	if err != nil {
 		return nil, err
 	}
-	op.set("retire_previous_leases", "route_activity_owners")
-	result, err := db.Exec("DELETE FROM route_activity_owners")
+	if _, err = db.Exec("UPDATE store_state SET retention_policy_version=? WHERE id=1", recoveryPolicyVersion); err == nil {
+		err = syncParentDirectory(path)
+	}
 	if err != nil {
 		return nil, errors.Join(err, closeRecoveryDB(db))
-	}
-	count, err := result.RowsAffected()
-	if err != nil {
-		return nil, errors.Join(err, closeRecoveryDB(db))
-	}
-	if count != 0 {
-		op.log("info", "storage.open", "historical_leases_retired", map[string]any{"retired_leases": count})
 	}
 	return db, nil
 }
+
+func sqliteNotDatabase(err error) bool { return onlyStorageErrors(err, nil, sqlite3.ErrNotADB) }
 
 func closeRecoveryDB(db *sql.DB) error {
 	if err := db.Close(); err != nil {
@@ -557,13 +342,12 @@ func withRecoverySnapshotDSN(dsn string, fn func(*sql.Tx) error) (ret error) {
 
 // PRAGMA results can span multiple rows and may end with an error. A
 // corruption result in one check must not hide an operational error in the other.
-func recoveryChecks(tx *sql.Tx) (bool, error) {
-	return recoveryChecksContext(context.Background(), tx)
-}
-
 func recoveryChecksContext(ctx context.Context, tx *sql.Tx) (bool, error) {
+	return checkSQLite(ctx, tx, "PRAGMA integrity_check", "PRAGMA foreign_key_check")
+}
+func checkSQLite(ctx context.Context, tx *sql.Tx, checks ...string) (bool, error) {
 	bad := false
-	for _, q := range []string{"PRAGMA integrity_check", "PRAGMA foreign_key_check"} {
+	for _, q := range checks {
 		rows, err := tx.QueryContext(ctx, q)
 		if err != nil {
 			if isSQLiteCorruption(err) {
@@ -575,7 +359,7 @@ func recoveryChecksContext(ctx context.Context, tx *sql.Tx) (bool, error) {
 		count := 0
 		for rows.Next() {
 			count++
-			if q == "PRAGMA integrity_check" {
+			if q != "PRAGMA foreign_key_check" {
 				var msg string
 				if err = rows.Scan(&msg); err != nil {
 					break
@@ -593,7 +377,7 @@ func recoveryChecksContext(ctx context.Context, tx *sql.Tx) (bool, error) {
 				}
 			}
 		}
-		if count == 0 && q == "PRAGMA integrity_check" {
+		if count == 0 && q != "PRAGMA foreign_key_check" {
 			bad = true
 		}
 		err = errors.Join(err, rows.Err(), rows.Close())

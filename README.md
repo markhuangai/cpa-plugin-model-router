@@ -27,7 +27,7 @@ The plugin does not call providers directly. For each selected physical model it
 
 ## Compatibility
 
-The plugin uses the CLIProxyAPI v8.1.12 SDK and requires CPA v8.1.12 or newer. This release provides the provider/model catalog, caller scope, usage trace IDs, and ownership of upstream model streams during plugin reload. The plugin requests the host's raw JSON management schema when available. Upgrade CPA before replacing the plugin library. The new library opens existing routes and usage databases in place.
+The plugin uses the CLIProxyAPI v8.1.12 SDK and requires CPA v8.1.12 or newer. This release provides the provider/model catalog, caller scope, usage trace IDs, and ownership of upstream model streams during plugin reload. The plugin requests the host's raw JSON management schema when available. Upgrade CPA before replacing the plugin library. Keep the same route configuration and `data_path` during a hot update.
 
 Build the plugin for the same operating system and architecture as CPA. A Go `c-shared` library is not portable across OS or CPU targets.
 
@@ -84,13 +84,15 @@ Version 0.4.0 opens the configured path as SQLite in WAL mode. When that path co
 
 Version 0.4.2 keeps configuration actions out of the way until the draft differs from the loaded CPA configuration. Version 0.4.1 added weighted ordered targets for round-robin routes; the weight is a manual outer-routing share, and CPA still selects the credential behind the chosen model.
 
-Accepted, in-window usage records are committed synchronously. On supported CPA versions, asynchronous native usage delivery survives request completion. Usage history, prices, and dashboard preferences therefore survive a normal CPA restart when the same database file remains mounted and writable. CPA can still hot-load a compatible update while the previous library is serving. That is not a lossless handoff guarantee: overlapping native SQLite writers retain the same risk as v0.7.1. Routing history now covers a fixed rolling 30 days (UTC); existing YAML is not rewritten. Prices, preferences and route configuration are not subject to this window.
+The router keeps a rolling 30 days of usage in UTC. Prices, preferences and route configuration are independent of that window. Accepted usage and edits commit synchronously. Mount the entire database directory persistently.
 
-On a genuine open the router verifies SQLite’s view of the store before serving; this cannot prove that files copied from separate backups belong together. A healthy hot update keeps the same writable WAL database and enforces 30 days without physically compacting it. An old library ignores the new storage guard, so missing WAL files alone never authorize file replacement. To compact or repair, open an explicitly authorized isolated copy of the complete closed file set. Never delete a WAL to force repair. See [recovery, limits and rollback](docs/usage-tracking.md#verified-open-and-recovery).
+A live update from v0.7.1 keeps routing available while tracking and editing pause. Starting with a closed v0.4.0–v0.7.1 database uses the same importer. The router copies readable history into a separate dated SQLite database and leaves the original in place. It skips malformed history records, rebuilds minute totals and reports omissions in Usage. Invalid settings, incomplete reads or failed verification block activation. Requests during the pause are not replayed.
+
+Keep the configured path, original files, dated database and `.router-upgrade-v1*` files together. See [verified open and recovery](docs/usage-tracking.md#verified-open-and-recovery) for checks, limits and retry instructions.
 
 ### Updating from v0.3.x
 
-The v0.3.x bbolt-to-SQLite transition requires a controlled interruption. Keep CPA running, stop new requests, and use CPA's plugin management update flow to unload and replace the loaded `model-router` library once. Do not delete `model-router.db`; it is the migration source. After the new library registers, verify that `<data_path>.bbolt-v1.bak` exists and that the Usage tracking page still shows the previous history. Future v0.4.x updates use SQLite WAL and can hot-load while generations overlap.
+The v0.3.x bbolt-to-SQLite transition requires a controlled interruption. Keep CPA running, stop new requests, and use CPA's plugin management update flow to unload and replace the loaded `model-router` library once. Do not delete `model-router.db`; it is the migration source. After the new library registers, verify that `<data_path>.bbolt-v1.bak` exists and that the Usage tracking page still shows the previous history.
 
 If migration reports a source-digest, corruption, or registration error, leave the marker and backup files in place and restore the previous artifact. A v1 copying marker cannot establish ownership of a leftover staging file or an older marker temporary file. The router preserves those artifacts; inspect the complete offline set before a retry. Verified ready, backed-up and installed migration phases can still resume. The exact rollback is:
 

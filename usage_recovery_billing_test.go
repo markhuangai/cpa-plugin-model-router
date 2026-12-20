@@ -2,10 +2,8 @@ package main
 
 import (
 	"bytes"
-	"database/sql"
 	"encoding/json"
 	"errors"
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -45,7 +43,7 @@ func TestSQLiteRequestBillingSelectorsRequireReleasedValues(t *testing.T) {
 			raw = append(raw, '}')
 			for _, strict := range []bool{false, true} {
 				var row storedUsageRecord
-				_, ok := decodeRecoveryRequest(raw, &row, false, strict)
+				ok := decodeRecoveryRequest(raw, &row, strict)
 				if ok != (tc.input != 0) {
 					t.Fatalf("strict=%v, accepted=%v", strict, ok)
 				}
@@ -60,83 +58,6 @@ func TestSQLiteRequestBillingSelectorsRequireReleasedValues(t *testing.T) {
 	}
 }
 
-func TestSQLiteMissingTimestampDoesNotReinterpretBilling(t *testing.T) {
-	path := filepath.Join(privateOfflineTestDirectory(t), "missing-time.sqlite")
-	db := recoveryFixtureNew(t, path, false)
-	stamp := time.Now().UTC().Add(-time.Hour)
-	book := emptyModelPriceBook()
-	book.Prices["fixture"] = modelPrice{tokenRates: tokenRates{Input: 1, Output: 1}}
-	record := storedUsageRecord{Sequence: 1, RequestedAt: stamp, Attribution: attributionDirect, ProviderModel: "fixture",
-		InputTokens: 100, CacheReadTokens: 20, OutputTokens: 10, ReasoningTokens: 5, TotalTokens: 135,
-		AccountingMode: accountingModeInputExcludesCache, ReasoningMode: reasoningModeSeparate}
-	bad := record
-	bad.Sequence, bad.AccountingMode = 2, accountingModeInputIncludesCache
-	stampMember := append([]byte(`,"requested_at":`), recoveryFixtureJSON(t, stamp)...)
-	missing := func(r storedUsageRecord) []byte {
-		raw := recoveryFixtureJSON(t, r)
-		if bytes.Count(raw, stampMember) != 1 {
-			t.Fatal("synthetic row did not have its timestamp")
-		}
-		return bytes.Replace(raw, stampMember, nil, 1)
-	}
-	// An opaque extension, spacing and non-canonical number spelling must
-	// survive the single permitted missing-timestamp correction untouched.
-	validRaw := append([]byte(" \n{ \"Opaque_Extension\" : [ 1e+03, \"synthetic\" ] , "), missing(record)[1:]...)
-	invalidRaw := missing(bad)
-	invalidRaw = append(invalidRaw[:len(invalidRaw)-1], `,"ACCOUNTING_MODE":"input_excludes_cache"}`...)
-	recoveryFixtureTx(t, db, func(tx *sql.Tx) {
-		recoveryFixturePut(t, tx, record)
-		recoveryFixturePut(t, tx, bad)
-		recoveryFixtureExec(t, tx, "UPDATE requests SET payload=? WHERE sequence=1", validRaw)
-		recoveryFixtureExec(t, tx, "UPDATE requests SET payload=? WHERE sequence=2", invalidRaw)
-		recoveryFixtureExec(t, tx, "UPDATE store_state SET next_sequence=17,prices_json=?", recoveryFixtureJSON(t, book))
-	})
-	recoveryFixtureClose(t, db)
-	original := recoveryFixtureFile(t, path)
-	id := recoveryFixtureStat(t, path)
-	ordinary, err := openUsageStore(path, 30)
-	if ordinary != nil {
-		_ = ordinary.Close()
-		t.Fatal("ordinary open inferred a timestamp or data rescue")
-	}
-	if !errors.Is(err, errRecoveryOfflineRequired) || !os.SameFile(id, recoveryFixtureStat(t, path)) ||
-		!bytes.Equal(original, recoveryFixtureFile(t, path)) || len(recoveryFixtureArchives(t, path)) != 0 {
-		t.Fatalf("ordinary refusal did not preserve the unverified source: %v", err)
-	}
-	prepareOfflineRecoveryFixture(t, path)
-	s, err := openUsageStore(path, 30)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	page, err := s.Requests(usageFilter{}, "time", "asc", 0, 10)
-	if err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].Sequence != 1 || !page.Items[0].RequestedAt.Equal(stamp) {
-		t.Fatalf("recovered request/time or exclusion of ambiguous row: %v", err)
-	}
-	cost := page.Items[0].EstimatedCost
-	if cost == nil || !cost.Priced || cost.BillableInputTokens != 100 || cost.OutputUSD != tokenCostUSD(15, 1) {
-		t.Fatalf("missing timestamp changed billable tokens on the stock request path: %+v", cost)
-	}
-	var after []byte
-	if err := s.db.QueryRow("SELECT payload FROM requests WHERE sequence=1").Scan(&after); err != nil {
-		t.Fatal(err)
-	}
-	added := append([]byte(`"requested_at":`), recoveryFixtureJSON(t, stamp)...)
-	added = append(added, ',')
-	// Check non-timestamp bytes independently of where the writer inserted it.
-	if bytes.Count(after, added) != 1 || !bytes.Equal(bytes.Replace(after, added, nil, 1), validRaw) {
-		t.Fatal("rewrote bytes outside the reconstructed timestamp")
-	}
-	archive := recoveryFixtureOnlyArchive(t, path, original)
-	receipt, err := decodeRecoveryFile(filepath.Join(filepath.Dir(archive), "verified.json"))
-	if err != nil || receipt == nil || !receipt.Damaged || receipt.Loss.Invalid["requests"] != 1 ||
-		receipt.Loss.Unknown["requests"] || recoveryFixtureInt(t, s.db, "SELECT next_sequence FROM store_state") != 17 {
-		t.Fatalf("unverifiable row was silently repaired, or evidence/high-water mark lost: %v", err)
-	}
-}
-
-// Exercise actual resolver decisions before asking verification to accept
-// the book. Each price is encoded as it would be in a saved raw book.
 func TestSQLiteSavedPriceLookupDecisionsMustSurviveRecovery(t *testing.T) {
 	r := func(input float64) tokenRates { return tokenRates{Input: input} }
 	low, high := contextPriceTier{Threshold: 5, tokenRates: r(2)}, contextPriceTier{Threshold: 20, tokenRates: r(3)}
@@ -191,7 +112,7 @@ func TestSQLiteSavedPriceLookupDecisionsMustSurviveRecovery(t *testing.T) {
 			db := recoveryFixtureNew(t, path, false)
 			recoveryFixtureExec(t, db, "UPDATE store_state SET prices_json=?", raw)
 			recoveryFixtureClose(t, db)
-			prepareOfflineRecoveryFixture(t, path)
+
 			before := snapshotRecoveryFiles(t, dir)
 			s, err := openUsageStore(path, 30)
 			if tc.valid {
@@ -215,7 +136,6 @@ func TestSQLiteSavedPriceLookupDecisionsMustSurviveRecovery(t *testing.T) {
 			}
 			after := snapshotRecoveryFiles(t, dir)
 			delete(after, path+usageLockSuffix)
-			delete(after, path+usageOpenGateSuffix)
 			assertRecoveryFilesUnchanged(t, before, after)
 		})
 	}

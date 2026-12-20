@@ -60,7 +60,7 @@ func TestSQLiteSharedPoolCorruptionWarningUntilVerifiedReopen(t *testing.T) {
 	if err := one.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if l, e := acquireUsageFileLock(path, false, false); !errors.Is(e, errUsageOwnerBusy) {
+	if l, e := acquireUsageFileLock(path); !errors.Is(e, errUsageOwnerBusy) {
 		if l != nil {
 			_ = l.Close()
 		}
@@ -133,89 +133,6 @@ func assertLegacyHotExpiryRemoved(t *testing.T, db *sql.DB, expired storedUsageR
 	}
 }
 
-func TestSQLiteHotUpgradeFromUnguardedLegacyWALStaysWritable(t *testing.T) {
-	path := filepath.Join(privateOfflineTestDirectory(t), "legacy.sqlite")
-	old := sqlite071Writer(t, path)
-	t.Cleanup(func() { _ = old.Close() })
-	now := time.Now().UTC()
-	rec := recoveryFixtureRecord(4, now.Add(-time.Hour))
-	expired := recoveryFixtureRecord(2, now.Add(-31*24*time.Hour))
-	recoveryFixtureTx(t, old, func(tx *sql.Tx) {
-		recoveryFixturePut(t, tx, rec)
-		recoveryFixturePut(t, tx, expired)
-		recoveryFixtureOperation(t, tx, expired)
-		recoveryFixtureExec(t, tx, "UPDATE store_state SET next_sequence=10")
-		recoveryFixtureExec(t, tx, "INSERT INTO route_activity_owners VALUES('legacy-owner',?)", now.Add(-time.Hour).UnixNano())
-		recoveryFixtureExec(t, tx, "INSERT INTO route_activity(id,owner_id,start_ns,route,stream) VALUES('still-running','legacy-owner',?,'synthetic',0)", now.Add(-31*24*time.Hour).UnixNano())
-	})
-	fi := recoveryFixtureStat(t, path)
-	if info := recoveryFixtureStat(t, path+"-wal"); info.Size() == 0 {
-		t.Fatal("not a live, nonempty legacy WAL")
-	}
-	if recoveryFixtureInt(t, old, "SELECT count(*) FROM requests WHERE sequence IN (2,4)") != 2 ||
-		recoveryFixtureInt(t, old, "SELECT count(*) FROM route_activity WHERE id=? AND finish_ns IS NOT NULL", recoveryFixtureOperationID(2)) != 1 {
-		t.Fatal("legacy control lacks genuinely finished expired history or the retained row")
-	}
-	store, err := openUsageStore(path, 365)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-	if !os.SameFile(fi, recoveryFixtureStat(t, path)) {
-		t.Fatal("hot open replaced the live primary")
-	}
-	if recoveryFixtureInt(t, old, "SELECT count(*) FROM pragma_table_xinfo('store_state') WHERE name='retention_policy_version'") != 0 {
-		t.Fatal("compaction marked complete during hot update")
-	}
-	if recoveryFixtureInt(t, old, "SELECT count(*) FROM route_activity_owners WHERE id='legacy-owner'") != 1 || recoveryFixtureInt(t, old, "SELECT count(*) FROM route_activity WHERE id='still-running'") != 1 {
-		t.Fatal("live foreign route was removed by open or pruning")
-	}
-	page, err := store.Requests(usageFilter{From: now.Add(-365 * 24 * time.Hour), To: now}, "time", "asc", 0, 10)
-	if err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].Sequence != rec.Sequence {
-		t.Fatalf("new reader did not use 30 days with legacy 365: total=%d err=%v", page.Total, err)
-	}
-	// The new policy reader opened on the original, still
-	// writable WAL. The old connection must see physical cleanup as well.
-	assertLegacyHotExpiryRemoved(t, old, expired)
-	if err = store.Record(recoveryFixtureRecord(5, now)); err != nil {
-		t.Fatal(err)
-	}
-	if recoveryFixtureInt(t, old, "SELECT count(*) FROM requests WHERE sequence IN(4,11)") != 2 {
-		t.Fatal("legacy writer did not see the new retained usage")
-	}
-	assertExistingPoolFull(t, store.db, "wal")
-	if _, err = store.SavePreferences(defaultDashboardPreferences()); err != nil {
-		t.Fatal(err)
-	}
-	if recoveryFixtureInt(t, old, "SELECT count(*) FROM store_state WHERE preferences_json IS NOT NULL") != 1 {
-		t.Fatal("old connection missed the preferences change")
-	}
-	recoveryFixtureExec(t, old, "UPDATE route_activity SET finish_ns=?,outcome='success' WHERE id='still-running'", now.UnixNano())
-	if recoveryFixtureInt(t, store.db, "SELECT count(*) FROM route_activity WHERE outcome='success' AND id='still-running'") != 1 {
-		t.Fatal("new connection missed the old writer's completion")
-	}
-	if err = store.Close(); err != nil {
-		t.Fatal(err)
-	}
-	checkpointFixtureForOfflineCopy(t, old)
-	recoveryFixtureClose(t, old)
-	copyPath := rollbackCopyFromCheckpointedWALFixture(t, path)
-	copyFile := recoveryFixtureStat(t, copyPath)
-	prepareOfflineRecoveryFixture(t, copyPath)
-	cold, err := openUsageStore(copyPath, 365)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cold.Close()
-	if !os.SameFile(fi, recoveryFixtureStat(t, path)) || os.SameFile(copyFile, recoveryFixtureStat(t, copyPath)) ||
-		recoveryFixtureInt(t, cold.db, "SELECT retention_policy_version FROM store_state") != recoveryPolicyVersion {
-		t.Fatal("verified cold compaction did not replace only the authorized copy")
-	}
-	if recoveryFixtureInt(t, cold.db, "SELECT count(*) FROM requests WHERE sequence IN(4,11)") != 2 {
-		t.Fatal("cold verified upgrade lost a retained identity")
-	}
-	recoveryFixtureIntegrity(t, cold.db)
-}
 func TestSQLiteAmbiguousDamagedLegacyWALIsNeverReplaced(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "damaged.sqlite")
 	old := sqlite071Writer(t, path)
@@ -223,7 +140,7 @@ func TestSQLiteAmbiguousDamagedLegacyWALIsNeverReplaced(t *testing.T) {
 	recoveryFixtureExec(t, old, "INSERT INTO requests(sequence,requested_at_ns,payload) VALUES(8,?,?)", time.Now().UnixNano(), []byte("invalid synthetic fixture"))
 	recoveryFixtureExec(t, old, "UPDATE store_state SET next_sequence=19")
 	main, wal := recoveryFixtureStat(t, path), recoveryFixtureStat(t, path+"-wal")
-	if store, err := openUsageStore(path, 30); store != nil || !errors.Is(err, errRecoveryOfflineRequired) {
+	if store, err := openUsageStore(path, 30); store != nil || !errors.Is(err, errLegacyImport) {
 		if store != nil {
 			_ = store.Close()
 		}
@@ -235,38 +152,32 @@ func TestSQLiteAmbiguousDamagedLegacyWALIsNeverReplaced(t *testing.T) {
 	if recoveryFixtureInt(t, old, "SELECT count(*) FROM requests WHERE sequence=8 AND payload=?", []byte("invalid synthetic fixture")) != 1 || recoveryFixtureInt(t, old, "SELECT next_sequence FROM store_state") != 19 {
 		t.Fatal("refusal changed source content")
 	}
-	if m, err := readRecoveryMarker(path); err != nil || m != nil {
+	if err := absentRecoveryFile(recoveryMarkerName(path)); err != nil {
 		t.Fatal("unproved offline repair was started")
 	}
 }
-func TestSQLiteIndependentReadLocksCoexistAndPreventColdMoves(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "history")
-	a, err := acquireUsageFileLock(path, true, false)
+func TestSQLiteExclusiveOwner(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.db")
+	s, err := openUsageStore(path, 30)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := acquireUsageFileLock(path, true, false)
+	defer s.Close()
+	if guard, err := acquireUsageFileLock(path); !errors.Is(err, errUsageOwnerBusy) {
+		t.Fatal("second owner admitted", err, guard.Close())
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	guard, err := acquireUsageFileLock(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if x, err := acquireUsageFileLock(path, false, false); !errors.Is(err, errUsageOwnerBusy) {
-		if x != nil {
-			_ = x.Close()
-		}
-		t.Fatalf("cold move not excluded: %v", err)
-	}
-	if err := a.Close(); err != nil {
+	if err = guard.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Close(); err != nil {
-		t.Fatal(err)
-	}
-	x, err := acquireUsageFileLock(path, false, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = x.Close(); err != nil {
-		t.Fatal(err)
+	if _, err = os.Stat(path + ".open-gate"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("unexpected open gate")
 	}
 }
 
@@ -348,7 +259,7 @@ func TestSQLiteVerifiedSharedAndDelayedPoolsPreservePerConnectionFull(t *testing
 	defer s.Close()
 	original := s.current.Load().file
 	// Distinct sql.DB serving the same WAL (not the same-registry shortcut).
-	warm, err := openSharedVerifiedUsage(oldPath, "fixture", nil)
+	warm, err := openVerifiedUsage(oldPath, "fixture")
 	if err != nil {
 		t.Fatal(err)
 	}

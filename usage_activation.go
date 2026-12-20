@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"time"
 )
 
@@ -24,9 +25,8 @@ type upgradeCapture struct {
 }
 
 type upgradeSelection struct {
-	Generation string
-	Verified   recoveryFile
-	Published  time.Time
+	Import    usageImport
+	Published time.Time
 }
 
 func readUpgradeReceipt(path string, value any) error {
@@ -160,39 +160,18 @@ func (u *usageUpgrade) prepare(ctx context.Context, source upgradeSource, attemp
 	if err := readUpgradeReceipt(captured, &capture); err != nil || capture.Source != source || !validRecoveryID(capture.Attempt) || !capture.File.Present {
 		return nil, false, errors.Join(errRecoveryIdentity, err)
 	}
-	snapshot := filepath.Join(root, capture.Attempt, "snapshot.db")
-	if err := privateRecoveryDir(filepath.Dir(snapshot)); err != nil {
-		return nil, false, err
-	}
-	if id, err := privateImportID(snapshot); err != nil || id != capture.Identity || id == source.Identity {
-		return nil, false, errors.Join(errRecoveryIdentity, err)
-	}
-	if err := matchesRecoveryFile(snapshot, capture.File); err != nil {
-		return nil, false, err
-	}
 	if absentRecoveryFile(selected) != nil {
 		var selection upgradeSelection
-		if err := readUpgradeReceipt(selected, &selection); err != nil || !validRecoveryID(selection.Generation) || !selection.Verified.Present || selection.Published.IsZero() {
+		if err := readUpgradeReceipt(selected, &selection); err != nil || !validRecoveryID(selection.Import.ID) || selection.Published.IsZero() {
 			return nil, false, errors.Join(errRecoveryJournal, err)
 		}
-		dir := filepath.Join(root, selection.Generation)
-		if err := privateRecoveryDir(dir); err != nil {
-			return nil, false, err
-		}
-		verified := filepath.Join(dir, "verified.json")
-		if err := matchesRecoveryFile(verified, selection.Verified); err != nil {
-			return nil, false, err
-		}
-		var m usageImport
-		if err := readUpgradeReceipt(verified, &m); err != nil {
-			return nil, false, err
-		}
-		if m.ID != selection.Generation || m.Source != source.Path || m.SourceID != source.Identity || m.CaptureID != capture.Attempt ||
+		m := selection.Import
+		if m.Source != source.Path || m.SourceID != source.Identity || m.CaptureID != capture.Attempt ||
 			m.SnapshotID != capture.Identity || m.Snapshot != capture.File || m.Destination != source.Path+"."+m.Reference.UTC().Format("20060102")+"."+m.ID+".db" ||
 			m.Checked.Before(m.Reference) || m.Checked.After(selection.Published) || !m.Sealed.Present || m.DestinationID == m.SourceID || m.DestinationID == m.SnapshotID {
 			return nil, false, errRecoveryIdentity
 		}
-		if err := m.checkFiles(); err != nil {
+		if err := m.checkDestination(); err != nil {
 			return nil, false, err
 		}
 		if absentRecoveryFile(committed) == nil {
@@ -207,7 +186,7 @@ func (u *usageUpgrade) prepare(ctx context.Context, source upgradeSource, attemp
 			}
 		}
 		var active upgradeSelection
-		if err := readUpgradeReceipt(committed, &active); err != nil || active != selection {
+		if err := readUpgradeReceipt(committed, &active); err != nil || !reflect.DeepEqual(active, selection) {
 			return nil, false, errors.Join(errRecoveryJournal, err)
 		}
 		u.mu.Lock()
@@ -216,6 +195,16 @@ func (u *usageUpgrade) prepare(ctx context.Context, source upgradeSource, attemp
 		return &m, true, nil
 	}
 	if err := absentRecoveryFile(committed); err != nil {
+		return nil, false, err
+	}
+	snapshot := filepath.Join(root, capture.Attempt, "snapshot.db")
+	if err := privateRecoveryDir(filepath.Dir(snapshot)); err != nil {
+		return nil, false, err
+	}
+	if id, err := privateImportID(snapshot); err != nil || id != capture.Identity || id == source.Identity {
+		return nil, false, errors.Join(errRecoveryIdentity, err)
+	}
+	if err := matchesRecoveryFile(snapshot, capture.File); err != nil {
 		return nil, false, err
 	}
 	u.mu.Lock()
@@ -255,7 +244,20 @@ func (u *usageUpgrade) resume(ctx context.Context, attempt int) (result error) {
 	}
 	root := upgradeDirectory(source)
 	// An unreleased updated peer is not evidence of legacy storage.
-	if _, statErr := os.Lstat(root); errors.Is(statErr, os.ErrNotExist) {
+	if !u.cold && absentRecoveryFile(filepath.Join(root, "captured.json")) == nil && privateRecoveryDir(root) == nil {
+		image, ownerErr := residentLegacyImage()
+		u.cold = (ownerErr == errLegacyOwner && image.peers == 0) || allStorageReleased(image)
+	}
+	if u.cold {
+		guard, err := acquireUsageFileLock(source)
+		if err != nil {
+			return err
+		}
+		defer func() { result = errors.Join(result, guard.Close()) }()
+		if err = verifySnapshotIdentity(source, u.original); err != nil {
+			return err
+		}
+	} else if _, statErr := os.Lstat(root); errors.Is(statErr, os.ErrNotExist) {
 		image, ownerErr := residentLegacyImage()
 		if ownerErr != nil {
 			return ownerErr
@@ -268,7 +270,7 @@ func (u *usageUpgrade) resume(ctx context.Context, attempt int) (result error) {
 	} else if err = privateRecoveryDir(root); err != nil {
 		return err
 	}
-	guard, err := acquireStorageSidecar(root+".lock", false, 0, nil)
+	guard, err := acquireStorageSidecar(root + ".lock")
 	if err != nil {
 		if errors.Is(err, errUsageOwnerBusy) && !errors.Is(err, errUsageOwnerClose) {
 			return errUsageOwnerBusy
@@ -294,7 +296,7 @@ func (u *usageUpgrade) resume(ctx context.Context, attempt int) (result error) {
 	if err != nil {
 		return err
 	}
-	if err = m.checkFiles(); err != nil {
+	if err = m.checkDestination(); err != nil {
 		return err
 	}
 	if err = rejectSQLiteMigrationArtifacts(m.Destination); err != nil {
@@ -312,10 +314,6 @@ func (u *usageUpgrade) resume(ctx context.Context, attempt int) (result error) {
 		if err = matchesRecoveryFile(m.Destination, m.Sealed); err != nil {
 			return err
 		}
-		verified, err := recoveryFingerprint(filepath.Join(m.directory(), "verified.json"))
-		if err != nil || !verified.Present {
-			return errors.Join(errRecoveryIdentity, err)
-		}
 		if err = ctx.Err(); err != nil {
 			return err
 		}
@@ -325,7 +323,7 @@ func (u *usageUpgrade) resume(ctx context.Context, attempt int) (result error) {
 			return context.Canceled
 		}
 		u.phase = "activation"
-		selection := upgradeSelection{m.ID, verified, time.Now().UTC()}
+		selection := upgradeSelection{*m, time.Now().UTC()}
 		if selection.Published.Before(m.Checked) {
 			err = errRecoveryIdentity
 		} else {
@@ -343,7 +341,7 @@ func (u *usageUpgrade) resume(ctx context.Context, attempt int) (result error) {
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	if err = m.checkFiles(); err != nil {
+	if err = m.checkDestination(); err != nil {
 		return err
 	}
 	if err = syncParentDirectory(filepath.Join(root, "activated.json")); err != nil {
@@ -367,10 +365,7 @@ func (u *usageUpgrade) resume(ctx context.Context, attempt int) (result error) {
 	if err = h.verifyIdentity(); err != nil {
 		return err
 	}
-	if err = m.checkFiles(); err != nil {
-		return err
-	}
-	if err = pruneUsageRetention(ctx, store.db, time.Now().UTC(), m.ID); err != nil {
+	if err = m.checkDestination(); err != nil {
 		return err
 	}
 	return u.activate(ctx, m, store)

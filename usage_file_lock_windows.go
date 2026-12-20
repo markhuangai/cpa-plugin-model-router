@@ -43,7 +43,7 @@ func canonicalUsageLockPath(path string) (string, error) {
 	// the basename of the active marker (otherwise the stable gate/lock) so
 	// a case alias cannot miss a case-sensitive archive-prefix comparison.
 	markerSuffix := strings.TrimPrefix(recoveryMarkerName(base), base)
-	for _, suffix := range []string{"", markerSuffix, usageOpenGateSuffix, usageLockSuffix} {
+	for _, suffix := range []string{"", markerSuffix, usageLockSuffix} {
 		actual, err := physicalUsageWindowsPath(base+suffix, false, suffix != "")
 		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
 			continue

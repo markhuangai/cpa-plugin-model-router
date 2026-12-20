@@ -259,14 +259,21 @@ func exerciseRejectedUpgrade(t *testing.T, release []byte, days int, stage strin
 	drained.checkSurvivors(t, "after shutdown", check("after shutdown"))
 	_ = upgradeLogs(t, f)
 	checkRefusal()
-	store, err := openUsageStore(path, defaultRetentionDays)
-	if err != nil {
+	resetModelRouterABIState(t)
+	plugin := selectUpgradeFixture(t, path)
+	if plugin.store == nil || plugin.store.path == path {
+		t.Fatal("cold import failed after rejected replacement")
+	}
+	dest := plugin.store.path
+	if err := plugin.quiesce(); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Close(); err != nil {
-		t.Fatal(err)
+	imported := readRollbackSnapshot(t, dest, first, protected, fresh, late)
+	drained.checkSurvivors(t, "cold import", imported)
+	if imported.high != drained.high || len(imported.records) != len(drained.records) {
+		t.Fatal("cold import changed sequence or record count")
 	}
-	drained.checkSurvivors(t, "after normal reopen", check("after normal reopen"))
+	drained.checkSurvivors(t, "original after cold import", check("original after cold import"))
 }
 
 func assertUpgradeCanary(t *testing.T, logs, route, version string) {

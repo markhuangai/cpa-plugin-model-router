@@ -499,16 +499,12 @@ func waitForVerifiedDestination(t *testing.T, f *routingFixture, path, version s
 	}
 	var choice upgradeSelection
 	root := upgradeDirectory(path)
-	if err := readUpgradeReceipt(root+".selected", &choice); err != nil || !validRecoveryID(choice.Generation) {
+	if err := readUpgradeReceipt(root+".selected", &choice); err != nil || !validRecoveryID(choice.Import.ID) {
 		t.Fatal("missing durable selection", err)
 	}
-	verified := filepath.Join(root, choice.Generation, "verified.json")
-	if err := matchesRecoveryFile(verified, choice.Verified); err != nil {
-		t.Fatal(err)
-	}
-	var m usageImport
-	if err := readUpgradeReceipt(verified, &m); err != nil || m.ID != choice.Generation || m.Source != path {
-		t.Fatal("unverified generation", err)
+	m := choice.Import
+	if m.Source != path || matchesRecoveryFile(m.snapshot(), m.Snapshot) != nil {
+		t.Fatal("invalid source or snapshot")
 	}
 	if err = m.checkFiles(); err != nil {
 		t.Fatal(err)

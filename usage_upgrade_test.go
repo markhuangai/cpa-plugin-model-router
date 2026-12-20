@@ -1,12 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"testing"
 	"time"
 
@@ -124,51 +128,11 @@ func TestMigrationMissingHistoryAndUnselectedCandidate(t *testing.T) {
 			}
 			for _, path := range []string{modelRouterValidationPath, modelRouterUsageBasePath + "/reset", modelRouterManagementPath + "/activity"} {
 				resp := handleModelRouterManagement(p, pluginapi.ManagementRequest{Path: path, Method: http.MethodPost})
-				if resp.StatusCode != http.StatusLocked {
-					t.Fatalf("unlocked operation %s", path)
+				if resp.StatusCode != http.StatusLocked || !bytes.Contains(resp.Body, []byte(p.upgrade.id)) {
+					t.Fatalf("missing lock or migration diagnostic for %s", path)
 				}
 			}
 		})
-	}
-}
-
-func TestMigrationRegistrationResumesIsolatedRecovery(t *testing.T) {
-	set := recoveryFixtureMakeWALFixture(t, recoveryWALOfflineFixture)
-	for _, phase := range []string{"moved-main", "moved-wal"} {
-		for _, mode := range []string{"boot", "reconfigure"} {
-			t.Run(phase+"/"+mode, func(t *testing.T) {
-				resetModelRouterABIState(t)
-				if mode == "reconfigure" {
-					registerUpgradeFixture(t, filepath.Join(t.TempDir(), "previous.db"))
-				}
-				path := filepath.Join(privateOfflineTestDirectory(t), "usage.sqlite")
-				for suffix, body := range map[string][]byte{"": set.main, "-wal": set.wal, "-shm": set.shm} {
-					recoveryFixtureWriteNew(t, path+suffix, body)
-				}
-				openAuthorizedOfflineUntil(t, path, phase)
-				marker, err := readRecoveryMarker(path)
-				if err != nil || marker == nil || !marker.IsolatedCopy || absentRecoveryFile(path) != nil {
-					t.Fatal("expected interrupted isolated recovery with missing primary", err)
-				}
-				recoveryFixtureStat(t, path+"-shm")
-				if phase == "moved-main" {
-					recoveryFixtureStat(t, path+"-wal")
-				} else if absentRecoveryFile(path+"-wal") != nil {
-					t.Fatal("WAL still present after move")
-				}
-				p := registerUpgradeFixture(t, path)
-				if p.upgrade != nil || p.store == nil || absentRecoveryFile(recoveryMarkerName(path)) != nil {
-					t.Fatal("registration failed to resume isolated recovery")
-				}
-				db := p.store.db
-				if recoveryFixtureInt(t, db, "SELECT count(*) FROM requests") != 2 ||
-					recoveryFixtureInt(t, db, "SELECT count(*) FROM requests WHERE sequence IN (3,7)") != 2 ||
-					recoveryFixtureInt(t, db, "SELECT next_sequence FROM store_state") != 81 {
-					t.Fatal("recovered history or WAL watermark changed")
-				}
-				recoveryFixtureIntegrity(t, db)
-			})
-		}
 	}
 }
 
@@ -286,16 +250,14 @@ func TestMigrationTrackingGap(t *testing.T) {
 	recoveryFixtureIntegrity(t, store.db)
 }
 
-func capturedUpgradeFixture(t *testing.T) (string, string) {
+func bindUpgradeSource(t *testing.T, u *usageUpgrade) upgradeSource {
 	t.Helper()
-	f := seedReleasedUsageFixtureAt(t, "v0.7.1", time.Now().UTC().Add(-31*24*time.Hour))
-	u, snapshot := detachedImportFixture(t, f)
-	id, err := upgradeFileID(f.path, u.original)
+	id, err := upgradeFileID(u.source, u.original)
 	if err != nil {
 		t.Fatal(err)
 	}
-	lockName := upgradeDirectory(f.path) + ".lock"
-	guard, err := acquireStorageSidecar(lockName, false, 0, nil)
+	lockName := upgradeDirectory(u.source) + ".lock"
+	guard, err := acquireStorageSidecar(lockName)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,7 +268,18 @@ func capturedUpgradeFixture(t *testing.T) (string, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	source := upgradeSource{f.path, id, lockID}
+	source := upgradeSource{u.source, id, lockID}
+	if err = writeUpgradeReceipt(filepath.Join(upgradeDirectory(u.source), "source.json"), source); err != nil {
+		t.Fatal(err)
+	}
+	return source
+}
+
+func capturedUpgradeFixture(t *testing.T) (string, string) {
+	t.Helper()
+	f := seedReleasedUsageFixtureAt(t, "v0.7.1", time.Now().UTC().Add(-31*24*time.Hour))
+	u, snapshot := detachedImportFixture(t, f)
+	source := bindUpgradeSource(t, u)
 	snapshotID, err := privateImportID(snapshot)
 	if err != nil {
 		t.Fatal(err)
@@ -316,9 +289,6 @@ func capturedUpgradeFixture(t *testing.T) (string, string) {
 		t.Fatal(err)
 	}
 	root := upgradeDirectory(f.path)
-	if err = writeUpgradeReceipt(filepath.Join(root, "source.json"), source); err != nil {
-		t.Fatal(err)
-	}
 	if err = writeUpgradeReceipt(filepath.Join(root, "captured.json"), upgradeCapture{source, u.id, snapshotID, fingerprint}); err != nil {
 		t.Fatal(err)
 	}
@@ -363,10 +333,10 @@ func TestMigrationDurableActivation(t *testing.T) {
 		t.Fatal("reused expired sequence")
 	}
 	var selection upgradeSelection
-	if err := readUpgradeReceipt(root+".selected", &selection); err != nil || selection.Generation != m.ID {
+	if err := readUpgradeReceipt(root+".selected", &selection); err != nil || selection.Import.ID != m.ID {
 		t.Fatal("wrong selection", err)
 	}
-	if lock, err := acquireStorageSidecar(root+".lock", false, 0, nil); !errors.Is(err, errUsageOwnerBusy) {
+	if lock, err := acquireStorageSidecar(root + ".lock"); !errors.Is(err, errUsageOwnerBusy) {
 		t.Fatal("second owner entered", err, lock.Close())
 	}
 	if err := first.quiesce(); err != nil {
@@ -374,6 +344,9 @@ func TestMigrationDurableActivation(t *testing.T) {
 	}
 	if resp := handleModelRouterManagement(first, save); resp.StatusCode != http.StatusLocked {
 		t.Fatal("retired admission succeeded")
+	}
+	if err := os.Rename(snapshot, snapshot+".retained"); err != nil {
+		t.Fatal(err)
 	}
 	resetModelRouterABIState(t)
 	second := selectUpgradeFixture(t, source)
@@ -385,7 +358,7 @@ func TestMigrationDurableActivation(t *testing.T) {
 		t.Fatal("restart lost settings or tracking", err)
 	}
 	var restarted upgradeSelection
-	if err = readUpgradeReceipt(root+".selected", &restarted); err != nil || restarted != selection {
+	if err = readUpgradeReceipt(root+".selected", &restarted); err != nil || !reflect.DeepEqual(restarted, selection) {
 		t.Fatal("published twice", err)
 	}
 	if err = second.quiesce(); err != nil {
@@ -400,10 +373,94 @@ func TestMigrationDurableActivation(t *testing.T) {
 	}
 }
 
+func TestMigrationInterruptedActivation(t *testing.T) {
+	const run = "-test.run=^TestMigrationInterruptedActivation$"
+	const child = "MODEL_ROUTER_TEST_INTERRUPTED_SOURCE"
+	const interrupted = 82
+	if source := os.Getenv(child); source != "" && len(os.Args) == 3 && os.Args[1] == run {
+		resetModelRouterABIState(t)
+		root := upgradeDirectory(source)
+		switch os.Args[2] {
+		case "before":
+			var bound upgradeSource
+			if err := readUpgradeReceipt(filepath.Join(root, "source.json"), &bound); err != nil {
+				t.Fatal(err)
+			}
+			guard, err := acquireStorageSidecar(root + ".lock")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, selected, err := newUsageUpgrade(source).prepare(t.Context(), bound, 1); err != nil || selected {
+				t.Fatal("expected an unpublished import", err)
+			}
+			runtime.KeepAlive(guard)
+		case "after":
+			p := selectUpgradeFixture(t, source)
+			if p.store == nil {
+				t.Fatal("no selected database")
+			}
+			if err := p.store.Record(recoveryFixtureRecord(0, time.Now())); err != nil {
+				t.Fatal(err)
+			}
+			prefs := defaultDashboardPreferences()
+			prefs.RequestPageSize = 37
+			if _, err := p.store.SavePreferences(prefs); err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("unexpected interruption point")
+		}
+		os.Exit(interrupted) // Leave the native locks and SQLite handles open until process exit.
+	}
+	resetModelRouterABIState(t)
+	source, _ := capturedUpgradeFixture(t)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, phase := range []string{"before", "after"} {
+		cmd := exec.CommandContext(t.Context(), exe, run, phase)
+		cmd.Env = append(recoveryFixtureChildEnvironment(t), child+"="+source)
+		var exit *exec.ExitError
+		if err := cmd.Run(); !errors.As(err, &exit) || exit.ExitCode() != interrupted {
+			t.Fatalf("interruption %s selection failed: %v", phase, err)
+		}
+		if phase == "before" && absentRecoveryFile(upgradeDirectory(source)+".selected") != nil {
+			t.Fatal("premature selection")
+		}
+	}
+	p := selectUpgradeFixture(t, source)
+	if p.store == nil {
+		t.Fatal("failed to reopen after interruption")
+	}
+	prefs, err := p.store.QueryPreferences()
+	if err != nil || prefs.RequestPageSize != 37 || recoveryFixtureInt(t, p.store.db, "SELECT count(*) FROM requests WHERE sequence=28") != 1 {
+		t.Fatal("lost committed edits or history", err)
+	}
+}
+
+func TestMigrationMissingSelection(t *testing.T) {
+	resetModelRouterABIState(t)
+	source, _ := capturedUpgradeFixture(t)
+	first := selectUpgradeFixture(t, source)
+	if err := first.quiesce(); err != nil {
+		t.Fatal(err)
+	}
+	selected := upgradeDirectory(source) + ".selected"
+	if err := os.Rename(selected, selected+".retained"); err != nil {
+		t.Fatal(err)
+	}
+	resetModelRouterABIState(t)
+	failed := selectUpgradeFixture(t, source)
+	if failed.store != nil || failed.upgrade.phase != "failed" || absentRecoveryFile(selected) != nil {
+		t.Fatal("replaced a previously activated database")
+	}
+}
+
 func TestMigrationReloadAfterContention(t *testing.T) {
 	resetModelRouterABIState(t)
 	path, snapshot := capturedUpgradeFixture(t)
-	lock, err := acquireStorageSidecar(upgradeDirectory(path)+".lock", false, 0, nil)
+	lock, err := acquireStorageSidecar(upgradeDirectory(path) + ".lock")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -456,5 +513,43 @@ func TestMigrationConflictAndStaleCapture(t *testing.T) {
 	failed := selectUpgradeFixture(t, path)
 	if failed.store != nil || failed.upgrade.phase != "failed" || absentRecoveryFile(upgradeDirectory(path)+".selected") != nil {
 		t.Fatal("accepted substituted snapshot")
+	}
+}
+
+func TestMigrationColdLegacy(t *testing.T) {
+	if !needsLegacyImport(errors.Join(errLegacyImport, nil)) || needsLegacyImport(errors.Join(errLegacyImport, errUsageOwnerClose)) {
+		t.Fatal("cold handoff requires a clean close")
+	}
+	for _, tc := range []string{"v0.4.0", "v0.5.9", "v0.7.1", "cold retry", "invalid prices"} {
+		t.Run(tc, func(t *testing.T) {
+			resetModelRouterABIState(t)
+			f := seedReleasedUsageFixture(t, tc)
+			recoveryFixtureExec(t, f.db, "INSERT INTO requests VALUES(8,?,'bad')", f.stamp.UnixNano())
+			if tc == "invalid prices" {
+				recoveryFixtureExec(t, f.db, "UPDATE store_state SET prices_json='bad'")
+			}
+			recoveryFixtureClose(t, f.db)
+			before := recoveryFixtureFile(t, f.path)
+			if tc == "cold retry" {
+				u := newUsageUpgrade(f.path)
+				if err := createRecoveryDirectory(upgradeDirectory(f.path)); err != nil {
+					t.Fatal(err)
+				}
+				bindUpgradeSource(t, u)
+			}
+			p := selectUpgradeFixture(t, f.path)
+			if !bytes.Equal(before, recoveryFixtureFile(t, f.path)) {
+				t.Fatal("legacy file changed")
+			}
+			if tc == "invalid prices" {
+				if p.store != nil || p.upgrade.failure == nil || absentRecoveryFile(upgradeDirectory(f.path)+".selected") != nil {
+					t.Fatal("activated invalid settings")
+				}
+				return
+			}
+			if p.generation == nil || p.generation.Skipped["requests"] != 1 || p.store.path == f.path || recoveryFixtureInt(t, p.store.db, "SELECT count(*) FROM requests WHERE sequence=7 AND payload=?", f.record) != 1 || recoveryFixtureInt(t, p.store.db, "SELECT next_sequence FROM store_state") != 27 {
+				t.Fatal("wrong recovery result")
+			}
+		})
 	}
 }

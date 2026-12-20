@@ -83,7 +83,7 @@ func recoveryFixtureClose(t *testing.T, db *sql.DB) {
 func recoveryFixtureNew(t *testing.T, path string, current bool) *sql.DB {
 	t.Helper()
 	if current {
-		db, err := openVerifiedUsageDatabase(path, recoveryFixtureNow, nil)
+		db, err := createUsageDatabase(path)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -92,19 +92,6 @@ func recoveryFixtureNew(t *testing.T, path string, current bool) *sql.DB {
 	db, err := openSQLiteDatabase(path, "DELETE")
 	if err != nil {
 		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := db.Close(); err != nil {
-			t.Error(err)
-		}
-	})
-	return db
-}
-func recoveryFixtureVerified(t *testing.T, path string, at time.Time) *sql.DB {
-	t.Helper()
-	db, err := openVerifiedUsageDatabase(path, at, nil)
-	if err != nil {
-		t.Fatalf("verified open: %v", err)
 	}
 	t.Cleanup(func() {
 		if err := db.Close(); err != nil {
@@ -191,24 +178,6 @@ func recoveryFixtureArchives(t *testing.T, path string) []string {
 	}
 	return matches
 }
-func recoveryFixtureOnlyArchive(t *testing.T, path string, main []byte) string {
-	t.Helper()
-	found := recoveryFixtureArchives(t, path)
-	if len(found) != 1 {
-		t.Fatalf("want one retained original, got %d", len(found))
-	}
-	if sha256.Sum256(recoveryFixtureFile(t, found[0])) != sha256.Sum256(main) {
-		t.Fatal("archived original main differs")
-	}
-	if runtime.GOOS != "windows" {
-		for _, p := range []string{found[0], filepath.Dir(found[0])} {
-			if m := recoveryFixtureStat(t, p).Mode().Perm(); m&0077 != 0 {
-				t.Fatalf("recovery original open to other users: %o", m)
-			}
-		}
-	}
-	return found[0]
-}
 func recoveryFixtureIntegrity(t *testing.T, db *sql.DB) {
 	t.Helper()
 	rows, err := db.Query("PRAGMA integrity_check")
@@ -243,195 +212,6 @@ func recoveryFixtureIntegrity(t *testing.T, db *sql.DB) {
 	}
 }
 
-// Compare the complete surviving decoded records, SQL keys, independent token
-// and latency sums per minute, and also the number of minutes (no stale bins).
-func recoveryFixtureParity(t *testing.T, db *sql.DB, want map[int]storedUsageRecord) {
-	t.Helper()
-	rows, err := db.Query("SELECT sequence,requested_at_ns,payload FROM requests ORDER BY sequence")
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := map[int]storedUsageRecord{}
-	for rows.Next() {
-		var id int
-		var ns int64
-		var payload []byte
-		var r storedUsageRecord
-		if err = rows.Scan(&id, &ns, &payload); err != nil {
-			rows.Close()
-			t.Fatal(err)
-		}
-		if err = json.Unmarshal(payload, &r); err != nil {
-			rows.Close()
-			t.Fatal(err)
-		}
-		if r.Sequence != uint64(id) || r.RequestedAt.UnixNano() != ns {
-			rows.Close()
-			t.Fatal("stored SQL keys differ from JSON")
-		}
-		got[id] = r
-	}
-	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != len(want) {
-		t.Fatalf("got %d requests; want %d", len(got), len(want))
-	}
-	type sum struct{ requests, input, output, total, latency, ttft uint64 }
-	minutes := map[int64]sum{}
-	for id, r := range want {
-		if actual, ok := got[id]; !ok || !reflect.DeepEqual(actual, r) {
-			t.Fatalf("sequence %d missing or content differs", id)
-		}
-		m := r.RequestedAt.UTC().Truncate(time.Minute).UnixNano()
-		s := minutes[m]
-		s.requests++
-		s.input += r.InputTokens
-		s.output += r.OutputTokens
-		s.total += r.TotalTokens
-		s.latency += r.LatencyNS
-		s.ttft += r.TTFTNS
-		minutes[m] = s
-	}
-	rows, err = db.Query("SELECT minute_ns,payload FROM minute_aggregates")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for rows.Next() {
-		var ns int64
-		var b []byte
-		var ag minuteAggregate
-		if err = rows.Scan(&ns, &b); err != nil {
-			rows.Close()
-			t.Fatal(err)
-		}
-		if err = json.Unmarshal(b, &ag); err != nil {
-			rows.Close()
-			t.Fatal(err)
-		}
-		expected, ok := minutes[ns]
-		if !ok || ag.Minute.UnixNano() != ns || ag.Attribution != attributionRouted || ag.RouterModel != "fixture-route" || ag.Provider != "fixture-provider" || ag.ProviderModel != "fixture/model" || ag.Result != "success" || expected != (sum{ag.Requests, ag.InputTokens, ag.OutputTokens, ag.TotalTokens, ag.LatencyTotal, ag.TTFTTotal}) {
-			rows.Close()
-			t.Fatalf("incorrect rebuilt aggregate for %d", ns)
-		}
-		delete(minutes, ns)
-	}
-	if err = errors.Join(rows.Err(), rows.Close()); err != nil {
-		t.Fatal(err)
-	}
-	if len(minutes) > 0 {
-		t.Fatal("one or more rebuilt minutes missing")
-	}
-}
-func recoveryFixtureNoSecondCopy(t *testing.T, path string, at time.Time) {
-	t.Helper()
-	initial := recoveryFixtureStat(t, path)
-	copies := 0
-	db, err := openVerifiedUsageDatabase(path, at, func(p string) error {
-		if p == "copying" {
-			copies++
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	recoveryFixtureClose(t, db)
-	if copies != 0 || !os.SameFile(initial, recoveryFixtureStat(t, path)) {
-		t.Fatal("healthy genuine reopen compacted/replaced database again")
-	}
-}
-func TestSQLiteRecoveryLogicalDamageAndCriticalParity(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "usage.sqlite")
-	db := recoveryFixtureNew(t, path, true)
-	cutoff := recoveryFixtureNow.Add(-30 * 24 * time.Hour)
-	base := map[int]storedUsageRecord{
-		1: recoveryFixtureRecord(1, cutoff.Add(-time.Nanosecond)),
-		3: recoveryFixtureRecord(3, cutoff),
-		6: recoveryFixtureRecord(6, cutoff.Add(time.Second)),
-		8: recoveryFixtureRecord(8, recoveryFixtureNow.Add(-time.Minute)),
-		9: recoveryFixtureRecord(9, recoveryFixtureNow.Add(-time.Minute)),
-	}
-	book := modelPriceBook{SchemaVersion: usageSchemaVersion, Revision: 17, Prices: map[string]modelPrice{"fixture/model": {tokenRates: tokenRates{Input: 1.25}, Source: priceSourceManual}}, SyncSettings: defaultPriceSyncSettings()}
-	pref := storedDashboardPreferences{dashboardPreferences: defaultDashboardPreferences(), GroupingVersion: currentGroupingVersion}
-	prices, err := json.MarshalIndent(book, "", " ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	preferences, err := json.MarshalIndent(pref, "", "   ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	recoveryFixtureExec(t, db, "PRAGMA foreign_keys=OFF")
-	recoveryFixtureTx(t, db, func(tx *sql.Tx) {
-		for _, id := range []int{1, 3, 6, 8, 9} {
-			recoveryFixturePut(t, tx, base[id])
-		}
-		recoveryFixtureExec(t, tx, "UPDATE store_state SET next_sequence=99,last_prune_day='2026-01-15',prices_json=?,preferences_json=?", prices, string(preferences))
-		// Missing legacy timestamp is repairable; explicit disagreement and a
-		// well-formed JSON string in place of the record are not.
-		var legacy map[string]json.RawMessage
-		if err := json.Unmarshal(recoveryFixtureJSON(t, base[6]), &legacy); err != nil {
-			t.Fatal(err)
-		}
-		delete(legacy, "requested_at")
-		recoveryFixtureExec(t, tx, "UPDATE requests SET payload=? WHERE sequence=6", recoveryFixtureJSON(t, legacy))
-		mismatch := base[8]
-		mismatch.RequestedAt = mismatch.RequestedAt.Add(time.Nanosecond)
-		recoveryFixtureExec(t, tx, "UPDATE requests SET payload=? WHERE sequence=8", recoveryFixtureJSON(t, mismatch))
-		recoveryFixtureExec(t, tx, "UPDATE requests SET payload=? WHERE sequence=9", []byte("\"not a record\""))
-		recoveryFixtureExec(t, tx, "UPDATE minute_aggregates SET payload=?", []byte("[]"))
-		recoveryFixtureExec(t, tx, "INSERT INTO route_activity_owners VALUES('dead-owner',?)", cutoff.Add(-time.Hour).UnixNano())
-		for _, op := range []struct {
-			id string
-			ts time.Time
-		}{{"keep", cutoff}, {"expired", cutoff.Add(-time.Nanosecond)}} {
-			recoveryFixtureExec(t, tx, "INSERT INTO route_activity(id,owner_id,start_ns,finish_ns,route,stream,outcome) VALUES(?,'dead-owner',?,?,'fixture-route',0,'ok')", op.id, op.ts.UnixNano(), op.ts.Add(time.Second).UnixNano())
-		}
-		event := recoveryFixtureJSON(t, activityEvent{Time: cutoff, Event: "finished"})
-		for _, id := range []string{"keep", "expired", "missing-parent"} {
-			recoveryFixtureExec(t, tx, "INSERT INTO route_activity_events VALUES(?,1,?)", id, event)
-		}
-		recoveryFixtureExec(t, tx, "INSERT INTO route_activity_events VALUES('keep',2,?)", []byte("{\"time\":false,\"event\":\"finished\"}"))
-		for _, link := range []struct {
-			id  string
-			seq int
-		}{{"keep", 3}, {"keep", 1}, {"keep", 9}, {"missing-parent", 6}} {
-			recoveryFixtureExec(t, tx, "INSERT INTO route_activity_usage VALUES(?,1,?)", link.id, link.seq)
-		}
-	})
-	recoveryFixtureClose(t, db)
-	original := recoveryFixtureFile(t, path)
-	db = recoveryFixtureVerified(t, path, recoveryFixtureNow)
-	recoveryFixtureParity(t, db, map[int]storedUsageRecord{3: base[3], 6: base[6]})
-	var seq, policy int
-	var day, pt, ut string
-	var rawP, rawU []byte
-	if err = db.QueryRow("SELECT next_sequence,retention_policy_version,last_prune_day,typeof(prices_json),typeof(preferences_json),prices_json,preferences_json FROM store_state").Scan(&seq, &policy, &day, &pt, &ut, &rawP, &rawU); err != nil {
-		t.Fatal(err)
-	}
-	if seq != 99 || policy <= 0 || day != "2026-01-15" || pt != "blob" || ut != "text" || !bytes.Equal(prices, rawP) || !bytes.Equal(preferences, rawU) {
-		t.Fatal("critical state or raw settings were altered")
-	}
-	var restoredBook modelPriceBook
-	if err = json.Unmarshal(rawP, &restoredBook); err != nil || restoredBook.Revision != 17 || restoredBook.Prices["fixture/model"].Input != 1.25 {
-		t.Fatal("decoded price revision/value differs")
-	}
-	// No inferred parents; children must belong to a retained operation and request.
-	for _, q := range []string{"SELECT COUNT(*) FROM route_activity", "SELECT COUNT(*) FROM route_activity_events", "SELECT COUNT(*) FROM route_activity_usage", "SELECT COUNT(*) FROM route_activity WHERE id='keep'", "SELECT COUNT(*) FROM route_activity_events WHERE operation_id='keep' AND ordinal=1", "SELECT COUNT(*) FROM route_activity_usage WHERE operation_id='keep' AND attempt=1 AND sequence=3"} {
-		if recoveryFixtureInt(t, db, q) != 1 {
-			t.Fatalf("incorrect retained relationship: %s", q)
-		}
-	}
-	if recoveryFixtureInt(t, db, "SELECT COUNT(*) FROM route_activity_owners") != 0 {
-		t.Fatal("dead lease resurrected")
-	}
-	recoveryFixtureIntegrity(t, db)
-	recoveryFixtureClose(t, db)
-	recoveryFixtureOnlyArchive(t, path, original)
-	recoveryFixtureNoSecondCopy(t, path, recoveryFixtureNow)
-}
-
 func TestSQLiteRecoveryCriticalStateRefusesPromotion(t *testing.T) {
 	for _, tc := range []struct{ name, alter string }{
 		{"missing-singleton", "DELETE FROM store_state"},
@@ -454,19 +234,13 @@ func TestSQLiteRecoveryCriticalStateRefusesPromotion(t *testing.T) {
 			recoveryFixtureClose(t, db)
 			original := sha256.Sum256(recoveryFixtureFile(t, path))
 			file := recoveryFixtureStat(t, path)
-			var phase string
-			db, err := openVerifiedUsageDatabase(path, recoveryFixtureNow, func(p string) error {
-				if p == "moved-main" || p == "installed" || p == "verified" {
-					phase = p
-				}
-				return nil
-			})
+			db, err := openVerifiedUsage(path, "fixture")
 			if db != nil {
 				recoveryFixtureClose(t, db)
 				t.Fatal("served handle for invalid critical state")
 			}
-			if err == nil || phase != "" {
-				t.Fatalf("invalid state not blocked before promotion: err=%v phase=%s", err, phase)
+			if err == nil {
+				t.Fatalf("invalid state not blocked before promotion: err=%v", err)
 			}
 			if !os.SameFile(file, recoveryFixtureStat(t, path)) || sha256.Sum256(recoveryFixtureFile(t, path)) != original || len(recoveryFixtureArchives(t, path)) != 0 {
 				t.Fatal("source identity or content changed")
@@ -474,103 +248,6 @@ func TestSQLiteRecoveryCriticalStateRefusesPromotion(t *testing.T) {
 		})
 	}
 }
-func TestSQLiteRecoveryLegacyMissingDerivedTables(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "usage.sqlite")
-	db := recoveryFixtureNew(t, path, false)
-	r := recoveryFixtureRecord(3, recoveryFixtureNow)
-	recoveryFixtureTx(t, db, func(tx *sql.Tx) {
-		recoveryFixturePut(t, tx, r)
-		recoveryFixtureExec(t, tx, "UPDATE store_state SET next_sequence=12")
-		for _, table := range []string{"route_activity_events", "route_activity_usage", "route_activity", "route_activity_owners", "minute_aggregates"} {
-			recoveryFixtureExec(t, tx, "DROP TABLE "+table)
-		}
-		recoveryFixtureExec(t, tx, "ALTER TABLE store_state DROP COLUMN retention_policy_version")
-	})
-	recoveryFixtureClose(t, db)
-	original := recoveryFixtureFile(t, path)
-	db = recoveryFixtureVerified(t, path, recoveryFixtureNow)
-	recoveryFixtureParity(t, db, map[int]storedUsageRecord{3: r})
-	var pt, ut string
-	if err := db.QueryRow("SELECT typeof(prices_json),typeof(preferences_json) FROM store_state").Scan(&pt, &ut); err != nil {
-		t.Fatal(err)
-	}
-	if pt != "null" || ut != "null" || recoveryFixtureInt(t, db, "SELECT next_sequence FROM store_state") != 12 {
-		t.Fatal("unset values or high-water mark lost in legacy upgrade")
-	}
-	for _, table := range []string{"route_activity", "route_activity_usage", "route_activity_events", "route_activity_owners"} {
-		if recoveryFixtureInt(t, db, "SELECT COUNT(*) FROM "+table) != 0 {
-			t.Fatalf("invented %s history", table)
-		}
-	}
-	recoveryFixtureIntegrity(t, db)
-	recoveryFixtureClose(t, db)
-	archive := recoveryFixtureOnlyArchive(t, path, original)
-	receipt, err := decodeRecoveryFile(filepath.Join(filepath.Dir(archive), "verified.json"))
-	if err != nil || receipt == nil || !receipt.Damaged || !receipt.Loss.Unknown["minute_aggregates"] {
-		t.Fatal("a synthetic source unlike the complete released pre-activity layout lost its archive/evidence", err)
-	}
-	recoveryFixtureNoSecondCopy(t, path, recoveryFixtureNow)
-}
-func TestSQLiteRecoveryTypedDestinationFailureIsNotHistoryLoss(t *testing.T) {
-	for _, code := range []sqlite3.ErrNo{sqlite3.ErrBusy, sqlite3.ErrIoErr, sqlite3.ErrReadonly} {
-		t.Run(code.Error(), func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "usage.sqlite")
-			db := recoveryFixtureNew(t, path, false)
-			r := recoveryFixtureRecord(12, recoveryFixtureNow)
-			recoveryFixtureTx(t, db, func(tx *sql.Tx) {
-				recoveryFixturePut(t, tx, r)
-				recoveryFixtureExec(t, tx, "UPDATE store_state SET next_sequence=14")
-			})
-			recoveryFixtureClose(t, db)
-			original := recoveryFixtureFile(t, path)
-			wantFiles := [3]recoveryFile{{Present: true, Size: int64(len(original)), SHA256: fmt.Sprintf("%x", sha256.Sum256(original))}}
-			file := recoveryFixtureStat(t, path)
-			called := false
-			moved := false
-			db, err := openVerifiedUsageDatabase(path, recoveryFixtureNow, func(p string) error {
-				if p == "stage-write" {
-					called = true
-					return fmt.Errorf("synthetic stage failure: %w", sqlite3.Error{Code: code})
-				}
-				if p == "moved-main" || p == "installed" {
-					moved = true
-				}
-				return nil
-			})
-			if db != nil {
-				recoveryFixtureClose(t, db)
-				t.Fatal("returned partially rebuilt database")
-			}
-			var typed sqlite3.Error
-			if !called || moved || !errors.As(err, &typed) || typed.Code != code {
-				t.Fatalf("typed failure became discard/success: hook=%t promotion=%t err=%v", called, moved, err)
-			}
-			if !os.SameFile(file, recoveryFixtureStat(t, path)) || !bytes.Equal(recoveryFixtureFile(t, path), original) {
-				t.Fatal("operational failure replaced/rewrote original")
-			}
-			db = recoveryFixtureVerified(t, path, recoveryFixtureNow)
-			recoveryFixtureParity(t, db, map[int]storedUsageRecord{12: r})
-			recoveryFixtureClose(t, db)
-			// A fresh invocation lacks the identity proof required to delete
-			// the interrupted original. Retention is not a damage claim.
-			archive := recoveryFixtureOnlyArchive(t, path, original)
-			if !os.SameFile(file, recoveryFixtureStat(t, archive)) || !bytes.Equal(recoveryFixtureFile(t, archive), original) {
-				t.Fatal("resume did not archive the same unchanged source")
-			}
-			receipt, err := decodeRecoveryFile(filepath.Join(filepath.Dir(archive), "verified.json"))
-			if err != nil || receipt == nil || receipt.Phase != "verified" || receipt.Damaged || receipt.Loss.hasDamage() ||
-				len(receipt.MissingOriginals) != 0 || receipt.Original != wantFiles || recoveryPrivateDir(path, receipt.ID) != filepath.Dir(archive) {
-				t.Fatalf("resume did not record the exact undamaged original: %v", err)
-			}
-			for _, suffix := range []string{"-wal", "-shm"} {
-				if _, err := os.Lstat(archive + suffix); !os.IsNotExist(err) {
-					t.Fatalf("unexpected archived companion %s: %v", suffix, err)
-				}
-			}
-		})
-	}
-}
-
 func TestSQLiteRecoverySnapshotRetainsCallbackAndRollbackErrors(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage.sqlite")
 	recoveryFixtureClose(t, recoveryFixtureNew(t, path, false))
@@ -596,303 +273,308 @@ func TestSQLiteRecoverySnapshotRetainsCallbackAndRollbackErrors(t *testing.T) {
 	}
 }
 
-func TestSQLiteRecoveryScansPastDamagedPages(t *testing.T) {
+func privateOfflineTestDirectory(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "private-offline-copy")
+	if err := createRecoveryDirectory(dir); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestSQLiteLifecycleErrorPreservesTypedCauseWithoutPrivatePath(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "DO-NOT-LOG-private-configured-path")
+	recoveryFixtureWriteNew(t, file, []byte("synthetic non-directory fixture"))
+	_, _, err := newModelRouterPlugin([]byte("data_path: "+filepath.ToSlash(filepath.Join(file, "nested.sqlite"))+"\nroutes: []\n"), nil)
+	if err == nil {
+		t.Fatal("invalid configured data path accepted")
+	}
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) || strings.Contains(err.Error(), filepath.Base(file)) || strings.Contains(err.Error(), dir) ||
+		!strings.Contains(err.Error(), "operation_id=") || !strings.Contains(err.Error(), "next_action=") {
+		t.Fatalf("unsafe lifecycle message or lost typed cause: %v", err)
+	}
+}
+
+func TestSQLiteOnlyUnambiguousNotDatabaseAllowsTypeFallback(t *testing.T) {
+	notDB := sqlite3.Error{Code: sqlite3.ErrNotADB}
+	wrapped := fmt.Errorf("SQLite source: %w", notDB)
 	for _, tc := range []struct {
-		name     string
-		rows     []int
-		index    bool
-		manual   bool
-		badState bool
+		name string
+		err  error
+		want bool
 	}{
-		{name: "index-only", index: true},
-		{name: "middle-history-leaf", rows: []int{128}},
-		{name: "two-separated-leaves", rows: []int{64, 192}},
-		{name: "closed-wal-manual-index", index: true, manual: true},
-		{name: "closed-wal-manual-leaf", rows: []int{128}, manual: true},
-		{name: "closed-wal-manual-refuse-critical-state", index: true, manual: true, badState: true},
+		{"single", notDB, true},
+		{"pointer", &notDB, true},
+		{"wrapped", &reportedStorageOpen{err: wrapped}, true},
+		{"all-notadb", errors.Join(wrapped, &notDB), true},
+		{"unknown", nil, false},
+		{"unrelated", os.ErrPermission, false},
+		{"mixed-close", &reportedStorageOpen{err: errors.Join(wrapped, errUsageOwnerClose)}, false},
+		{"mixed-io", errors.Join(sqlite3.Error{Code: sqlite3.ErrIoErr}, wrapped), false},
+		{"nested-unknown", errors.Join(notDB, errors.Join(wrapped, os.ErrPermission)), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "usage.sqlite")
-			db := recoveryFixtureNew(t, path, true)
-			now := recoveryFixtureNow
-			book := modelPriceBook{SchemaVersion: usageSchemaVersion, Revision: 17,
-				Prices: map[string]modelPrice{"fixture/model": {tokenRates: tokenRates{Input: 1.25}, Source: priceSourceManual}}, SyncSettings: defaultPriceSyncSettings()}
-			pref := storedDashboardPreferences{dashboardPreferences: defaultDashboardPreferences(), GroupingVersion: currentGroupingVersion}
-			pref.RequestPageSize = 23
-			priceJSON, preferenceJSON := recoveryFixtureJSON(t, book), recoveryFixtureJSON(t, pref)
-			if tc.manual {
-				now = time.Now().UTC()
-				var mode string
-				if err := db.QueryRow("PRAGMA journal_mode=WAL").Scan(&mode); err != nil || !strings.EqualFold(mode, "wal") {
-					t.Fatalf("fixture WAL setup: %q %v", mode, err)
-				}
-				recoveryFixtureExec(t, db, "PRAGMA wal_autocheckpoint=0")
+			if got := sqliteNotDatabase(tc.err); got != tc.want {
+				t.Fatalf("eligible for legacy type fallback=%v, want %v", got, tc.want)
 			}
-			recoveryFixtureExec(t, db, "PRAGMA secure_delete=ON")
-			const n = 256
-			records := make(map[int]storedUsageRecord, n)
-			recoveryFixtureTx(t, db, func(tx *sql.Tx) {
-				for i := 1; i <= n; i++ {
-					r := recoveryFixtureRecord(i, now.Add(-time.Duration(i)*time.Second))
-					records[i] = r
-					recoveryFixturePut(t, tx, r)
-				}
-				recoveryFixtureExec(t, tx, "UPDATE store_state SET next_sequence=?,prices_json=?,preferences_json=?", n+73, priceJSON, string(preferenceJSON))
-				if tc.badState {
-					recoveryFixtureExec(t, tx, "UPDATE store_state SET prices_json='{'")
-				}
-				// An entirely independent history table must still be copied.
-				recoveryFixtureExec(t, tx, "INSERT INTO route_activity(id,owner_id,start_ns,finish_ns,route,stream,outcome) VALUES('fixture-op','gone',?,?,'fixture-route',0,'ok')", now.Add(-time.Hour).UnixNano(), now.UnixNano())
-				recoveryFixtureExec(t, tx, "INSERT INTO route_activity_events VALUES('fixture-op',1,?)", recoveryFixtureJSON(t, activityEvent{Time: now, Event: "finished"}))
-			})
-			recoveryFixtureExec(t, db, "VACUUM") // remove stale cell copies before locating test-only markers
-			size := int(recoveryFixtureInt(t, db, "PRAGMA page_size"))
-			root := int(recoveryFixtureInt(t, db, "SELECT rootpage FROM sqlite_master WHERE type='index' AND name='requests_requested_at_sequence'"))
-			if tc.manual {
-				if wal, err := os.Stat(path + "-wal"); err != nil || wal.Size() <= 32 {
-					t.Fatal("manual fixture has no real committed WAL before checkpoint", err)
-				}
-				checkpointFixtureForOfflineCopy(t, db)
-			}
-			recoveryFixtureClose(t, db)
-			if tc.manual {
-				if err := requireBareRecoveryMain(path); err != nil {
-					t.Fatal("synthetic source did not fully close before introducing history damage", err)
-				}
-			}
-			source := recoveryFixtureFile(t, path)
-			if size < 512 || len(source)%size != 0 || root < 2 || root*size > len(source) {
-				t.Fatal("unexpected geometry of disposable DB")
-			}
-			// Ask SQLite for the index root; find data leaves via unique
-			// fixture text. No SQLite page-format parser in tests or recovery.
-			pages := map[int]int{}
-			for i := 1; i <= n; i++ {
-				tag := []byte(fmt.Sprintf("disposable-row-%06d:", i))
-				off := bytes.Index(source, tag)
-				if off < size || bytes.Index(source[off+len(tag):], tag) >= 0 {
-					t.Fatalf("fixture row %d did not have a unique location", i)
-				}
-				pages[i] = off / size
-			}
-			damaged := map[int]bool{}
-			if tc.index {
-				damaged[root-1] = true
-			} else {
-				for _, id := range tc.rows {
-					damaged[pages[id]] = true
-				}
-			}
-			if damaged[pages[1]] || damaged[pages[n]] || (!tc.index && len(damaged) != len(tc.rows)) {
-				t.Fatal("fixture did not isolate requested interior damage")
-			}
-			if len(tc.rows) > 1 && (damaged[pages[128]] || pages[128] == pages[1] || pages[128] == pages[n]) {
-				t.Fatal("fixture lacks good middle island")
-			}
-			f, err := os.OpenFile(path, os.O_WRONLY, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for p := range damaged {
-				if _, err = f.WriteAt(make([]byte, size), int64(p*size)); err != nil {
-					_ = f.Close()
-					t.Fatal(err)
-				}
-			}
-			if err = f.Close(); err != nil {
-				t.Fatal(err)
-			}
-			original := recoveryFixtureFile(t, path)
-			want := map[int]storedUsageRecord{}
-			for i, r := range records {
-				if !damaged[pages[i]] {
-					want[i] = r
-				}
-			}
-			if tc.index && len(want) != n || !tc.index && len(want) == n {
-				t.Fatal("fixture damage hit the wrong data")
-			}
-			var store *usageStore
-			if tc.manual {
-				path = rollbackCopyFromCheckpointedWALFixture(t, path)
-				original = recoveryFixtureFile(t, path)
-				// Converting journal mode is not the repair. The supported
-				// workflow must reach the real recovery open with an input
-				// that still fails integrity, not invent a healthy fixture.
-				if err := withRecoverySnapshot(path, func(tx *sql.Tx) error {
-					damaged, err := recoveryChecks(tx)
-					if err != nil {
-						return err
-					}
-					if !damaged {
-						return errors.New("converted fixture unexpectedly passed integrity")
-					}
-					return nil
-				}); err != nil {
-					t.Fatal(err)
-				}
-				prepareOfflineRecoveryFixture(t, path)
-				beforeConversionOpen := snapshotRecoveryFiles(t, filepath.Dir(path))
-				store, err = openUsageStore(path, 30)
-				if tc.badState {
-					if store != nil {
-						_ = store.Close()
-						t.Fatal("returned a store with unreadable critical settings after conversion")
-					}
-					if !errors.Is(err, errCriticalSQLiteState) {
-						t.Fatalf("wrong refusal for corrupted critical settings after conversion: %v", err)
-					}
-					after := snapshotRecoveryFiles(t, filepath.Dir(path))
-					delete(after, path+usageLockSuffix)
-					delete(after, path+usageOpenGateSuffix)
-					assertRecoveryFilesUnchanged(t, beforeConversionOpen, after)
-					return
-				}
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = store.Close() })
-				db = store.db
-			} else {
-				db = recoveryFixtureVerified(t, path, now)
-			}
-			recoveryFixtureParity(t, db, want)
-			var prices, preferences []byte
-			if err = db.QueryRow("SELECT prices_json,preferences_json FROM store_state").Scan(&prices, &preferences); err != nil ||
-				!bytes.Equal(prices, priceJSON) || !bytes.Equal(preferences, preferenceJSON) {
-				t.Fatalf("raw settings or price revision changed: %v", err)
-			}
-			if recoveryFixtureInt(t, db, "SELECT next_sequence FROM store_state") != n+73 || recoveryFixtureInt(t, db, "SELECT COUNT(*) FROM route_activity_events WHERE operation_id='fixture-op' AND ordinal=1") != 1 {
-				t.Fatal("failed to continue independent state/table after damage")
-			}
-			// Force a traversal of the rebuilt index, not just its schema entry.
-			if got := recoveryFixtureInt(t, db, "SELECT COUNT(*) FROM requests INDEXED BY requests_requested_at_sequence WHERE requested_at_ns>=1"); got != int64(len(want)) {
-				t.Fatal("rebuilt time index does not cover retained rows")
-			}
-			recoveryFixtureIntegrity(t, db)
-			if store != nil {
-				if err := store.Close(); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				recoveryFixtureClose(t, db)
-			}
-			originalPath := recoveryFixtureOnlyArchive(t, path, original)
-			var manifest struct {
-				Loss struct {
-					Unknown map[string]bool
-					Invalid map[string]uint64
-				}
-			}
-			if err := json.Unmarshal(recoveryFixtureFile(t, filepath.Join(filepath.Dir(originalPath), "verified.json")), &manifest); err != nil {
-				t.Fatal(err)
-			}
-			if manifest.Loss.Unknown["requests"] == tc.index || manifest.Loss.Invalid["requests"] != 0 {
-				t.Fatal("unreadable range must be reported as unknown, never an invented count (index-only damage loses no rows)")
-			}
-			recoveryFixtureNoSecondCopy(t, path, now)
 		})
 	}
 }
 
-func TestSQLiteRecoveryPreservesAllLegitimateUnsetSettings(t *testing.T) {
-	for _, tc := range []struct{ name, price, pref, pt, ut string }{
-		{"null-null", "NULL", "NULL", "null", "null"},
-		{"empty-blob-text", "X''", "''", "blob", "text"},
-		{"empty-text-blob", "''", "X''", "text", "blob"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+const recoveryFixtureRouteDuration = 750 * time.Millisecond
+
+func recoveryFixtureOperationID(sequence int) string {
+	return fmt.Sprintf("fixture-op-%06d", sequence)
+}
+
+func recoveryFixtureOperation(t *testing.T, tx *sql.Tx, record storedUsageRecord) {
+	t.Helper()
+	id := recoveryFixtureOperationID(int(record.Sequence))
+	start := record.RequestedAt
+	finish := start.Add(recoveryFixtureRouteDuration)
+	recoveryFixtureExec(t, tx, "INSERT INTO route_activity(id,owner_id,start_ns,finish_ns,route,stream,outcome) VALUES(?,'fixture-owner',?,?,?,0,'success')", id, start.UnixNano(), finish.UnixNano(), record.RouterModel)
+	recoveryFixtureExec(t, tx, "INSERT INTO route_activity_usage(operation_id,attempt,sequence) VALUES(?,1,?)", id, record.Sequence)
+	for i, event := range []activityEvent{{Time: start, Event: "started"}, {Time: finish, Event: "finished"}} {
+		recoveryFixtureExec(t, tx, "INSERT INTO route_activity_events(operation_id,ordinal,payload) VALUES(?,?,?)", id, i+1, recoveryFixtureJSON(t, event))
+	}
+}
+
+type recoveryFixtureIdentity struct {
+	info os.FileInfo
+	data []byte
+}
+
+func snapshotRecoveryFiles(t *testing.T, dir string) map[string]recoveryFixtureIdentity {
+	t.Helper()
+	out := make(map[string]recoveryFixtureIdentity)
+	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		out[path] = recoveryFixtureIdentity{recoveryFixtureStat(t, path), recoveryFixtureFile(t, path)}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+func assertRecoveryFilesUnchanged(t *testing.T, before, after map[string]recoveryFixtureIdentity) {
+	t.Helper()
+	if len(after) != len(before) {
+		t.Fatalf("closed recovery set changed size: had %d files, now %d", len(before), len(after))
+	}
+	for path, want := range before {
+		got, ok := after[path]
+		if !ok || !os.SameFile(want.info, got.info) || !bytes.Equal(want.data, got.data) {
+			t.Fatalf("recovery changed closed fixture file %s", filepath.Base(path))
+		}
+	}
+}
+
+func TestSQLiteRecoveryStrandedSidecarIsNotNewStore(t *testing.T) {
+	for _, suffix := range []string{"-wal", "-shm", "-journal", offlineRecoverySuffix, ".recovery-v1.json", ".recovery-ABCDEFGHIJKLMNOPQRST"} {
+		t.Run(suffix, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "usage.sqlite")
-			db := recoveryFixtureNew(t, path, false)
-			recoveryFixtureExec(t, db, "UPDATE store_state SET prices_json="+tc.price+",preferences_json="+tc.pref)
-			// Assert that the existing public readers accept this exact storage
-			// encoding before comparing it with the recovered representation.
-			before := &usageStore{db: db}
-			book, err := before.QueryPriceBook()
-			if err != nil {
-				t.Fatal(err)
+			b := []byte("unclaimed disposable sibling")
+			recoveryFixtureWriteNew(t, path+suffix, b)
+			db, err := openUsageStore(path, 30)
+			if db != nil {
+				db.Close()
+				t.Fatal("created database against unknown sibling")
 			}
-			pref, err := before.QueryPreferences()
-			if err != nil {
-				t.Fatal(err)
+			if err == nil {
+				t.Fatal("accepted unclaimed SQLite sibling")
 			}
-			recoveryFixtureClose(t, db)
-			db = recoveryFixtureVerified(t, path, recoveryFixtureNow)
-			var pt, ut string
-			var pl, ul int
-			if err = db.QueryRow("SELECT typeof(prices_json),typeof(preferences_json),coalesce(length(prices_json),0),coalesce(length(preferences_json),0) FROM store_state").Scan(&pt, &ut, &pl, &ul); err != nil {
-				t.Fatal(err)
+			if _, err = os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("primary unexpectedly exists: %v", err)
 			}
-			if pt != tc.pt || ut != tc.ut || pl != 0 || ul != 0 {
-				t.Fatal("unset storage class or bytes changed")
-			}
-			after := &usageStore{db: db}
-			newBook, err := after.QueryPriceBook()
-			if err != nil || !reflect.DeepEqual(newBook, book) {
-				t.Fatalf("price-reader parity: %v", err)
-			}
-			newPrefs, err := after.QueryPreferences()
-			if err != nil || !reflect.DeepEqual(newPrefs, pref) {
-				t.Fatalf("preference-reader parity: %v", err)
-			}
-			recoveryFixtureClose(t, db)
-			if len(recoveryFixtureArchives(t, path)) != 0 {
-				t.Fatal("legitimate unset setting misclassified as damage")
+			if !bytes.Equal(recoveryFixtureFile(t, path+suffix), b) {
+				t.Fatal("modified unknown sibling")
 			}
 		})
 	}
 }
-func TestSQLiteRecoveryWellFormedAggregateDrift(t *testing.T) {
+func TestSQLiteVerifiedOpenDoesNotRetireSharedLiveDelayedOwner(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage.sqlite")
-	db := recoveryFixtureNew(t, path, true)
-	r := recoveryFixtureRecord(4, recoveryFixtureNow)
-	recoveryFixtureTx(t, db, func(tx *sql.Tx) {
-		recoveryFixturePut(t, tx, r)
-		recoveryFixtureExec(t, tx, "UPDATE store_state SET next_sequence=4")
-		var b []byte
-		var a minuteAggregate
-		if err := tx.QueryRow("SELECT payload FROM minute_aggregates").Scan(&b); err != nil {
-			t.Fatal(err)
-		}
-		if err := json.Unmarshal(b, &a); err != nil {
-			t.Fatal(err)
-		}
-		a.TotalTokens += 42
-		recoveryFixtureExec(t, tx, "UPDATE minute_aggregates SET payload=?", recoveryFixtureJSON(t, a))
-	})
-	recoveryFixtureIntegrity(t, db)
-	recoveryFixtureClose(t, db)
-	orig := recoveryFixtureFile(t, path)
-	db = recoveryFixtureVerified(t, path, recoveryFixtureNow)
-	recoveryFixtureParity(t, db, map[int]storedUsageRecord{4: r})
-	recoveryFixtureClose(t, db)
-	recoveryFixtureOnlyArchive(t, path, orig)
-}
-func TestSQLiteRecoveryReadContentionDoesNotStartRepair(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "usage.sqlite")
-	db := recoveryFixtureNew(t, path, true)
-	recoveryFixtureClose(t, db)
-	orig := sha256.Sum256(recoveryFixtureFile(t, path))
-	identity := recoveryFixtureStat(t, path)
-	held, err := sql.Open("sqlite3", sqliteDSN(path, "DELETE")+"&mode=rw")
+	store, err := openUsageStore(path, 30)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer recoveryFixtureClose(t, held)
-	held.SetMaxOpenConns(1)
-	recoveryFixtureExec(t, held, "BEGIN EXCLUSIVE")
-	defer func() { _, _ = held.Exec("ROLLBACK") }()
-	entered := false
-	db, err = openVerifiedUsageDatabase(path, recoveryFixtureNow, func(p string) error { entered = true; return fmt.Errorf("unexpected phase %s", p) })
-	if db != nil {
-		recoveryFixtureClose(t, db)
-		t.Fatal("served store under incompatible DB lock")
+	defer store.Close()
+	now := time.Now().UTC()
+	activity, err := store.beginActivity("active-local", "safe route", false, now)
+	if err != nil {
+		t.Fatal(err)
 	}
-	var se sqlite3.Error
-	if !errors.As(err, &se) || (se.Code != sqlite3.ErrBusy && se.Code != sqlite3.ErrLocked) || entered {
-		t.Fatalf("contention must remain a typed operational failure, got %v", err)
+	defer activity.finish("fixture-complete", now)
+	recoveryFixtureExec(t, store.db, "UPDATE route_activity_owners SET heartbeat_ns=? WHERE id=?", now.Add(-time.Hour).UnixNano(), activity.owner.id)
+	other, err := openUsageStore(path, 30)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !os.SameFile(identity, recoveryFixtureStat(t, path)) || sha256.Sum256(recoveryFixtureFile(t, path)) != orig || len(recoveryFixtureArchives(t, path)) != 0 {
-		t.Fatal("read contention changed or quarantined the source")
+	defer other.Close()
+	page, err := other.listActivity(true, 0, 5, now.Add(activityLease+time.Second))
+	if err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].ID != "active-local" {
+		t.Fatalf("shared healthy generation lost its genuinely admitted delayed owner: %#v, %v", page, err)
+	}
+}
+func TestSQLiteRecoveryRefusesUnknownIndexSemantics(t *testing.T) {
+	for _, tc := range []struct{ name, index, definition string }{
+		{"wrong-table", "route_activity_usage_sequence", "CREATE INDEX route_activity_usage_sequence ON requests(sequence)"},
+		{"unexpected-partial", "route_activity_usage_sequence", "CREATE INDEX route_activity_usage_sequence ON route_activity_usage(sequence) WHERE sequence>0"},
+		{"unique", "route_activity_usage_sequence", "CREATE UNIQUE INDEX route_activity_usage_sequence ON route_activity_usage(sequence)"},
+		{"order", "route_activity_usage_sequence", "CREATE INDEX route_activity_usage_sequence ON route_activity_usage(sequence DESC)"},
+		{"collation", "route_activity_usage_sequence", "CREATE INDEX route_activity_usage_sequence ON route_activity_usage(sequence COLLATE NOCASE)"},
+		{"wrong-live-predicate", "route_activity_live", "CREATE INDEX route_activity_live ON route_activity(owner_id) WHERE finish_ns IS NOT NULL"},
+		{"extra-unique", "", "CREATE UNIQUE INDEX extra_request_constraint ON requests(requested_at_ns)"},
+		{"extra-partial", "", "CREATE INDEX extra_request_filter ON requests(requested_at_ns) WHERE sequence>0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "usage.sqlite")
+			db := recoveryFixtureNew(t, path, true)
+			r := recoveryFixtureRecord(4, recoveryFixtureNow)
+			recoveryFixtureTx(t, db, func(tx *sql.Tx) {
+				recoveryFixturePut(t, tx, r)
+				recoveryFixtureExec(t, tx, "UPDATE store_state SET next_sequence=4")
+			})
+			if tc.index != "" {
+				recoveryFixtureExec(t, db, "DROP INDEX "+tc.index)
+			}
+			recoveryFixtureExec(t, db, tc.definition)
+			recoveryFixtureIntegrity(t, db) // an unsupported definition can be structurally healthy
+			recoveryFixtureClose(t, db)
+			saved := snapshotRecoveryFiles(t, filepath.Dir(path))
+			db, err := openVerifiedUsage(path, "fixture")
+			if db != nil {
+				recoveryFixtureClose(t, db)
+				t.Fatal("opened a store with unsupported index semantics")
+			}
+			if !errors.Is(err, errCriticalSQLiteState) {
+				t.Fatalf("unsupported readable index did not block before staging: %v", err)
+			}
+			assertRecoveryFilesUnchanged(t, saved, snapshotRecoveryFiles(t, filepath.Dir(path)))
+
+		})
+	}
+}
+
+func TestSQLiteRecoveryRejectsUnexpectedSatisfiedStateCascade(t *testing.T) {
+	for _, policy := range []int{0, recoveryPolicyVersion} {
+		name := "current"
+		if policy == 0 {
+			name = "first-upgrade"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, "usage.sqlite")
+			db := recoveryFixtureNew(t, path, true)
+			recoveryFixtureTx(t, db, func(tx *sql.Tx) {
+				r := recoveryFixtureRecord(4, recoveryFixtureNow.Add(-31*24*time.Hour))
+				recoveryFixturePut(t, tx, r)
+				recoveryFixtureExec(t, tx, "UPDATE store_state SET next_sequence=4,retention_policy_version=?,prices_json=?", policy,
+					releasedUsageFixturePrices)
+				recoveryFixtureExec(t, tx, `ALTER TABLE store_state RENAME TO old_store_state;
+CREATE TABLE store_state (
+ id INTEGER PRIMARY KEY CHECK (id=1), storage_schema_version INTEGER NOT NULL,
+ next_sequence INTEGER NOT NULL REFERENCES requests(sequence) ON DELETE CASCADE,
+ last_prune_day TEXT, prices_json BLOB, preferences_json BLOB, retention_policy_version INTEGER NOT NULL
+);
+INSERT INTO store_state SELECT * FROM old_store_state;
+DROP TABLE old_store_state;`)
+			})
+			recoveryFixtureIntegrity(t, db) // the dangerous reference is currently satisfied
+			recoveryFixtureClose(t, db)
+			saved := snapshotRecoveryFiles(t, root)
+			db, err := openVerifiedUsage(path, "fixture")
+			if db != nil {
+				recoveryFixtureClose(t, db)
+				t.Fatal("opened a store whose next prune can delete the price book")
+			}
+			if !errors.Is(err, errCriticalSQLiteState) {
+				t.Fatalf("foreign key did not block before staging/pruning: %v", err)
+			}
+			assertRecoveryFilesUnchanged(t, saved, snapshotRecoveryFiles(t, root))
+		})
+	}
+}
+
+func TestSQLiteRecoveryLegacyMigrationRejectsUnownedSidecars(t *testing.T) {
+	for _, tc := range []struct {
+		name, suffix string
+		interrupted  bool
+	}{
+		{"fresh-wal", "-wal", false}, {"fresh-shm", "-shm", false}, {"interrupted-wal", "-wal", true}, {"interrupted-shm", "-shm", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, "usage.sqlite")
+			writeLegacyUsageDatabase(t, path)
+			if tc.interrupted {
+				temporary, backup, markerPath := path+".sqlite-v1.migrating", path+".bbolt-v1.bak", path+".migration-v1.json"
+				marker := legacyMigrationMarker{Version: 1, Phase: "copying"}
+				if err := setMigrationSourceFingerprint(path, &marker); err != nil {
+					t.Fatal(err)
+				}
+				stats, err := importLegacyBbolt(path, temporary)
+				if err != nil {
+					t.Fatal(err)
+				}
+				marker.applyStats(stats)
+				marker.Phase = "ready"
+				if err = writeMigrationMarker(markerPath, marker); err != nil {
+					t.Fatal(err)
+				}
+				if err = os.Rename(path, backup); err != nil {
+					t.Fatal(err)
+				}
+			}
+			recoveryFixtureWriteNew(t, path+tc.suffix, []byte("disposable sidecar not owned by the bbolt migration"))
+			saved := snapshotRecoveryFiles(t, root)
+			err := migrateLegacyBbolt(path)
+			if err == nil {
+				t.Fatal("installed beside an unrelated sidecar")
+			}
+			if !errors.Is(err, errRecoveryIdentity) {
+				t.Fatalf("not blocked before any rename: %v", err)
+			}
+			assertRecoveryFilesUnchanged(t, saved, snapshotRecoveryFiles(t, root))
+		})
+	}
+}
+func TestSQLiteRecoveryRefusesUnsupportedTableConstraints(t *testing.T) {
+	for _, fixture := range []struct{ name, requests string }{
+		{"extra-check", "sequence INTEGER PRIMARY KEY, requested_at_ns INTEGER NOT NULL, payload BLOB NOT NULL, CHECK(sequence<10)"},
+		{"extra-column-check", "sequence INTEGER PRIMARY KEY CHECK(sequence<10), requested_at_ns INTEGER NOT NULL, payload BLOB NOT NULL"},
+		{"unexpected-default", "sequence INTEGER PRIMARY KEY, requested_at_ns INTEGER NOT NULL DEFAULT 10, payload BLOB NOT NULL"},
+		{"unexpected-nullability", "sequence INTEGER PRIMARY KEY, requested_at_ns INTEGER NOT NULL, payload BLOB"},
+		{"column-order", "requested_at_ns INTEGER NOT NULL, sequence INTEGER PRIMARY KEY, payload BLOB NOT NULL"},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			root := t.TempDir()
+			path := filepath.Join(root, "usage.sqlite")
+			db, err := sql.Open("sqlite3", sqliteDSN(path, "DELETE"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			recoveryFixtureExec(t, db, "CREATE TABLE store_state("+releasedStateColumns+")")
+			recoveryFixtureExec(t, db, "CREATE TABLE requests("+fixture.requests+")")
+			r := recoveryFixtureRecord(4, recoveryFixtureNow)
+			recoveryFixtureExec(t, db, "INSERT INTO requests(sequence,requested_at_ns,payload) VALUES(?,?,?)", r.Sequence, r.RequestedAt.UnixNano(), recoveryFixtureJSON(t, r))
+			recoveryFixtureExec(t, db, "INSERT INTO store_state(id,storage_schema_version,next_sequence) VALUES(1,1,4)")
+			recoveryFixtureIntegrity(t, db) // all current rows satisfy the unsupported definition
+			recoveryFixtureClose(t, db)
+			before := snapshotRecoveryFiles(t, root)
+			db, err = openVerifiedUsage(path, "fixture")
+			if err == nil {
+				t.Fatal("accepted unsupported table semantics")
+			}
+			if !errors.Is(err, errCriticalSQLiteState) {
+				t.Fatalf("unknown schema did not block before upgrade: %v", err)
+			}
+			assertRecoveryFilesUnchanged(t, before, snapshotRecoveryFiles(t, root))
+		})
 	}
 }

@@ -45,7 +45,7 @@ func TestSQLiteWindowsLockCreationIsPrivateInPermissiveParent(t *testing.T) {
 		t.Fatal("expected a directory with an inheritable Everyone grant")
 	}
 	path := filepath.Join(dir, "usage.db")
-	handle, err := acquireUsageFileLock(path, true, false)
+	handle, err := acquireUsageFileLock(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +55,7 @@ func TestSQLiteWindowsLockCreationIsPrivateInPermissiveParent(t *testing.T) {
 	if err := handle.Close(); err != nil {
 		t.Fatal(err)
 	}
-	again, err := acquireUsageFileLock(path, false, false)
+	again, err := acquireUsageFileLock(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +156,7 @@ func TestSQLiteWindowsCanonicalUsagePathPreservesActualSpelling(t *testing.T) {
 func TestSQLiteWindowsMissingPrimaryCanonicalizesDurableArtifactSpelling(t *testing.T) {
 	parent := t.TempDir()
 	gateName := filepath.Join(parent, "UsageGateSpelling.db")
-	gate, err := acquireUsageOpenGateWithTimeout(gateName, 0, nil)
+	gate, err := acquireUsageFileLock(gateName)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +164,7 @@ func TestSQLiteWindowsMissingPrimaryCanonicalizesDurableArtifactSpelling(t *test
 		t.Fatal(err)
 	}
 	variant := filepath.Join(parent, "usagegatespelling.DB")
-	if _, err := os.Stat(variant + usageOpenGateSuffix); errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(variant + usageLockSuffix); errors.Is(err, os.ErrNotExist) {
 		t.Skip("fixture volume has case-sensitive lookup")
 	}
 	want := filepath.Base(gateName)

@@ -4,6 +4,8 @@ import "strings"
 
 // The SQLite v1 layout shipped in all supported releases. The policy column is additive; the early activity-upgrade layout is explicitly
 // recognized without the singleton CHECK or a next_sequence default.
+const retentionScheduleTable = "usage_retention_schedule"
+const retentionScheduleColumns = "id INTEGER PRIMARY KEY CHECK(id=1), completed_utc_day TEXT NOT NULL"
 const releasedStateColumns = "id INTEGER PRIMARY KEY CHECK(id=1), storage_schema_version INTEGER NOT NULL, next_sequence INTEGER NOT NULL DEFAULT 0, last_prune_day TEXT, prices_json BLOB, preferences_json BLOB"
 const oldActivityStateColumns = "id INTEGER PRIMARY KEY, storage_schema_version INTEGER NOT NULL, next_sequence INTEGER NOT NULL, last_prune_day TEXT, prices_json BLOB, preferences_json BLOB"
 const recoveryPolicyColumnDDL = ", retention_policy_version INTEGER NOT NULL DEFAULT 0"

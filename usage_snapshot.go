@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -24,6 +25,7 @@ var (
 )
 
 type snapshotCopyOptions struct {
+	cold       bool
 	attempt    int
 	generation string
 	pageLimit  int
@@ -45,7 +47,10 @@ func newSnapshotObservation(id string, deadline time.Time) *snapshotObservation 
 
 func (o *snapshotObservation) emit(outcome string, err error) {
 	version, _, build := sqlite3.Version()
-	expected := "unix"
+	expected, journal := "unix", "wal"
+	if o.cold {
+		expected, journal = "default", "wal_or_delete"
+	}
 	if runtime.GOOS == "windows" {
 		expected = "win32"
 	}
@@ -57,7 +62,7 @@ func (o *snapshotObservation) emit(outcome string, err error) {
 		"operation_id": o.id, "store_generation": generation, "attempt": max(1, o.attempt), "completed_batches": o.batches, "busy_retries": o.busyRetries, "deadline_exceeded": errors.Is(err, context.DeadlineExceeded), "phase": "snapshot", "outcome": outcome,
 		"platform": runtime.GOOS + "/" + runtime.GOARCH, "sqlite_version": version, "sqlite_build": build,
 		"deadline": o.deadline.UTC(), "elapsed_ms": time.Since(o.started).Milliseconds(), "peer_count": o.peers,
-		"expected_vfs": expected, "observed_vfs": o.vfs, "expected_journal_mode": "wal", "observed_journal_mode": o.journal,
+		"expected_vfs": expected, "observed_vfs": o.vfs, "expected_journal_mode": journal, "observed_journal_mode": o.journal,
 		"compatibility_decision": o.decision, "cleanup": o.cleanup,
 	}
 	level := "info"
@@ -186,19 +191,24 @@ func (opts snapshotCopyOptions) capture(ctx context.Context, source, dir, operat
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	image, err := residentLegacyImage()
-	observation.peers = image.peers
-	if err != nil {
-		return "", err
-	}
-	if err = image.verify(); err != nil {
-		return "", err
+	var image legacyImage
+	if opts.cold {
+		observation.peers = 0
+	} else {
+		image, err = residentLegacyImage()
+		observation.peers = image.peers
+		if err != nil {
+			return "", err
+		}
+		if err = image.verify(); err != nil {
+			return "", err
+		}
 	}
 	if err = privateRecoveryDir(dir); err != nil {
 		return "", err
 	}
-	if err = checkRecoveryDirectoryContents(dir, map[string]bool{}); err != nil {
-		return "", err
+	if entries, e := os.ReadDir(dir); e != nil || len(entries) != 0 {
+		return "", errors.Join(errRecoveryIdentity, e)
 	}
 	if !filepath.IsAbs(source) || !filepath.IsAbs(dir) {
 		return "", errUsageOwnerIdentity
@@ -213,7 +223,7 @@ func (opts snapshotCopyOptions) capture(ctx context.Context, source, dir, operat
 	if err = rejectSQLiteMigrationArtifacts(source); err != nil {
 		return "", err
 	}
-	if err = absentRecoveryFile(recoveryMarkerName(source)); err != nil {
+	if err = rejectOfflineArtifacts(source); err != nil {
 		return "", err
 	}
 	target := filepath.Join(dir, "snapshot.db")
@@ -228,7 +238,12 @@ func (opts snapshotCopyOptions) capture(ctx context.Context, source, dir, operat
 	if err = verifyRecoveryPrivateAccess(target, false); err != nil {
 		return "", err
 	}
-	if err = image.backup(ctx, source, target, observation); err != nil {
+	if opts.cold {
+		err = backupSQLite(ctx, source, target, observation)
+	} else {
+		err = image.backup(ctx, source, target, observation)
+	}
+	if err != nil {
 		return "", fmt.Errorf("legacy SQLite backup: %w", err)
 	}
 	for path, before := range map[string]os.FileInfo{source: input, target: output} {
@@ -285,4 +300,96 @@ func (o *snapshotObservation) stepLegacyBackup(ctx context.Context, step func() 
 			o.afterBatch()
 		}
 	}
+}
+
+func backupSQLite(ctx context.Context, source, target string, o *snapshotObservation) error {
+	return withSnapshotConnection(ctx, source, "ro", func(src *sql.Conn) (err error) {
+		if _, err = src.ExecContext(ctx, "BEGIN"); err != nil {
+			return err
+		}
+		defer func() { _, e := src.ExecContext(context.Background(), "ROLLBACK"); err = snapshotCleanup(err, e) }()
+		o.vfs = "default"
+		if runtime.GOOS == "windows" {
+			o.vfs = "win32"
+		}
+		var high int64
+		if err = src.QueryRowContext(ctx, "SELECT next_sequence FROM store_state WHERE id=1").Scan(&high); err != nil {
+			return err
+		}
+		var mode string
+		if err = src.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode); err != nil {
+			return err
+		}
+		o.journal = mode
+		if mode != "wal" && !(o.cold && mode == "delete") {
+			return errLegacyJournal
+		}
+		o.decision = "accepted"
+		return withSnapshotConnection(ctx, target, "rw", func(dst *sql.Conn) error {
+			if o.pageLimit > 0 {
+				if _, err := dst.ExecContext(ctx, fmt.Sprintf("PRAGMA max_page_count=%d", o.pageLimit)); err != nil {
+					return err
+				}
+			}
+			return src.Raw(func(s any) error {
+				return dst.Raw(func(d any) (err error) {
+					copy, err := d.(*sqlite3.SQLiteConn).Backup("main", s.(*sqlite3.SQLiteConn), "main")
+					if err != nil {
+						return err
+					}
+					var stepCode int
+					defer func() {
+						finishErr, finishCode := sqliteBackupResult(copy.Finish())
+						if !repeatedBackupFailure(stepCode, finishCode) {
+							err = snapshotCleanup(err, finishErr)
+						}
+					}()
+					return o.stepLegacyBackup(ctx, func() (bool, error) {
+						before := copy.Remaining()
+						done, err := copy.Step(128)
+						err, stepCode = sqliteBackupResult(err)
+						if !done && err == nil && copy.Remaining() == before {
+							// The driver reports both BUSY and LOCKED as unfinished without an error.
+							return false, errUsageOwnerBusy
+						}
+						return done, err
+					})
+				})
+			})
+		})
+	})
+}
+
+func withSnapshotConnection(ctx context.Context, path, mode string, fn func(*sql.Conn) error) (err error) {
+	uri := sqliteFileURL(path)
+	uri.RawQuery = "mode=" + mode + "&_busy_timeout=100"
+	if runtime.GOOS == "windows" {
+		uri.RawQuery += "&vfs=win32"
+	}
+	db, err := sql.Open("sqlite3", uri.String())
+	if err != nil {
+		return err
+	}
+	db.SetMaxOpenConns(1)
+	defer func() { err = snapshotCleanup(err, db.Close()) }()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { err = snapshotCleanup(err, conn.Close()) }()
+	return fn(conn)
+}
+
+// go-sqlite3 v1.14.50 puts the full backup return value in Code alone.
+func sqliteBackupResult(err error) (error, int) {
+	var e sqlite3.Error
+	if !errors.As(err, &e) {
+		return err, 0
+	}
+	code := int(e.Code)
+	if e.ExtendedCode != 0 {
+		code = int(e.ExtendedCode)
+	}
+	e.Code, e.ExtendedCode = sqlite3.ErrNo(code&255), sqlite3.ErrNoExtended(code)
+	return e, code
 }

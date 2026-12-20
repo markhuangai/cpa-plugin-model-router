@@ -80,7 +80,15 @@ func handleModelRouterManagement(plugin *modelRouterPlugin, request pluginapi.Ma
 	path := strings.TrimRight(strings.TrimSpace(request.Path), "/")
 	if plugin != nil && path != modelRouterDashboardPath && path != modelRouterManagementPath+"/catalog" {
 		if plugin.upgrade != nil || plugin.quiesced.Load() || plugin.store != nil && !plugin.store.admit() {
-			return modelRouterJSONResponse(http.StatusLocked, map[string]string{"error": "migration_locked", "message": "Tracking and editing are paused. Requests are still routing."})
+			message := "Tracking and editing are paused. Requests are still routing."
+			if u := plugin.upgrade; u != nil {
+				u.mu.Lock()
+				if u.failure != nil {
+					message += " Migration failed. Check model_router.storage.migration for operation " + u.id + ", fix the cause and reload with the same data_path."
+				}
+				u.mu.Unlock()
+			}
+			return modelRouterJSONResponse(http.StatusLocked, map[string]string{"error": "migration_locked", "message": message})
 		}
 		if plugin.store != nil {
 			defer plugin.store.admissions.RUnlock()

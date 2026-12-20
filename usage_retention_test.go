@@ -460,7 +460,10 @@ func TestSQLiteRetentionIndependentBoundaryWritesResetAndNewerPrune(t *testing.T
 				t.Fatal(err)
 			}
 			sbatches := 0
-			p := &retentionPass{db: s.db, now: now, cutoff: cut, afterBoundaryBatch: func() error {
+			p := &retentionPass{db: s.db, now: now, cutoff: cut, afterCommit: func(phase string) error {
+				if phase != "activity" {
+					return nil
+				}
 				sbatches++
 				if sbatches != 1 {
 					return nil
@@ -483,8 +486,8 @@ func TestSQLiteRetentionIndependentBoundaryWritesResetAndNewerPrune(t *testing.T
 			if err := p.run(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			if sbatches < 2 {
-				t.Fatal("snapshot interleaving not exercised")
+			if sbatches != 1 {
+				t.Fatal("writer interleaving not exercised")
 			}
 			if retentionInt(t, s.db, "SELECT count(*) FROM requests") != tc.requests ||
 				retentionInt(t, s.db, "SELECT count(*) FROM minute_aggregates") != tc.groups ||
@@ -549,16 +552,15 @@ func TestSQLiteRetentionForeignStalledOwnerAndPendingLinks(t *testing.T) {
 	}
 }
 
-func TestSQLiteRetentionPartialMinuteDivergenceIsNotSilentlyInstalled(t *testing.T) {
+func TestSQLiteRetentionRebuildsDivergentPartialMinute(t *testing.T) {
 	s, now := newRetentionFixture(t)
 	cut := usageRetentionCutoff(now)
 	insertRetentionRecord(t, s, storedUsageRecord{RequestedAt: cut, TotalTokens: 3}, now)
 	execRetention(t, s.db, `UPDATE store_state SET last_prune_day='2000-01-01'`)
 	execRetention(t, s.db, `UPDATE minute_aggregates SET payload=json_set(payload,'$.total_tokens',999)`)
 	err := pruneUsageRetention(t.Context(), s.db, now, "invalid-partial-minute")
-	if !retentionCorrupt(err) || retentionInt(t, s.db, `SELECT last_prune_day='2000-01-01' FROM store_state`) != 1 ||
-		retentionInt(t, s.db, `SELECT json_extract(payload,'$.total_tokens') FROM minute_aggregates`) != 999 {
-		t.Fatalf("expected verified reopen rather than live repair: %v", err)
+	if err != nil || retentionInt(t, s.db, `SELECT last_prune_day='2000-01-01' FROM store_state`) != 0 || retentionInt(t, s.db, `SELECT json_extract(payload,'$.total_tokens') FROM minute_aggregates`) != 3 {
+		t.Fatalf("partial minute was not rebuilt: %v", err)
 	}
 }
 
@@ -609,7 +611,7 @@ func TestSQLitePruneSQLFailureDoesNotAdvanceDayOrReplayCorruption(t *testing.T) 
 	// neither retry it silently nor start recovery.
 	execRetention(t, s.db, `CREATE TRIGGER synthetic_busy_message BEFORE DELETE ON requests BEGIN SELECT RAISE(ABORT,'busy'); END`)
 	err := pruneUsageRetention(context.Background(), s.db, now, "synthetic")
-	if err == nil || retentionTransient(err) || retentionCorrupt(err) {
+	if err == nil || retentionTransient(err) || isSQLiteCorruption(err) {
 		t.Fatalf("incorrectly classified operational failure: %v", err)
 	}
 	if retentionInt(t, s.db, `SELECT last_prune_day='2000-01-01' FROM store_state`) != 1 || retentionInt(t, s.db, `SELECT count(*) FROM requests`) != 1 || retentionInt(t, s.db, `SELECT json_extract(payload,'$.requests') FROM minute_aggregates`) != 1 {
@@ -618,8 +620,8 @@ func TestSQLitePruneSQLFailureDoesNotAdvanceDayOrReplayCorruption(t *testing.T) 
 	execRetention(t, s.db, `DROP TRIGGER synthetic_busy_message`)
 	execRetention(t, s.db, `UPDATE minute_aggregates SET payload='{}'`)
 	err = pruneUsageRetention(context.Background(), s.db, now, "synthetic")
-	if !retentionCorrupt(err) || retentionInt(t, s.db, `SELECT count(*) FROM requests`) != 1 || retentionInt(t, s.db, `SELECT last_prune_day='2000-01-01' FROM store_state`) != 1 {
-		t.Fatalf("corrupt aggregate did not stop the live pass: %v", err)
+	if err != nil || retentionInt(t, s.db, `SELECT count(*) FROM requests`) != 0 || retentionInt(t, s.db, `SELECT count(*) FROM minute_aggregates`) != 0 {
+		t.Fatalf("expired detail or aggregate survived: %v", err)
 	}
 }
 

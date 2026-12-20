@@ -82,7 +82,7 @@ func (store *usageStore) Reconfigure(path string, _ int) error {
 	next, err := acquireUsageHandle(canonical)
 	if err != nil {
 		var safe *storageOpenFailure
-		if errors.As(err, &safe) {
+		if errors.As(err, &safe) || needsLegacyImport(err) {
 			return err
 		}
 		return newStorageOpenFailure(diagnosticOperationID(), "reuse_existing_pool", err)
@@ -101,42 +101,6 @@ func (store *usageStore) Reconfigure(path string, _ int) error {
 		logModelRouterEvent("", "error", "model_router.storage.close", fields)
 	}
 	return nil
-}
-
-func prepareUsageDatabase(path string) (usageDatabaseKindValue, error) {
-	markerPath := path + ".migration-v1.json"
-	if _, err := os.Stat(markerPath); err == nil {
-		if err := migrateLegacyBbolt(path); err != nil {
-			return usageDatabaseUnknown, fmt.Errorf("recover legacy usage migration: %w", err)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return usageDatabaseUnknown, fmt.Errorf("inspect usage migration marker: %w", err)
-	}
-	temporaryPath := path + ".sqlite-v1.migrating"
-	if temporaryKind, err := usageDatabaseKind(temporaryPath); err != nil {
-		return usageDatabaseUnknown, err
-	} else if temporaryKind != usageDatabaseMissing {
-		return usageDatabaseUnknown, fmt.Errorf("usage database has an abandoned migration temporary file %q", temporaryPath)
-	}
-	kind, err := usageDatabaseKind(path)
-	if err != nil {
-		return usageDatabaseUnknown, err
-	}
-	if kind == usageDatabaseLegacyBbolt {
-		if err := migrateLegacyBbolt(path); err != nil {
-			return usageDatabaseUnknown, fmt.Errorf("migrate legacy usage database: %w", err)
-		}
-	} else if kind == usageDatabaseUnknown {
-		return usageDatabaseUnknown, fmt.Errorf("usage database %q is neither SQLite nor a supported legacy bbolt database", path)
-	} else if kind == usageDatabaseMissing {
-		backupPath := path + ".bbolt-v1.bak"
-		if backupKind, err := usageDatabaseKind(backupPath); err != nil {
-			return usageDatabaseUnknown, err
-		} else if backupKind != usageDatabaseMissing {
-			return usageDatabaseUnknown, fmt.Errorf("usage database primary file is missing while legacy backup %q remains", backupPath)
-		}
-	}
-	return usageDatabaseKind(path)
 }
 
 func sqliteDSN(path, journalMode string) string {
@@ -303,13 +267,13 @@ func (store *usageStore) recordUsageWithClock(record storedUsageRecord, operatio
 			// Preserve the existing delayed, old-path delivery. Never create, repair
 			// or advance retention when opening only to deliver a late callback.
 			var err error
-			var guard *usageFileLock
-			database, guard, err = openExistingUsageForDelivery(g.path, g.file)
+			var release func() error
+			database, release, err = deliveryPool(g.path, g.file)
 			if err != nil {
 				g.noteError(err)
 				return err
 			}
-			defer func() { resultErr = errors.Join(resultErr, closeUsageWithGuard(database, guard)) }()
+			defer func() { resultErr = errors.Join(resultErr, release()) }()
 		}
 	}
 	err := func() error {
@@ -396,20 +360,12 @@ func minuteAggregateFor(record storedUsageRecord) ([]byte, minuteAggregate, erro
 }
 
 func updateMinuteAggregateSQLite(transaction *sql.Tx, record storedUsageRecord) error {
-	return addMinuteAggregate(transaction, record, false)
-}
-
-func addMinuteAggregate(transaction minuteAggregateSQL, record storedUsageRecord, scratch bool) error {
 	key, aggregate, err := minuteAggregateFor(record)
 	if err != nil {
 		return err
 	}
 	read := `SELECT payload FROM minute_aggregates WHERE key = ?`
 	write := `INSERT INTO minute_aggregates(key, minute_ns, payload) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET payload = excluded.payload`
-	if scratch {
-		read = `SELECT payload FROM temp.prune_minute WHERE key = ?`
-		write = `INSERT INTO temp.prune_minute(key, minute_ns, payload) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET payload = excluded.payload`
-	}
 	var raw []byte
 	err = transaction.QueryRow(read, key).Scan(&raw)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {

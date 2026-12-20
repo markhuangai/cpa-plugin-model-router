@@ -95,13 +95,12 @@ func ambiguousWindowsUsageBasename(base string) bool {
 // An existing final-component symlink or multiply linked file would let a
 // second spelling protect one database with a different lock. Keep directories
 // canonical and reject such files, including an aliased lockfile.
-func usageFileIdentity(path string) (os.FileInfo, error) { return probeUsageFile(path, false) }
-func probeUsageFile(path string, managedRecovery bool) (os.FileInfo, error) {
+func usageFileIdentity(path string) (os.FileInfo, error) {
 	info, links, err := probeUsageFileMetadata(path)
 	if err != nil {
 		return nil, err
 	}
-	if links != 1 && !(managedRecovery && links == 2 && isManagedRecoveryAlias(path, info)) {
+	if links != 1 {
 		return nil, errUsageOwnerIdentity
 	}
 	return info, nil
@@ -124,7 +123,7 @@ func acquireUsageHandle(path string) (*usageDatabaseHandle, error) {
 						"outcome": "waiting", "attempt": 1, "elapsed_ms": time.Since(start).Milliseconds(),
 					})
 				}
-				timer := time.NewTimer(time.Until(start.Add(usageOpenGateTimeout)))
+				timer := time.NewTimer(time.Until(start.Add(5 * time.Second)))
 				select {
 				case <-wait:
 					timer.Stop()
@@ -153,6 +152,7 @@ func acquireUsageHandle(path string) (*usageDatabaseHandle, error) {
 			var alreadySafe *storageOpenFailure
 			var reported *reportedStorageOpen
 			switch {
+			case needsLegacyImport(err):
 			case !errors.Is(err, errUsageOwnerClose) && errors.As(err, &moved):
 			case errors.As(err, &alreadySafe):
 			case errors.As(err, &reported):
@@ -183,33 +183,23 @@ func acquireUsageHandle(path string) (*usageDatabaseHandle, error) {
 	}
 }
 func (h *usageDatabaseHandle) open() (resultErr error) {
-	// Serialize EX-to-SH conversion across independently loaded libraries.
-	// The turnstile is held only for verified open, never while serving.
-	start := time.Now()
-	gate, err := acquireUsageOpenGateWithWait(h.path, func() {
-		logModelRouterEvent("", "info", "model_router.storage.open", map[string]any{
-			"operation_id": h.id, "store_generation": h.id, "phase": "open_gate", "durable_phase": "not_inspected",
-			"outcome": "waiting", "attempt": 1, "elapsed_ms": time.Since(start).Milliseconds(),
-		})
-	})
-	if err != nil {
-		return newStorageOpenFailure(h.id, "open_gate", err, time.Since(start))
-	}
 	defer func() {
-		// Finish a failed open while the turnstile still excludes a new
-		// repair. A failed SQLite close retains the lifetime guard fail-closed.
 		if resultErr != nil && !errors.Is(resultErr, errUsageOwnerClose) {
 			resultErr = errors.Join(resultErr, h.close())
 		}
-		if gate != nil {
-			if e := gate.Close(); e != nil {
-				if resultErr == nil {
-					e = errors.Join(e, h.close())
-				}
-				resultErr = errors.Join(resultErr, errUsageOwnerClose, e)
-			}
-		}
 	}()
+	if info, e := usageFileIdentity(h.path); e == nil {
+		if path := h.existingPhysicalHandle(info); path != "" {
+			return &usageCanonicalPathChanged{path: path}
+		}
+	} else if !errors.Is(e, os.ErrNotExist) {
+		return e
+	}
+	var err error
+	h.guard, err = acquireUsageFileLock(h.path)
+	if err != nil {
+		return err
+	}
 	// A first-create race can introduce a case-equivalent alias before a
 	// Windows leaf exists. Retry the reservation under the real path key.
 	actual, err := canonicalUsageLockPath(h.path)
@@ -219,83 +209,46 @@ func (h *usageDatabaseHandle) open() (resultErr error) {
 	if actual != h.path {
 		return &usageCanonicalPathChanged{path: actual}
 	}
-	h.guard, err = acquireUsageFileLock(h.path, false, false)
-	shared := errors.Is(err, errUsageOwnerBusy)
-	if shared {
-		h.guard, err = acquireUsageFileLock(h.path, true, false)
-	}
-	if err != nil {
+	fi, err := usageFileIdentity(h.path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	fi, err := probeUsageFile(h.path, !shared)
-	if err != nil && (!errors.Is(err, os.ErrNotExist) || shared) {
+	if err = rejectOfflineArtifacts(h.path); err != nil {
 		return err
 	}
-	if fi != nil {
-		// On case-insensitive/normalizing filesystems a different spelling
-		// can share the same native bootstrap gate. Use the observed object
-		// to reuse one local pool and timer, not case-folded path strings.
-		// probeUsageFile above rejects an unapproved hard-link alias.
-		if path := h.existingPhysicalHandle(fi); path != "" {
-			return &usageCanonicalPathChanged{path: path}
-		}
+
+	migration, me := readMigrationMarker(h.path + ".migration-v1.json")
+	if me != nil {
+		return me
 	}
-	marker, err := readRecoveryMarker(h.path)
-	if err != nil {
-		return err
-	}
-	offline, err := readOfflineRecoveryIntent(h.path)
-	if err != nil {
-		return err
-	}
-	if marker != nil && !marker.IsolatedCopy {
-		return errRecoveryOfflineRequired
-	}
-	var boundary bool
-	if offline != nil || marker != nil {
-		if shared {
-			return errUsageOwnerBusy
-		}
-		if err = privateRecoveryDir(filepath.Dir(h.path)); err != nil {
-			return errors.Join(errRecoveryPrivacy, err)
-		}
-		h.db, err = openUsageDatabase(h.path, h.id, offline, false)
-	} else {
-		// A recognized older bbolt protocol is still allowed its existing
-		// digest-bound migration, but cannot authorize SQLite promotion.
-		migration, me := readMigrationMarker(h.path + ".migration-v1.json")
-		if me != nil {
+	switch {
+	case migration != nil:
+		if me = migrateLegacyBbolt(h.path); me != nil {
 			return me
 		}
-		switch {
-		case migration != nil && !shared:
-			if me = migrateLegacyBbolt(h.path); me != nil {
-				return me
+		h.db, err = openVerifiedUsage(h.path, h.id)
+	case fi == nil:
+		h.db, err = createUsageDatabase(h.path)
+	default:
+		h.db, err = openVerifiedUsage(h.path, h.id)
+		if sqliteNotDatabase(err) {
+			sidecars, se := recoverySidecarEntries(h.path)
+			if se != nil {
+				return se
 			}
-			h.db, err = openSharedVerifiedUsage(h.path, h.id, &boundary)
-		case fi == nil:
-			h.db, err = openUsageDatabase(h.path, h.id, nil, true)
-		default:
-			h.db, err = openSharedVerifiedUsage(h.path, h.id, &boundary)
-			if !shared && sqliteNotDatabase(err) {
-				sidecars, se := recoverySidecarEntries(h.path)
-				if se != nil {
-					return se
+			if sidecars[0] == nil && sidecars[1] == nil {
+				// The SQLite parser has identified this as not a DB.
+				// Only the recognized bbolt header permits its original
+				// migration; any other file remains untouched.
+				kind, ke := usageDatabaseKind(h.path)
+				if ke != nil {
+					return ke
 				}
-				if sidecars[0] == nil && sidecars[1] == nil {
-					// The SQLite parser has identified this as not a DB.
-					// Only the recognized bbolt header permits its original
-					// migration; any other file remains untouched.
-					kind, ke := usageDatabaseKind(h.path)
-					if ke != nil {
-						return ke
+				if kind == usageDatabaseLegacyBbolt {
+					if me = migrateLegacyBbolt(h.path); me != nil {
+						return me
 					}
-					if kind == usageDatabaseLegacyBbolt {
-						if me = migrateLegacyBbolt(h.path); me != nil {
-							return me
-						}
-						h.db, err = openSharedVerifiedUsage(h.path, h.id, &boundary)
-					}
+					h.db, err = openVerifiedUsage(h.path, h.id)
 				}
 			}
 		}
@@ -307,38 +260,11 @@ func (h *usageDatabaseHandle) open() (resultErr error) {
 	if err != nil {
 		return err
 	}
-	if !shared {
-		// No other open/delayed writer can pass the turnstile during conversion;
-		// the existing SQLite handle has been verified/installed under EX.
-		if err := h.guard.Close(); err != nil {
-			return errors.Join(errUsageOwnerClose, err)
-		}
-		h.guard = nil
-		h.guard, err = acquireUsageFileLock(h.path, true, false)
-		if err != nil {
-			return err
-		}
-	}
-	// Publish the immutable identity before another spelling can acquire
-	// the physical gate. A sibling can then wait for this exact pool.
 	usageHandles.Lock()
 	h.file = opened
 	usageHandles.Unlock()
-
-	// A healthy serving pool now holds its stable shared lifetime guard.
-	// Do not serialize the next opener across the catch-up maintenance pass.
-	err = gate.Close()
-	gate = nil
-	if err != nil {
-		return err
-	}
 	h.db.SetMaxOpenConns(4)
 	now := time.Now().UTC()
-	if boundary {
-		if err := repairLegacyUsageBoundary(h.path, h.file, now, h.id); err != nil {
-			return err
-		}
-	}
 	if err := pruneUsageRetention(context.Background(), h.db, now, h.id); err != nil {
 		return err
 	}
@@ -459,18 +385,27 @@ func closeUsageWithGuard(db *sql.DB, guard *usageFileLock) error {
 	}
 	return nil
 }
-func openExistingUsageForDelivery(path string, original os.FileInfo) (database *sql.DB, guard *usageFileLock, resultErr error) {
-	gate, err := acquireUsageOpenGate(path)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer func() {
-		if e := gate.Close(); e != nil {
-			resultErr = errors.Join(resultErr, e, closeUsageWithGuard(database, guard))
-			database, guard = nil, nil
+func deliveryPool(path string, original os.FileInfo) (*sql.DB, func() error, error) {
+	usageHandles.Lock()
+	h := usageHandles.m[path]
+	if h != nil {
+		if h.transition != nil || h.poisoned || !os.SameFile(h.file, original) {
+			usageHandles.Unlock()
+			return nil, nil, errUsageOwnerIdentity
 		}
-	}()
-	guard, err = acquireUsageFileLock(path, true, false)
+		h.refs++
+		usageHandles.Unlock()
+		if err := h.verifyIdentity(); err != nil {
+			return nil, nil, errors.Join(err, h.release())
+		}
+		return h.db, h.release, nil
+	}
+	usageHandles.Unlock()
+	db, guard, err := openExistingUsageForDelivery(path, original)
+	return db, func() error { return closeUsageWithGuard(db, guard) }, err
+}
+func openExistingUsageForDelivery(path string, original os.FileInfo) (database *sql.DB, guard *usageFileLock, resultErr error) {
+	guard, err := acquireUsageFileLock(path)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -479,9 +414,7 @@ func openExistingUsageForDelivery(path string, original os.FileInfo) (database *
 		err = errors.Join(errUsageOwnerIdentity, e)
 	}
 	if err == nil {
-		if m, e := readRecoveryMarker(path); e != nil || m != nil {
-			err = errors.Join(errRecoveryIdentity, e)
-		}
+		err = rejectOfflineArtifacts(path)
 	}
 	if err == nil {
 		_, err = sqliteAdmissionSidecars(path)
