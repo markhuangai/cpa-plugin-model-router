@@ -391,25 +391,18 @@ The database is not encrypted by the plugin. Protect the configured path with fi
 
 ## Publishing And Plugin Store Registration
 
-The release workflow accepts tags such as `v0.4.2` and builds these CPA Plugin Store assets:
+### Build once and promote
 
-```text
-model-router_0.4.2_linux_amd64.zip
-model-router_0.4.2_linux_arm64.zip
-model-router_0.4.2_darwin_amd64.zip
-model-router_0.4.2_darwin_arm64.zip
-model-router_0.4.2_windows_amd64.zip
-model-router_0.4.2_windows_arm64.zip
-checksums.txt
-```
+1. Push a new candidate tag such as `v0.8.0-rc.1`. Only `vMAJOR.MINOR.PATCH-rc.N` with a positive candidate number is accepted. Direct stable builds are rejected. The release workflow publishes a GitHub prerelease and leaves Latest unchanged.
+2. Test the candidate with an authenticated `POST /v0/management/plugin-store/model-router/install?version=v0.8.0-rc.1`. CPA shows the target version `0.8.0` when registered. Check `plugin_build_tag` in plugin diagnostics to identify the exact candidate. For changes, push a new tag such as `v0.8.0-rc.2`.
+3. In GitHub Actions, choose **Promote release candidate**, select **Run workflow** on `main`, and enter the tested tag. Promotion checks the six ZIPs against `checksums.txt`, creates `v0.8.0` at the candidate commit and publishes it as Latest. The candidate remains available. Promotion changes only the archive names and checksum manifest. The ZIP bytes and embedded build tag stay identical.
 
-Each zip contains exactly one root-level library named `model-router.so`, `model-router.dylib`, or `model-router.dll`. The workflow embeds the tag version in plugin metadata and validates the archive layout before publishing.
+Each release includes amd64 and arm64 ZIPs for Linux, macOS and Windows. Each ZIP contains one root-level library named `model-router.so`, `model-router.dylib` or `model-router.dll`. For example, `model-router_0.8.0-rc.1_linux_amd64.zip` becomes `model-router_0.8.0_linux_amd64.zip`.
 
-To register the plugin publicly:
+### Register the plugin publicly
 
-1. Push this repository to `https://github.com/markhuangai/cpa-plugin-model-router`.
-2. Create and push a `v<major>.<minor>.<patch>` tag. Confirm the GitHub release contains all six zips plus `checksums.txt`.
-3. Fork `router-for-me/CLIProxyAPI-Plugins-Store` and add this object to `registry.json`:
+1. Confirm the promoted release contains all six ZIPs and `checksums.txt`.
+2. Fork `router-for-me/CLIProxyAPI-Plugins-Store` and add this object to `registry.json`:
 
 ```json
 {
@@ -424,11 +417,11 @@ To register the plugin publicly:
 }
 ```
 
-4. Open a Plugin Store pull request that changes `registry.json`. Include the release tag and evidence that the platform archives and checksum file exist.
+3. Open a Plugin Store pull request that changes `registry.json`. Include the release tag and evidence that the platform archives and checksum file exist.
 
-Do not add a `version` field unless the store maintainers request it. CPA discovers the latest version from the repository's newest published `v*` release.
+Do not add a `version` field unless the store maintainers request it. CPA uses GitHub’s latest stable release by default.
 
-After the registry PR is merged, install through the CPA management UI or `POST /v8/management/plugins/store/model-router/install`, then configure routes from the plugin's **Model Router** page or the generic config API.
+After the registry PR is merged, install through the CPA management UI or `POST /v0/management/plugin-store/model-router/install`, then configure routes from the plugin's **Model Router** page or the generic config API.
 
 ## License
 

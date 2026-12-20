@@ -1,10 +1,16 @@
 package main
 
 import (
+	"archive/zip"
+	"bytes"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -15,6 +21,7 @@ var workflowPaths = []string{
 	".github/workflows/test.yml",
 	".github/workflows/codeql.yml",
 	".github/workflows/release.yml",
+	".github/workflows/promote.yml",
 	".github/workflows/remote-dev.yml",
 }
 
@@ -45,6 +52,7 @@ func TestWorkflowRunnersAndActionRuntimes(t *testing.T) {
 		".github/workflows/codeql.yml": {
 			"ubuntu-latest": true,
 		},
+		".github/workflows/promote.yml": {"ubuntu-latest": true},
 		".github/workflows/release.yml": {
 			"ubuntu-latest": true,
 		},
@@ -53,6 +61,7 @@ func TestWorkflowRunnersAndActionRuntimes(t *testing.T) {
 		".github/workflows/test.yml":       2,
 		".github/workflows/codeql.yml":     2,
 		".github/workflows/release.yml":    3,
+		".github/workflows/promote.yml":    1,
 		".github/workflows/remote-dev.yml": 0,
 	}
 	allowedActions := map[string]bool{
@@ -353,23 +362,70 @@ func TestReleaseWorkflowCoversAllStorePlatforms(t *testing.T) {
 			t.Errorf("release script is missing %q", required)
 		}
 	}
+}
 
-	releaseWorkflowRaw, err := os.ReadFile(".github/workflows/release.yml")
-	if err != nil {
+func TestReleaseCandidatePromotion(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("release jobs use Linux tools")
+	}
+	run := func(ok bool, args ...string) {
+		t.Helper()
+		out, err := exec.Command("bash", append([]string{".github/xgo/prepare-release.sh"}, args...)...).CombinedOutput()
+		if (err == nil) != ok {
+			t.Fatalf("prepare %v: %v %s", args, err, out)
+		}
+	}
+	for _, tag := range []string{"v0.8.0", "v0.8.0-beta.1", "v0.8.0-rc.0", "v0.8.0-rc.01", "v0.8.0-rc.1+dev"} {
+		run(false, tag)
+	}
+	const rc = "v0.8.0-rc.2"
+	run(true, rc)
+	dir := t.TempDir()
+	write := func(name string, data []byte) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var source, stable strings.Builder
+	for _, platform := range []string{"darwin", "linux", "windows"} {
+		for _, arch := range []string{"amd64", "arm64"} {
+			var buf bytes.Buffer
+			z := zip.NewWriter(&buf)
+			extension := map[string]string{"darwin": "dylib", "linux": "so", "windows": "dll"}[platform]
+			entry, err := z.Create("model-router." + extension)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fmt.Fprint(entry, platform, arch); err != nil {
+				t.Fatal(err)
+			}
+			if err := z.Close(); err != nil {
+				t.Fatal(err)
+			}
+			name := "model-router_0.8.0-rc.2_" + platform + "_" + arch + ".zip"
+			write(name, buf.Bytes())
+			sum := sha256.Sum256(buf.Bytes())
+			fmt.Fprintf(&source, "%x  %s\n", sum, name)
+			fmt.Fprintf(&stable, "%x  %s\n", sum, strings.Replace(name, "-rc.2", "", 1))
+		}
+	}
+	write("checksums.txt", []byte(source.String()))
+	missing := filepath.Join(dir, "model-router_0.8.0-rc.2_linux_arm64.zip")
+	if err := os.Rename(missing, missing+".bak"); err != nil {
 		t.Fatal(err)
 	}
-	releaseWorkflow := string(releaseWorkflowRaw)
-	for _, required := range []string{
-		`"model-router_${version}_linux_amd64.zip"`,
-		`"model-router_${version}_linux_arm64.zip"`,
-		`"model-router_${version}_darwin_amd64.zip"`,
-		`"model-router_${version}_darwin_arm64.zip"`,
-		`"model-router_${version}_windows_amd64.zip"`,
-		`"model-router_${version}_windows_arm64.zip"`,
-		`[[ "${#archives[@]}" -eq 6 ]]`,
-	} {
-		if !strings.Contains(releaseWorkflow, required) {
-			t.Errorf("release workflow is missing %q", required)
-		}
+	run(false, rc, dir, "promote")
+	if err := os.Rename(missing+".bak", missing); err != nil {
+		t.Fatal(err)
+	}
+	write("checksums.txt", []byte(source.String()[1:]))
+	run(false, rc, dir, "promote")
+	write("checksums.txt", []byte(source.String()))
+	run(true, rc, dir)
+	run(true, rc, dir, "promote")
+	got, err := os.ReadFile(filepath.Join(dir, "checksums.txt"))
+	if err != nil || string(got) != stable.String() {
+		t.Fatalf("promotion changed archive digests or names: %v %s", err, got)
 	}
 }

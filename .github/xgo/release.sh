@@ -16,10 +16,7 @@ if [[ ! "$plugin_id" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]]; then
   echo "invalid plugin id: $plugin_id" >&2
   exit 2
 fi
-if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
-  echo "invalid version: $version" >&2
-  exit 2
-fi
+bash "$(dirname "$0")/prepare-release.sh" "v$version"
 
 container_id=""
 cleanup() {
@@ -56,7 +53,7 @@ container_id="$(docker create \
   -e FLAG_X=false \
   -e FLAG_RACE=false \
   -e FLAG_TAGS= \
-  -e "FLAG_LDFLAGS=-s -w -X main.pluginVersion=$version" \
+  -e "FLAG_LDFLAGS=-s -w -X main.pluginVersion=${version%-rc.*} -X main.pluginBuildTag=v$version" \
   -e FLAG_GCFLAGS= \
   -e FLAG_BUILDMODE=c-shared \
   -e FLAG_TRIMPATH=true \
@@ -125,6 +122,7 @@ docker exec \
       [[ "$(unzip -Z1 "$archive")" == "$library" ]]
     done
     cd /release
+    export LC_ALL=C
     sha256sum "${PLUGIN_ID}"_*.zip > checksums.txt
   '
 

@@ -356,6 +356,9 @@ func logModelRouterEvent(callbackID, level, event string, fields map[string]any)
 		return
 	}
 	fields["plugin_version"] = pluginVersion
+	if pluginBuildTag != "" {
+		fields["plugin_build_tag"] = pluginBuildTag
+	}
 	fields["plugin_id"] = pluginID
 	raw, err := json.Marshal(fields)
 	if err != nil {

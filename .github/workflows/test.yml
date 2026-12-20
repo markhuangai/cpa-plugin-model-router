@@ -32,7 +32,7 @@ jobs:
       - name: Check formatting
         run: test -z "$(gofmt -l ./*.go)"
       - name: Check release scripts
-        run: bash -n .github/xgo/*.sh
+        run: for script in .github/xgo/*.sh; do bash -n "$script"; done
       - name: Check workflow syntax
         shell: bash
         run: |
@@ -54,6 +54,7 @@ jobs:
           tar -xzf "$actionlint_dir/actionlint.tar.gz" -C "$actionlint_dir" actionlint
           "$actionlint_dir/actionlint" \
             .github/workflows/test.yml .github/workflows/codeql.yml \
+            .github/workflows/release.yml .github/workflows/promote.yml \
             .github/workflows/remote-dev.yml
       - run: go test ./...
       - run: go test -race ./...

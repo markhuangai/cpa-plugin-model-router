@@ -17,6 +17,7 @@ const (
 )
 
 var pluginVersion = "0.4.2"
+var pluginBuildTag string
 
 type modelRouterPlugin struct {
 	history          *usageUpgrade

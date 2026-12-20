@@ -4,17 +4,11 @@ on:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: Existing tag to publish or refresh, for example v0.4.2.
-        required: true
-        type: string
 
 permissions: {}
 
 concurrency:
-  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  group: release-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -25,15 +19,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
           persist-credentials: false
+      - run: bash .github/xgo/prepare-release.sh "$GITHUB_REF_NAME"
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: false
       - run: go test ./...
       - run: go vet ./...
-      - run: bash -n .github/xgo/*.sh
+      - run: for script in .github/xgo/*.sh; do bash -n "$script"; done
 
   build:
     name: cross-build release assets
@@ -43,30 +37,17 @@ jobs:
     permissions:
       contents: read
     env:
-      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      RELEASE_TAG: ${{ github.ref_name }}
       XGO_IMAGE: ghcr.io/techknowlogick/xgo@sha256:b00957d8fec512c4748a5fafe17197be1d8c0bf704b271fc4aa128f5ddf40414
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: false
-      - name: Validate release tag
-        id: release
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
-            echo "release tag must be v<major>.<minor>.<patch>"
-            exit 1
-          fi
-          echo "version=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
       - name: Cross-compile and package native libraries
-        env:
-          VERSION: ${{ steps.release.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
@@ -74,7 +55,7 @@ jobs:
             "$XGO_IMAGE" \
             github.com/markhuangai/cpa-plugin-model-router \
             model-router \
-            "$VERSION"
+            "${RELEASE_TAG#v}"
       - uses: actions/upload-artifact@v7
         with:
           name: release-assets
@@ -84,54 +65,27 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: publish release
+    name: publish release candidate
     needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
-      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      RELEASE_TAG: ${{ github.ref_name }}
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           name: release-assets
           path: release-assets
-      - name: Validate downloaded assets
+      - name: Publish verified release candidate
         shell: bash
         run: |
           set -euo pipefail
-          version="${RELEASE_TAG#v}"
-          expected=(
-            "model-router_${version}_linux_amd64.zip"
-            "model-router_${version}_linux_arm64.zip"
-            "model-router_${version}_darwin_amd64.zip"
-            "model-router_${version}_darwin_arm64.zip"
-            "model-router_${version}_windows_amd64.zip"
-            "model-router_${version}_windows_arm64.zip"
-          )
-
-          cd release-assets
-          for archive in "${expected[@]}"; do
-            test -f "$archive"
-            entries="$(unzip -Z1 "$archive")"
-            case "$archive" in
-              *_windows_*) [[ "$entries" == 'model-router.dll' ]] ;;
-              *_darwin_*) [[ "$entries" == 'model-router.dylib' ]] ;;
-              *) [[ "$entries" == 'model-router.so' ]] ;;
-            esac
-          done
-          mapfile -t archives < <(find . -maxdepth 1 -type f -name '*.zip' -printf '%f\n' | sort)
-          [[ "${#archives[@]}" -eq 6 ]]
-          sha256sum -c checksums.txt
-      - name: Create or update GitHub release
-        shell: bash
-        run: |
-          set -euo pipefail
-          mapfile -t assets < <(find release-assets -maxdepth 1 -type f -printf '%p\n' | sort)
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
-          else
-            gh release create "$RELEASE_TAG" "${assets[@]}" --title "$RELEASE_TAG" --generate-notes --verify-tag
-          fi
+          bash .github/xgo/prepare-release.sh "$RELEASE_TAG" release-assets
+          gh release create "$RELEASE_TAG" release-assets/*.zip release-assets/checksums.txt \
+            --title "$RELEASE_TAG" --generate-notes --verify-tag --prerelease --latest=false

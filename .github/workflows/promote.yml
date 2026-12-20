@@ -1,0 +1,45 @@
+name: Promote release candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tested prerelease tag, for example v0.8.0-rc.1
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: promote-stable
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RC: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify and promote the tested archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash .github/xgo/prepare-release.sh "$RC"
+          stable=${RC%-rc.*}
+          commit=$(git rev-parse --verify "refs/tags/$RC^{commit}")
+          gh release view "$RC" --json isDraft,isPrerelease,tagName |
+            jq -e --arg tag "$RC" '.tagName == $tag and .isPrerelease and (.isDraft | not)'
+          gh release download "$RC" --dir release-assets
+          bash .github/xgo/prepare-release.sh "$RC" release-assets promote
+          gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$stable" -f sha="$commit"
+          gh release create "$stable" release-assets/*.zip release-assets/checksums.txt \
+            --title "$stable" --verify-tag --latest --notes "Promoted from $RC ($commit)."
