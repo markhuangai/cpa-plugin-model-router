@@ -31,7 +31,7 @@ The plugin uses the CLIProxyAPI v8.1.12 SDK and requires CPA v8.1.12 or newer. T
 
 Build the plugin for the same operating system and architecture as CPA. A Go `c-shared` library is not portable across OS or CPU targets.
 
-Unloading cancels active routed streams and waits for forwarding and native cleanup callbacks before closing usage storage or releasing the host callback table. CPA owns the client connection. On v8.1.12, unloading can leave the client stream open until the client disconnects or reaches its deadline. Reconfiguration keeps active streams running. A callback that does not return keeps unload pending, with a warning every five seconds identifying the outstanding phase. See the [diagnostic collection procedure](docs/usage-tracking.md#native-unload-and-accounting-diagnostics) before reproducing an unload or accounting problem.
+Unloading cancels active routed streams and waits for forwarding and native cleanup callbacks before closing usage storage or releasing the host callback table. CPA owns the client connection. On v8.1.12, unloading can leave the client stream open until the client disconnects or reaches its deadline. Reconfiguration keeps active streams running. A callback that does not return keeps unload pending, with a warning every five seconds identifying the outstanding phase.
 
 ## Configuration
 
@@ -88,7 +88,7 @@ The router keeps a rolling 30 days of usage in UTC. Prices, preferences and rout
 
 Routing continues during a live v0.7.1 update. The router verifies settings and reserves the legacy request sequence before it starts tracking in `<data_path>.router-upgrade-v1/usage.db`. Usage during preparation can be missed. Dashboard edits resume with tracking. Only reset stays locked while the router imports individual requests from the last 30 days in the background. The same process applies to a closed v0.4.0–v0.7.1 database.
 
-The dashboard reports skipped malformed requests and incomplete history. Invalid saved settings block activation. Keep the configured path, original files and entire `.router-upgrade-v1*` set together. See [verified open and recovery](docs/usage-tracking.md#verified-open-and-recovery) for checks, limits and retry instructions.
+The dashboard reports skipped malformed requests and incomplete history. Invalid saved settings block activation. Keep the configured path, original files and entire `.router-upgrade-v1*` set together. If migration stops, use the operation ID from the dashboard to find the `model_router.storage.migration` log entry. For `unverified_legacy_owner`, the `owner_check` field identifies the failed check.
 
 ### Updating from v0.3.x
 
@@ -145,8 +145,6 @@ Refreshes keep the previous dashboard visible while the overview and both tables
 
 The plugin persists CPA's normalized `usage_plugin` record as its sole usage source. CPA supplies token counters, cache-read and cache-creation counters, timing, provider metadata, and failure state; the plugin only correlates the record to a routed or direct marker, persists it, and applies its local pricing and aggregation. A dispatch can appear in Routing activity even when CPA sends no usage callback.
 
-See [docs/usage-tracking.md](docs/usage-tracking.md) for the data contract, operational guidance, API routes, and implementation map.
-
 ### Route fields
 
 | Field | Required | Meaning |
@@ -171,7 +169,7 @@ Aliases within legacy model lists still require conversion to an explicit `group
 
 ### Routing activity
 
-Open **Routing activity** to see requests that are in progress or browse saved history. Selecting a request shows its group path, provider constraints, fallback reasons, timing, and outcome. Linked CPA usage reports the observed provider, physical model, and tokens. Estimated cost uses the current price book. Completion unknown means the writer went away before it recorded an outcome. See the [activity and diagnostics documentation](docs/usage-tracking.md#routing-activity).
+Open **Routing activity** to see requests that are in progress or browse saved history. Selecting a request shows its group path, provider constraints, fallback reasons, timing, and outcome. Linked CPA usage reports the observed provider, physical model, and tokens. Estimated cost uses the current price book. Completion unknown means the writer went away before it recorded an outcome.
 
 ### Selection and failover
 
@@ -244,7 +242,7 @@ Model Router still serves validation, catalog, activity and usage under `/v0/man
 
 In the browser console enable **Preserve log**, include INFO and above, and filter for `model_router.config` or `model_router.bridge` and the page-local operation ID. Events record the logical endpoint, phase, mode, status and elapsed time, with applicable routing, discovery and version metadata. A start without an outcome identifies a pending request. The console does not expose the private control prefix, query values, credentials, headers, digests, ETags, payloads, aliases or raw errors.
 
-With the [100 MB CPA logging profile](docs/usage-tracking.md#native-unload-and-accounting-diagnostics), match the browser events to access logs by time, method, path and status. CPA does not assign unique management request IDs.
+With CPA file logging enabled, match browser events to access logs by time, method, path and status. CPA does not assign unique management request IDs.
 
 ```bash
 rg '/v8/management/config/plugins/configs/model-router|/v0/management/plugins/model-router/validate' logs/main.log
