@@ -769,7 +769,7 @@ function bridgeEvents(page) {
 }
 
 // Simulate the CPAMP v1 parent API using real CPA registration and browser requests.
-async function installPortal(context,host,env,{staleGeneration,...overrides}){
+async function installPortal(context,host,env,{staleGeneration,holdRefresh,...overrides}){
   const reply=await fetch(env.cpaOrigin+discoveryPath,{headers:{Authorization:'Bearer '+env.managementKey},redirect:'error'});
   assert.equal(reply.status,200);
   const router=(await reply.json()).plugins.find(p=>p.id==='model-router');
@@ -778,16 +778,22 @@ async function installPortal(context,host,env,{staleGeneration,...overrides}){
     pluginConfigUrl:fixtureBridge+configPath,pluginRouteBase:fixtureBridge+scopePath,
     runtimeGeneration:router.runtime_generation+(staleGeneration?1:0),artifactSha256:router.artifact_sha256,
     managementRoutes:router.management_routes,...overrides};
-  await context.addInitScript(({origin,live,key,generation})=>{
+  await context.addInitScript(({origin,live,key,generation,holdRefresh})=>{
     if(self!==top||location.origin!==origin)return;
     const getBridgeContext=caller=>caller===frames.dashboard&&!window.signedOut?Object.freeze({...live}):null;
-    window.addEventListener('message',({source,origin:sender,data})=>{
+    window.changeRegistration=()=>{
+      live.managementRoutes=live.managementRoutes.filter(r=>!r.path.endsWith('/usage/preferences'));
+      live.bridgeRevision++;
+    };
+    window.addEventListener('message',async({source,origin:sender,data})=>{
       if(sender!==origin||!getBridgeContext(source)||data?.type!=='cpamp:plugin-refresh-bridge'||data.version!==1||
          data.observedGeneration!==live.runtimeGeneration)return;
       const updated=live.runtimeGeneration!==generation;
       if(updated){live.runtimeGeneration=generation;live.bridgeRevision++;}
+      const bridge=getBridgeContext(source);
+      if(holdRefresh)await new Promise(resolve=>{window.releaseRefresh=resolve;});
       source.postMessage({type:'cpamp:plugin-refresh-bridge-result',version:1,requestId:data.requestId,
-        status:updated?'updated':'unchanged',bridge:live},origin);
+        status:updated?'updated':'unchanged',bridge},origin);
     });
     Object.defineProperty(window,'__CPAMP_PLUGIN_HOST__',{value:Object.freeze({
       version:1,getBridgeContext,
@@ -808,7 +814,7 @@ async function installPortal(context,host,env,{staleGeneration,...overrides}){
         return {ok:res.ok,status:res.status,etag:res.headers.get('etag'),headers:Object.fromEntries(res.headers),body:await res.text()};
       }
     })});
-  },{origin:host.origin,live,key:managerKey,generation:router.runtime_generation});
+  },{origin:host.origin,live,key:managerKey,generation:router.runtime_generation,holdRefresh});
 }
 
 async function openBridge(browser,host,env,options={}) {
@@ -1195,6 +1201,56 @@ test('signed-in Full Web portal handles Model Router requests without a second l
         assert.deepEqual(host.records.slice(before).map(r=>[r.method,r.status]),[['POST',409]],
           'do not replay validation or send a read with the unchanged registration');
       }finally{delete host.options.reply;await view.close();}
+    });
+    await t.test('a concurrent read can see the new portal generation before the refresh reply',async()=>{
+      const start=host.records.length,view=await openBridge(browser,host,env,{portal:{staleGeneration:true,holdRefresh:true}});
+      try{
+        const {frame,page}=view;
+        await page.waitForFunction(()=>typeof window.releaseRefresh==='function');
+        await frame.evaluate(path=>{
+          window.activityRead=requestManagementJSON(path).then(()=>true,()=>false);
+        },scopedLogical('activity'));
+        await page.evaluate(()=>window.releaseRefresh());
+        await frame.waitForFunction(()=>!state.busy);
+        assert.equal(await frame.locator('#model-status').getAttribute('data-tone'),'ready',await frame.locator('#auth-note').textContent());
+        assert.ok(await frame.evaluate(()=>window.activityRead));
+        assert.equal(await frame.locator('#auth-dock').isVisible(),false);
+        const reads=host.records.slice(start);
+        assert.deepEqual(reads.filter(r=>r.path===scopedPath('catalog')).map(r=>r.status),[409,200]);
+        assert.deepEqual(reads.filter(r=>r.path===scopedPath('activity')).map(r=>r.status),[200]);
+      }finally{await view.close();}
+    });
+    await t.test('a refresh reply for a superseded portal revision cannot authorize a retry',async()=>{
+      const start=host.records.length,view=await openBridge(browser,host,env,{portal:{staleGeneration:true,holdRefresh:true}});
+      try{
+        const {frame,page}=view;
+        await page.waitForFunction(()=>typeof window.releaseRefresh==='function');
+        await page.evaluate(()=>{window.changeRegistration();window.releaseRefresh();});
+        await frame.waitForFunction(()=>!state.busy);
+        assert.equal(await frame.locator('#workspace').isVisible(),false);
+        assert.match(await frame.locator('#auth-note').textContent(),/reopen Model Router/i);
+        assert.deepEqual(host.records.slice(start).filter(r=>r.path===scopedPath('catalog')).map(r=>r.status),[409]);
+      }finally{await view.close();}
+    });
+    await t.test('an external portal revision during validation stops the conditional save',async()=>{
+      const view=await openBridge(browser,host,env,{portal:{}}),gate=responseGate();
+      try{
+        const {frame,page}=view;
+        await frame.locator('#model-status[data-tone="ready"]').waitFor();
+        const start=host.records.length,previous=await read();
+        host.options.holdCPAReply={path:scopedPath('validate'),method:'POST',gate};
+        await frame.locator('#plugin-priority').fill('23');
+        const pending=frame.locator('#save').click().then(()=>frame.waitForFunction(()=>!state.busy));
+        try{
+          await waitForHeldRequest(gate,pending);
+          await page.evaluate(()=>window.changeRegistration());
+        }finally{gate.release();}
+        await pending;
+        assert.deepEqual(host.records.slice(start).map(r=>[r.method,r.status]),[['POST',200]]);
+        assert.equal((await read()).tag,previous.tag);
+        assert.equal(await frame.locator('#plugin-priority').inputValue(),'23');
+        assert.ok(await frame.evaluate(()=>!configETag&&state.dirty));
+      }finally{delete host.options.holdCPAReply;await view.close();}
     });
     await t.test('a rejected portal session cannot retry with the saved key',async()=>{
       const view=await openBridge(browser,host,env,{portal:{}});

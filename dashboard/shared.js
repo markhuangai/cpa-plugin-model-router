@@ -358,12 +358,23 @@ function assignBridgeAuth(key,source,explicit=false){
   bridgeAuth=key?{key,source,epoch:++authSequence}:null;
   return bridgeAuth;
 }
+function isHostGenerationUpdate(previous,live){
+  return live.bridgeRevision>previous.bridgeRevision&&live.runtimeGeneration!==previous.runtimeGeneration&&
+    live.artifactSha256===previous.artifactSha256;
+}
 function activeBridgeAuth(context){
   if(context.host){
     if(rejectedBridgeSession)throw bridgeError('unauthorized',hostSessionMessage,401,true);
-    if(bridgeAuth?.live?.bridgeRevision!==context.live.bridgeRevision){
+    const {live}=context;
+    if(bridgeAuth?.live?.bridgeRevision!==live.bridgeRevision){
+      // CPAMP publishes the new catalog before delivering the refresh reply.
+      // Leave adoption to the shared discovery, and only for that one revision.
+      if(bridgeAuth?.needsRefresh&&discoveryEntry&&isHostGenerationUpdate(bridgeAuth.live,live)){
+        discoveryEntry.pendingRevision??=live.bridgeRevision;
+        if(discoveryEntry.pendingRevision===live.bridgeRevision)return bridgeAuth;
+      }
       discoveryEntry=null;
-      bridgeAuth={source:'host',live:context.live,epoch:++authSequence};
+      bridgeAuth={source:'host',live,epoch:++authSequence};
     }
     return bridgeAuth;
   }
@@ -631,32 +642,33 @@ async function bridgeFetch(wire,auth,options,metadata,fields,entry){
 // once per shared discovery, then trust only the newly verified frame context.
 async function refreshHostRegistration(auth,entry,operation){
   const previous=auth.live,origin=window.location.origin,requestId='model-router-'+entry.id+'-'+Date.now();
-  const updated=await new Promise(resolve=>{
-    const timer=window.setTimeout(()=>finish(false),5000);
-    function finish(ok){
+  const revision=await new Promise(resolve=>{
+    const timer=window.setTimeout(()=>finish(null),5000);
+    function finish(value){
       window.clearTimeout(timer);
       window.removeEventListener('message',onResult);
-      resolve(ok);
+      resolve(value);
     }
     function onResult({source,origin:sender,data}){
       if(source!==window.parent||sender!==origin||data?.type!=='cpamp:plugin-refresh-bridge-result'||
          data.version!==1||data.requestId!==requestId)return;
-      finish(data.status==='updated');
+      finish(data.status==='updated'?data.bridge?.bridgeRevision:null);
     }
     window.addEventListener('message',onResult);
     try{
       window.parent.postMessage({type:'cpamp:plugin-refresh-bridge',version:1,requestId,
         observedGeneration:previous.runtimeGeneration},origin);
-    }catch{finish(false)}
+    }catch{finish(null)}
   });
   const {live}=currentManagementContext(operation);
   if(bridgeAuth!==auth||discoveryEntry!==entry)throw bridgeError('session_changed',hostSessionMessage);
-  if(!updated||live.bridgeRevision===previous.bridgeRevision||live.runtimeGeneration===previous.runtimeGeneration||
-     live.artifactSha256!==previous.artifactSha256){
+  if(!isHostGenerationUpdate(previous,live)||revision!==live.bridgeRevision||
+     (entry.pendingRevision!=null&&entry.pendingRevision!==revision)){
     throw bridgeError('registration_unavailable','Copy your edits, refresh CPAMP Full Web and reopen Model Router.',null,true);
   }
   auth.live=live;
   auth.needsRefresh=false;
+  delete entry.pendingRevision;
 }
 function getDiscovery(auth,fields){
   if(discoveryEntry){
@@ -724,6 +736,8 @@ async function requestBridge(route,auth,options,metadata,fields){
         }
       }
       const payload=await bridgeFetch(route.wire,auth,options,responseMetadata,fields,entry);
+      // Requests already in flight must not accept a provisional revision.
+      if(discoveryEntry?.pendingRevision)await awaitRegistration(discoveryEntry.promise,options.signal);
       checkBridgeSnapshot(auth,fields.operation_id,options.signal,isScopedMutation(fields)?null:entry);
       if(route.config&&fields.method!=='GET')discoveryEntry=null;
       Object.assign(metadata,responseMetadata,{epoch:auth.epoch,discovery_id:entry?.id??null});
