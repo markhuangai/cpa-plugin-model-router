@@ -75,12 +75,12 @@ jobs:
             "https://github.com/markhuangai/cpa-plugin-model-router/releases/download/v0.7.1/$archive" \
             --output "$archive"
           echo "c0e72a4e5b56f5ae3e887d6346fd46d544808687f4f156cfc026c487540a61ed  $archive" | sha256sum --check -
-          unzip -p "$archive" model-router.so > model-router.so
+          unzip -p "$archive" model-router.so > model-router-v071.so
       - name: Test minimum supported CPA integration
         env:
           CPA_SOURCE: ${{ github.workspace }}/.cpa-source
           MODEL_ROUTER_V071_SOURCE: ${{ github.workspace }}/.router-v071
-          MODEL_ROUTER_RELEASE_BIN: ${{ runner.temp }}/model-router.so
+          MODEL_ROUTER_RELEASE_BIN: ${{ runner.temp }}/model-router-v071.so
         run: go test -tags=integration ./... -count=1 -timeout=20m
       - name: Build native plugin
         run: |

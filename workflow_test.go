@@ -328,7 +328,7 @@ func TestWorkflowPinsMinimumCPAIntegration(t *testing.T) {
 		"path: .router-v071",
 		`CPA_SOURCE: ${{ github.workspace }}/.cpa-source`,
 		`MODEL_ROUTER_V071_SOURCE: ${{ github.workspace }}/.router-v071`,
-		`MODEL_ROUTER_RELEASE_BIN: ${{ runner.temp }}/model-router.so`,
+		`MODEL_ROUTER_RELEASE_BIN: ${{ runner.temp }}/model-router-v071.so`,
 		"run: go test -tags=integration ./... -count=1",
 	} {
 		if !strings.Contains(workflow, required) {
