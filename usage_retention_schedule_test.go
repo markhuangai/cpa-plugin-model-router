@@ -28,7 +28,7 @@ func TestSQLiteInterruptedRetentionCatchesUpOnOpen(t *testing.T) {
 	if !os.SameFile(h.file, next.current.Load().file) || recoveryFixtureInt(t, next.db, "SELECT count(*) FROM requests") != 0 {
 		t.Fatal("incomplete startup cleanup")
 	}
-	if recoveryFixtureInt(t, next.db, "SELECT count(*) FROM sqlite_schema WHERE name=?", retentionScheduleTable) != 0 {
+	if recoveryFixtureInt(t, next.db, "SELECT count(*) FROM sqlite_schema WHERE name='usage_retention_schedule'") != 0 {
 		t.Fatal("created redundant scheduler state")
 	}
 }

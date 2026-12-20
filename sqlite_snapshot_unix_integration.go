@@ -50,55 +50,28 @@ import (
 )
 
 func probeLegacyRuntime(image legacyImage, db, probe string) (err error) {
-	if err = image.verify(); err != nil {
+	w, err := openFixtureWriter(image, db, probe)
+	if err != nil {
 		return err
 	}
-	_, _, source := sqlite3.Version()
-	base, threads := image.base, 1
-	switch probe {
-	case "symbol_origin_mismatch":
-		base++
-	case "incompatible_sqlite_build":
-		source += " (different build)"
-	case "incompatible_thread_mode":
-		threads = 2
-	}
-	b := (*C.legacy_reader)(C.calloc(1, C.sizeof_legacy_reader))
-	if b == nil {
-		return errors.New("cannot allocate runtime probe")
-	}
-	defer closeLegacyReader(b, &err)
-	library, id := C.CString(image.path), C.CString(source)
-	defer C.free(unsafe.Pointer(library))
-	defer C.free(unsafe.Pointer(id))
-	if err = legacyBindingError(int(C.bindLegacy(b, library, C.uintptr_t(base), id, C.int(threads)))); err != nil {
-		return err
-	}
-	vfs := "unix"
-	if probe == "unsupported_vfs" {
-		vfs = "unix-excl"
-	}
-	path, name := C.CString(db), C.CString(vfs)
-	defer C.free(unsafe.Pointer(path))
-	defer C.free(unsafe.Pointer(name))
-	if rc := C.legacyOpen(b, path, 0, name); rc != 0 {
-		return legacySQLiteError(rc)
-	}
+	defer func() { err = snapshotCleanup(err, w.close()) }()
 	switch probe {
 	case "failed_cleanup":
-		rc := C.fixtureBusyClose(b, C.uintptr_t(base))
+		rc := C.fixtureBusyClose(w.b, C.uintptr_t(w.base))
 		if rc != 5 {
 			return errors.New("expected SQLITE_BUSY on unfinished statement")
 		}
 		return snapshotCleanup(nil, legacyCloseError(0, int(rc), 0))
 	case "contention":
-		rc := C.fixtureContention(b, path)
+		path := C.CString(db)
+		defer C.free(unsafe.Pointer(path))
+		rc := C.fixtureContention(w.b, path)
 		if rc != 5 {
 			return errors.New("second writer did not return SQLITE_BUSY")
 		}
 		return legacySQLiteError(rc)
 	case "extended_code":
-		return legacySQLiteError(C.fixtureUniqueViolation(b))
+		return legacySQLiteError(C.fixtureUniqueViolation(w.b))
 	}
 	return nil
 }
@@ -108,7 +81,11 @@ type snapshotWriter struct {
 	base uintptr
 }
 
-func openSnapshotWriter(image legacyImage, path string) (w *snapshotWriter, err error) {
+func openSnapshotWriter(image legacyImage, path string) (*snapshotWriter, error) {
+	return openFixtureWriter(image, path, "")
+}
+
+func openFixtureWriter(image legacyImage, path, probe string) (w *snapshotWriter, err error) {
 	if err = image.verify(); err != nil {
 		return nil, err
 	}
@@ -123,13 +100,24 @@ func openSnapshotWriter(image legacyImage, path string) (w *snapshotWriter, err 
 		}
 	}()
 	_, _, source := sqlite3.Version()
+	base, threads, vfsName := image.base, 1, "unix"
+	switch probe {
+	case "symbol_origin_mismatch":
+		base++
+	case "incompatible_sqlite_build":
+		source += " (different build)"
+	case "incompatible_thread_mode":
+		threads = 2
+	case "unsupported_vfs":
+		vfsName = "unix-excl"
+	}
 	library, id := C.CString(image.path), C.CString(source)
 	defer C.free(unsafe.Pointer(library))
 	defer C.free(unsafe.Pointer(id))
-	if err = legacyBindingError(int(C.bindLegacy(b, library, C.uintptr_t(image.base), id, 1))); err != nil {
+	if err = legacyBindingError(int(C.bindLegacy(b, library, C.uintptr_t(base), id, C.int(threads)))); err != nil {
 		return nil, err
 	}
-	db, vfs := C.CString(path), C.CString("unix")
+	db, vfs := C.CString(path), C.CString(vfsName)
 	defer C.free(unsafe.Pointer(db))
 	defer C.free(unsafe.Pointer(vfs))
 	if rc := C.legacyOpen(b, db, 0, vfs); rc != 0 {

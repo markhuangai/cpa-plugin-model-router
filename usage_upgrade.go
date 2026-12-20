@@ -36,16 +36,16 @@ func resolveUsageUpgrade(path string) (*usageUpgrade, error) {
 			break
 		}
 	}
-	image, err := residentLegacyImage()
-	if err == nil || image.peers != 0 || err != errLegacyOwner {
-		if evidence == nil && (err == nil || image.peers > 1) && allStorageReleased(image) {
+	image, err := storageOwner()
+	if err != nil || image.peers != 0 {
+		if evidence == nil && err == nil && image.base == 0 {
 			if _, identityErr := usageFileIdentity(path); identityErr == nil {
 				return nil, nil
 			}
 		}
 		// Verify a possible single legacy owner only after CPA selects this candidate.
 		u := newUsageUpgrade(path)
-		if err != nil || evidence != nil {
+		if err != nil || evidence != nil || image.peers > 1 && image.base != 0 {
 			u.admissionErr = errors.Join(u.admissionErr, errLegacyOwner, err, evidence)
 		}
 		return u, nil

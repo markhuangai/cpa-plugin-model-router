@@ -115,7 +115,7 @@ func TestSQLiteLegacySnapshotChild(t *testing.T) {
 	}
 	recoveryFixtureWriteNew(t, library, data)
 	source := filepath.Join(root, "usage.db")
-	if _, err := residentLegacyImage(); !errors.Is(err, errLegacyOwner) {
+	if image, err := storageOwner(); err != nil || image.peers != 0 || image.base != 0 {
 		t.Fatal("unexpected owner")
 	}
 	owner, err := loadLegacyFixture(library)
@@ -128,7 +128,7 @@ func TestSQLiteLegacySnapshotChild(t *testing.T) {
 		}
 	}()
 	if layout == "wrong-digest" {
-		image, err := residentLegacyImage()
+		image, err := storageOwner()
 		if err != nil || !image.mappedFile(recoveryFixtureStat(t, library)) || !errors.Is(image.verify(), errLegacyOwner) {
 			t.Fatal("incorrect image digest was not rejected")
 		}
@@ -164,7 +164,7 @@ func TestSQLiteLegacySnapshotChild(t *testing.T) {
 	if wal, err := os.Lstat(source + "-wal"); err != nil || wal.Size() == 0 {
 		t.Fatal("expected an active WAL")
 	}
-	image, err = residentLegacyImage()
+	image, err = storageOwner()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,11 +188,11 @@ func TestSQLiteLegacySnapshotChild(t *testing.T) {
 	}
 	checkLegacyRuntime(t, image, detached)
 	if err := image.read(t.Context(), source, func(q usageQuery) error {
-		schema, err := q.schema()
+		legacy, err := q.legacyLayout()
 		if err != nil {
 			return err
 		}
-		state, err := q.settings(schema)
+		state, err := q.settings(legacy)
 		if err != nil || state.Sequence != 1 {
 			t.Fatalf("state: %v %d", err, state.Sequence)
 		}
@@ -218,7 +218,7 @@ func TestSQLiteLegacySnapshotChild(t *testing.T) {
 	if _, err = loadLegacyFixture(duplicate); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = residentLegacyImage(); !errors.Is(err, errLegacyOwner) {
+	if _, err = storageOwner(); !errors.Is(err, errLegacyOwner) {
 		t.Fatal("accepted ambiguous resident owners")
 	}
 }
@@ -299,7 +299,7 @@ func TestSQLiteUnreleasedPeerChild(t *testing.T) {
 	if err = peer.call(pluginabi.MethodUsageHandle, pluginapi.UsageRecord{Provider: "fixture", Model: "second", RequestedAt: time.Now().UTC(), Generate: true}); err != nil {
 		t.Fatal(err)
 	}
-	image, err := residentLegacyImage()
+	image, err := storageOwner()
 	if err != nil || image.storageReleased() {
 		t.Fatal("fixture must hold the current store", err)
 	}

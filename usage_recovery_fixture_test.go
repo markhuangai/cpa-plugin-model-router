@@ -211,6 +211,9 @@ func recoveryFixtureIntegrity(t *testing.T, db *sql.DB) {
 
 func TestSQLiteRecoveryCriticalStateRefusesPromotion(t *testing.T) {
 	for _, tc := range []struct{ name, alter string }{
+		{"missing-request-field", "ALTER TABLE requests DROP COLUMN payload"},
+		{"missing-activity-field", "ALTER TABLE route_activity DROP COLUMN outcome"},
+		{"composite-key", "ALTER TABLE requests RENAME TO old; CREATE TABLE requests(sequence INTEGER, requested_at_ns INTEGER, payload BLOB, PRIMARY KEY(sequence,requested_at_ns))"},
 		{"missing-singleton", "DELETE FROM store_state"},
 		{"newer-schema", "UPDATE store_state SET storage_schema_version=100"},
 		{"newer-policy", "UPDATE store_state SET retention_policy_version=100"},
@@ -410,62 +413,31 @@ func TestSQLiteVerifiedOpenDoesNotRetireSharedLiveDelayedOwner(t *testing.T) {
 		t.Fatalf("shared healthy generation lost its genuinely admitted delayed owner: %#v, %v", page, err)
 	}
 }
-func TestSQLiteRecoveryRefusesUnknownIndexSemantics(t *testing.T) {
-	for _, tc := range []struct{ name, index, definition string }{
-		{"wrong-table", "route_activity_usage_sequence", "CREATE INDEX route_activity_usage_sequence ON requests(sequence)"},
-		{"unexpected-partial", "route_activity_usage_sequence", "CREATE INDEX route_activity_usage_sequence ON route_activity_usage(sequence) WHERE sequence>0"},
-		{"unique", "route_activity_usage_sequence", "CREATE UNIQUE INDEX route_activity_usage_sequence ON route_activity_usage(sequence)"},
-		{"order", "route_activity_usage_sequence", "CREATE INDEX route_activity_usage_sequence ON route_activity_usage(sequence DESC)"},
-		{"collation", "route_activity_usage_sequence", "CREATE INDEX route_activity_usage_sequence ON route_activity_usage(sequence COLLATE NOCASE)"},
-		{"wrong-live-predicate", "route_activity_live", "CREATE INDEX route_activity_live ON route_activity(owner_id) WHERE finish_ns IS NOT NULL"},
-		{"extra-unique", "", "CREATE UNIQUE INDEX extra_request_constraint ON requests(requested_at_ns)"},
-		{"extra-partial", "", "CREATE INDEX extra_request_filter ON requests(requested_at_ns) WHERE sequence>0"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "usage.sqlite")
-			db := recoveryFixtureNew(t, path, true)
-			r := recoveryFixtureRecord(4, recoveryFixtureNow)
-			recoveryFixtureTx(t, db, func(tx *sql.Tx) {
-				recoveryFixturePut(t, tx, r)
-				recoveryFixtureExec(t, tx, "UPDATE store_state SET next_sequence=4")
-			})
-			if tc.index != "" {
-				recoveryFixtureExec(t, db, "DROP INDEX "+tc.index)
-			}
-			recoveryFixtureExec(t, db, tc.definition)
-			recoveryFixtureIntegrity(t, db) // an unsupported definition can be structurally healthy
-			recoveryFixtureClose(t, db)
-			saved := snapshotRecoveryFiles(t, filepath.Dir(path))
-			db, err := openVerifiedUsage(path, "fixture")
-			if db != nil {
-				recoveryFixtureClose(t, db)
-				t.Fatal("opened a store with unsupported index semantics")
-			}
-			if !errors.Is(err, errCriticalSQLiteState) {
-				t.Fatalf("unsupported readable index did not block before staging: %v", err)
-			}
-			assertRecoveryFilesUnchanged(t, saved, snapshotRecoveryFiles(t, filepath.Dir(path)))
 
-		})
+func TestSQLiteCurrentStoreAllowsExtraSchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.db")
+	db := recoveryFixtureNew(t, path, true)
+	recoveryFixtureExec(t, db, `CREATE TABLE notes(id INTEGER PRIMARY KEY);
+		ALTER TABLE requests ADD COLUMN note TEXT;
+		DROP INDEX route_activity_usage_sequence;
+		CREATE INDEX by_sequence ON route_activity_usage(sequence DESC)`)
+	recoveryFixtureClose(t, db)
+	store := openTestUsageStore(t, path)
+	if err := store.Record(recoveryFixtureRecord(0, time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	if recoveryFixtureInt(t, store.db, "SELECT count(*) FROM requests WHERE sequence=1") != 1 {
+		t.Fatal("live request missing")
 	}
 }
 
-func TestSQLiteRecoveryRejectsUnexpectedSatisfiedStateCascade(t *testing.T) {
-	for _, policy := range []int{0, recoveryPolicyVersion} {
-		name := "current"
-		if policy == 0 {
-			name = "first-upgrade"
-		}
-		t.Run(name, func(t *testing.T) {
-			root := t.TempDir()
-			path := filepath.Join(root, "usage.sqlite")
-			db := recoveryFixtureNew(t, path, true)
-			recoveryFixtureTx(t, db, func(tx *sql.Tx) {
-				r := recoveryFixtureRecord(4, recoveryFixtureNow.Add(-31*24*time.Hour))
-				recoveryFixturePut(t, tx, r)
-				recoveryFixtureExec(t, tx, "UPDATE store_state SET next_sequence=4,retention_policy_version=?,prices_json=?", policy,
-					releasedUsageFixturePrices)
-				recoveryFixtureExec(t, tx, `ALTER TABLE store_state RENAME TO old_store_state;
+func TestSQLiteHistoryDeletionPreservesSettings(t *testing.T) {
+	store := openTestUsageStore(t, filepath.Join(t.TempDir(), "usage.db"))
+	db := store.db
+	recoveryFixtureTx(t, db, func(tx *sql.Tx) {
+		recoveryFixturePut(t, tx, recoveryFixtureRecord(4, recoveryFixtureNow.Add(-31*24*time.Hour)))
+		recoveryFixtureExec(t, tx, "UPDATE store_state SET next_sequence=4,prices_json=?", releasedUsageFixturePrices)
+		recoveryFixtureExec(t, tx, `ALTER TABLE store_state RENAME TO old_store_state;
 CREATE TABLE store_state (
  id INTEGER PRIMARY KEY CHECK (id=1), storage_schema_version INTEGER NOT NULL,
  next_sequence INTEGER NOT NULL REFERENCES requests(sequence) ON DELETE CASCADE,
@@ -473,20 +445,16 @@ CREATE TABLE store_state (
 );
 INSERT INTO store_state SELECT * FROM old_store_state;
 DROP TABLE old_store_state;`)
-			})
-			recoveryFixtureIntegrity(t, db) // the dangerous reference is currently satisfied
-			recoveryFixtureClose(t, db)
-			saved := snapshotRecoveryFiles(t, root)
-			db, err := openVerifiedUsage(path, "fixture")
-			if db != nil {
-				recoveryFixtureClose(t, db)
-				t.Fatal("opened a store whose next prune can delete the price book")
-			}
-			if !errors.Is(err, errCriticalSQLiteState) {
-				t.Fatalf("foreign key did not block before staging/pruning: %v", err)
-			}
-			assertRecoveryFilesUnchanged(t, saved, snapshotRecoveryFiles(t, root))
-		})
+	})
+	if err := pruneUsageRetention(t.Context(), db, recoveryFixtureNow, "fixture"); !errors.Is(err, errCriticalSQLiteState) {
+		t.Fatalf("prune did not reject cascading settings loss: %v", err)
+	}
+	if err := store.ResetUsage(); !errors.Is(err, errCriticalSQLiteState) {
+		t.Fatalf("reset did not reject cascading settings loss: %v", err)
+	}
+	if recoveryFixtureInt(t, db, "SELECT count(*) FROM store_state WHERE prices_json IS ? AND next_sequence=4", releasedUsageFixturePrices) != 1 ||
+		recoveryFixtureInt(t, db, "SELECT count(*) FROM requests WHERE sequence=4") != 1 {
+		t.Fatal("history deletion was not rolled back")
 	}
 }
 
@@ -530,40 +498,6 @@ func TestSQLiteRecoveryLegacyMigrationRejectsUnownedSidecars(t *testing.T) {
 				t.Fatalf("not blocked before any rename: %v", err)
 			}
 			assertRecoveryFilesUnchanged(t, saved, snapshotRecoveryFiles(t, root))
-		})
-	}
-}
-func TestSQLiteRecoveryRefusesUnsupportedTableConstraints(t *testing.T) {
-	for _, fixture := range []struct{ name, requests string }{
-		{"extra-check", "sequence INTEGER PRIMARY KEY, requested_at_ns INTEGER NOT NULL, payload BLOB NOT NULL, CHECK(sequence<10)"},
-		{"extra-column-check", "sequence INTEGER PRIMARY KEY CHECK(sequence<10), requested_at_ns INTEGER NOT NULL, payload BLOB NOT NULL"},
-		{"unexpected-default", "sequence INTEGER PRIMARY KEY, requested_at_ns INTEGER NOT NULL DEFAULT 10, payload BLOB NOT NULL"},
-		{"unexpected-nullability", "sequence INTEGER PRIMARY KEY, requested_at_ns INTEGER NOT NULL, payload BLOB"},
-		{"column-order", "requested_at_ns INTEGER NOT NULL, sequence INTEGER PRIMARY KEY, payload BLOB NOT NULL"},
-	} {
-		t.Run(fixture.name, func(t *testing.T) {
-			root := t.TempDir()
-			path := filepath.Join(root, "usage.sqlite")
-			db, err := sql.Open("sqlite3", sqliteDSN(path, "DELETE"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			recoveryFixtureExec(t, db, "CREATE TABLE store_state("+releasedStateColumns+")")
-			recoveryFixtureExec(t, db, "CREATE TABLE requests("+fixture.requests+")")
-			r := recoveryFixtureRecord(4, recoveryFixtureNow)
-			recoveryFixtureExec(t, db, "INSERT INTO requests(sequence,requested_at_ns,payload) VALUES(?,?,?)", r.Sequence, r.RequestedAt.UnixNano(), recoveryFixtureJSON(t, r))
-			recoveryFixtureExec(t, db, "INSERT INTO store_state(id,storage_schema_version,next_sequence) VALUES(1,1,4)")
-			recoveryFixtureIntegrity(t, db) // all current rows satisfy the unsupported definition
-			recoveryFixtureClose(t, db)
-			before := snapshotRecoveryFiles(t, root)
-			db, err = openVerifiedUsage(path, "fixture")
-			if err == nil {
-				t.Fatal("accepted unsupported table semantics")
-			}
-			if !errors.Is(err, errCriticalSQLiteState) {
-				t.Fatalf("unknown schema did not block before upgrade: %v", err)
-			}
-			assertRecoveryFilesUnchanged(t, before, snapshotRecoveryFiles(t, root))
 		})
 	}
 }

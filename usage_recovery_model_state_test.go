@@ -1,9 +1,7 @@
 package main
 
 import (
-	"bytes"
 	"database/sql"
-	"os"
 	"testing"
 	"time"
 )
@@ -51,16 +49,15 @@ func TestSQLiteUsageIdentityRequiresReleasedModelStateAndAttribution(t *testing.
 func TestSQLiteOrdinaryAndImportedModelStatePreservePricing(t *testing.T) {
 	for _, tc := range []struct {
 		name                   string
-		malformed              bool
+		wantSkipped            int64
 		model, physical, state string
 	}{
-		{"released", false, "", "", ""},
-		{"unrecognized-model-state", true, "unknown", "", "unsupported"},
-		{"identified-physical-without-provider", true, "", "unknown", ""},
+		{"released", 0, "", "", ""},
+		{"unrecognized-model-state", 1, "unknown", "", "unsupported"},
+		{"identified-physical-without-provider", 1, "", "unknown", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := emptyImportFixture(t)
-			path, db := f.path, f.db
 			stamp := time.Now().UTC().Add(-time.Hour).Truncate(time.Minute)
 			// Historical known model literally named "unknown": no state
 			// or physical model was encoded and real pricing must survive.
@@ -79,29 +76,21 @@ func TestSQLiteOrdinaryAndImportedModelStatePreservePricing(t *testing.T) {
 			stockRead := bad
 			stockRead.recoverProviderModel()
 			if !estimateUsageCost(priced, resolver).Priced ||
-				tc.malformed && estimateUsageCost(stockRead, resolver).priceDecision != "no_physical_model" {
+				tc.wantSkipped > 0 && estimateUsageCost(stockRead, resolver).priceDecision != "no_physical_model" {
 				t.Fatal("fixture did not encode the exact stock pricing distinction")
 			}
-			recoveryFixtureTx(t, db, func(tx *sql.Tx) {
+			recoveryFixtureTx(t, f.db, func(tx *sql.Tx) {
 				for _, row := range []storedUsageRecord{priced, unknown, attemptless} {
 					recoveryFixturePut(t, tx, row)
 				}
-				if tc.malformed {
+				if tc.wantSkipped > 0 {
 					recoveryFixturePut(t, tx, bad)
 				}
 				recoveryFixtureExec(t, tx, "UPDATE store_state SET next_sequence=9,prices_json=?", recoveryFixtureJSON(t, book))
 			})
-			recoveryFixtureClose(t, f.db)
-			resetModelRouterABIState(t)
-			before := recoveryFixtureFile(t, path)
-			id := recoveryFixtureStat(t, path)
-			plugin := selectUpgradeFixture(t, f.path)
-			if plugin.store == nil {
-				t.Fatal(plugin.upgrade.failure)
-			}
-
-			if (plugin.history.skipped == 1) != tc.malformed || !bytes.Equal(before, recoveryFixtureFile(t, path)) {
-				t.Fatal("wrong omission count or changed source")
+			plugin := f.migrate(t)
+			if plugin.history.skipped != tc.wantSkipped {
+				t.Fatal("wrong omission count", plugin.history.skipped)
 			}
 			s := plugin.store
 			page, err := s.Requests(usageFilter{}, "time", "asc", 0, 10)
@@ -119,12 +108,6 @@ func TestSQLiteOrdinaryAndImportedModelStatePreservePricing(t *testing.T) {
 			}
 			if err != nil || !foundRoute {
 				t.Fatalf("released routed metric did not preserve the known-model request: %v", err)
-			}
-			if !tc.malformed {
-				if !os.SameFile(id, recoveryFixtureStat(t, path)) || len(recoveryFixtureArchives(t, path)) != 0 {
-					t.Fatal("healthy ordinary open replaced the file")
-				}
-				return
 			}
 			if recoveryFixtureInt(t, s.db, "SELECT next_sequence FROM store_state") != 9 ||
 				recoveryFixtureInt(t, s.db, "SELECT count(*) FROM requests") != 3 {

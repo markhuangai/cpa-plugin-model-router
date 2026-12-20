@@ -88,7 +88,7 @@ func TestSQLiteNativeWriterExclusion(t *testing.T) {
 			})
 		}
 	})
-	t.Run("published", func(t *testing.T) { exerciseSQLiteHotSwap(t, router, "0.7.1", true, false, release) })
+	t.Run("published", func(t *testing.T) { exerciseSQLiteHotSwap(t, router, "0.7.1", true, release) })
 }
 
 func exerciseRejectedUpgrade(t *testing.T, release []byte, days int, stage string) {
@@ -127,7 +127,7 @@ func exerciseRejectedUpgrade(t *testing.T, release []byte, days int, stage strin
 	if !time.Now().Before(crossing) {
 		t.Fatal("fixture missed the seven-day boundary before committing")
 	}
-	assertStockHotSwapSeed(t, path, protected, 1)
+	assertStockHotSwapSeed(t, path, protected)
 	var once sync.Once
 	unblock := func() { once.Do(func() { close(f.release) }) }
 	t.Cleanup(unblock)

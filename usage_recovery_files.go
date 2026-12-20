@@ -118,8 +118,10 @@ func rejectSQLiteMigrationArtifacts(path string) error {
 
 // A missing primary next to any prior recovery set is never a first install.
 func rejectRecoverySidecars(path string) error {
-	if _, err := sqliteAdmissionSidecars(path); err != nil {
-		return err
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if err := absentRecoveryFile(path + suffix); err != nil {
+			return err
+		}
 	}
 	// Missing main plus a verified quarantine means prior use. A case or
 	// normalization variant may designate the same archive on this volume.
@@ -174,13 +176,4 @@ func removeSynced(path string) error {
 		return err
 	}
 	return syncParentDirectory(path)
-}
-
-func requireBareRecoveryMain(path string) error {
-	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
-		if err := absentRecoveryFile(path + suffix); err != nil {
-			return err
-		}
-	}
-	return nil
 }

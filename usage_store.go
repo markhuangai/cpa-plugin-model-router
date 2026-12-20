@@ -432,7 +432,11 @@ func (store *usageStore) ResetUsage() error {
 		_, err = transaction.Exec(`DELETE FROM route_activity`)
 	}
 	if err == nil {
-		_, err = transaction.Exec(`UPDATE store_state SET next_sequence = 0, last_prune_day = NULL WHERE id = 1`)
+		var n int64
+		n, err = retentionExec(transaction, `UPDATE store_state SET next_sequence = 0, last_prune_day = NULL WHERE id = 1`)
+		if err == nil && n != 1 {
+			err = errCriticalSQLiteState
+		}
 	}
 	if err != nil {
 		if transaction != nil {

@@ -398,7 +398,7 @@ func exerciseUpgradeHandoff(t *testing.T, release []byte) {
 		if i == 0 {
 			selected = choice
 			saveUpgradeSettings(t, f.baseURL)
-		} else if choice.ID != selected.ID || choice.DestinationID != selected.DestinationID {
+		} else if choice.ID != selected.ID || choice.Destination != selected.Destination {
 			t.Fatal("changed generation on reload")
 		}
 		if got := getSmokeManagementJSON[dashboardPreferences](t, f.baseURL, modelRouterUsageBasePath+"/preferences"); got.RequestPageSize != 17 {

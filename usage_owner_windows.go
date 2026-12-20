@@ -46,21 +46,11 @@ func usageFileLinks(f *os.File) (uint64, error) {
 	// A short 8.3 name may address the same file without increasing the
 	// hard-link count, but would cause us to append ".lock" to the wrong name.
 	// Confirm the normalized basename on the opened handle before SQLite IO.
-	var small [260]uint16
-	buf := small[:]
-	const fileNameNormalized = 0
-	n, err := windows.GetFinalPathNameByHandle(handle, &buf[0], uint32(len(buf)), fileNameNormalized)
+	name, err := usageWindowsFinalName(handle)
 	if err != nil {
 		return 0, err
 	}
-	if n >= uint32(len(buf)) && n < 32768 {
-		buf = make([]uint16, n+1)
-		n, err = windows.GetFinalPathNameByHandle(handle, &buf[0], uint32(len(buf)), fileNameNormalized)
-	}
-	if err != nil {
-		return 0, err
-	}
-	if n == 0 || n >= uint32(len(buf)) || !strings.EqualFold(filepath.Base(windows.UTF16ToString(buf[:n])), filepath.Base(f.Name())) {
+	if !strings.EqualFold(filepath.Base(name), filepath.Base(f.Name())) {
 		return 0, errUsageOwnerIdentity
 	}
 	return uint64(info.NumberOfLinks), nil

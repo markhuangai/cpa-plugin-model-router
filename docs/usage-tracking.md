@@ -84,7 +84,7 @@ One runtime holds the database lock until its last SQLite connection closes. Loc
 
 ### Verified open and recovery
 
-On a current database, startup checks the schema, sequence, saved prices and preferences and runs SQLite `quick_check`. It does not decode every history row. Writes use `synchronous=FULL`. Keep a consistent backup of the complete closed file set. SQLite cannot establish whether files from separate backups belong together.
+Startup checks the storage version, required columns, request sequence key, saved prices and preferences. Extra tables and indexes are allowed. The router also runs SQLite `quick_check` on the active database. Custom constraints and triggers can still change write behavior. Keep a consistent backup before upgrading.
 
 #### Upgrading a legacy SQLite database
 
@@ -95,9 +95,9 @@ On a current database, startup checks the schema, sequence, saved prices and pre
 
 **If migration stops**, check `model_router.storage.migration` logs for the operation ID. Invalid settings, an unsafe sequence or unverified ownership block activation. Physical corruption in the active database stops tracking and edits. Routing remains available. Preserve all files and inspect a consistent backup before attempting repairs.
 
-**If history is pending**, correct transient issues such as low disk space and reload the plugin with the same path. The router reopens the selected database immediately and rescans the original, skipping already imported IDs. It never recopies settings. A missing or changed source keeps reset locked. Unreadable legacy request pages leave a permanent partial-history warning. Committed batches survive and reset becomes available once the outcome is saved. Completed and partial imports never replay after reset.
+**If history is pending**, correct transient issues such as low disk space and reload the plugin. The router reopens the active database immediately and rescans the original up to the saved sequence limit. It skips existing IDs and leaves live requests and settings alone. A missing source or one below the saved limit keeps reset locked. If a legacy page is unreadable, the router keeps committed batches and displays a partial-history warning. Reset becomes available once the complete or partial outcome is saved. Neither outcome replays after reset.
 
-Keep the original, the entire `<data_path>.router-upgrade-v1*` set (including the lock), and all SQLite sidecars together. Earlier dated selections still use their dated database and activation records. Never remove markers to force a retry or point an old plugin at the original for rollback. It can lack later usage and edits.
+**When restoring a backup**, close the plugin and restore the original, the entire `<data_path>.router-upgrade-v1*` set and SQLite sidecars from one backup. Preserve private permissions. The router derives the active path from `data_path` and accepts new file IDs after a restore. It cannot tell whether otherwise compatible files came from different backups. Dated databases from unpublished builds are unsupported. If the active database is missing or selection records conflict, preserve the files and check the dashboard warning. Never delete markers to force a retry or revert to the original, which can lack later usage and edits.
 
 ### v0.3 to v0.4 migration
 

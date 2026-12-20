@@ -85,7 +85,7 @@ func TestMigrationRegistrationAndRollback(t *testing.T) {
 }
 
 func TestMigrationMissingHistoryAndUnselectedCandidate(t *testing.T) {
-	for _, fixture := range []string{"attempt", "wal", "shm", "journal"} {
+	for _, fixture := range []string{"attempt", "dated", "wal", "shm", "journal"} {
 		t.Run(fixture, func(t *testing.T) {
 			resetModelRouterABIState(t)
 			path := filepath.Join(t.TempDir(), "usage.db")
@@ -93,6 +93,8 @@ func TestMigrationMissingHistoryAndUnselectedCandidate(t *testing.T) {
 				if err := createRecoveryDirectory(upgradeDirectory(path)); err != nil {
 					t.Fatal(err)
 				}
+			} else if fixture == "dated" {
+				recoveryFixtureWriteNew(t, upgradeDirectory(path)+".selected", []byte("obsolete"))
 			} else {
 				recoveryFixtureWriteNew(t, path+"-"+fixture, []byte("orphan"))
 			}
@@ -198,6 +200,21 @@ func TestMigrationDurableActivation(t *testing.T) {
 		t.Fatal(err)
 	}
 	resetModelRouterABIState(t)
+	if err := os.Rename(m.Destination, m.Destination+".backup"); err != nil {
+		t.Fatal(err)
+	}
+	recoveryFixtureWriteNew(t, m.Destination, recoveryFixtureFile(t, m.Destination+".backup"))
+	if err := restrictNewRecoveryMarker(m.Destination); err != nil {
+		t.Fatal(err)
+	}
+	// A restored selection written by an earlier build can still name a different machine's files.
+	old := recoveryFixtureJSON(t, map[string]any{
+		"ID": selection.ID, "Sequence": selection.Sequence, "Status": selection.Status, "Skipped": selection.Skipped,
+		"Source": source + ".retained", "Destination": m.Destination + ".backup", "SourceID": "old", "DestinationID": "stale",
+	})
+	if err := os.WriteFile(filepath.Join(root, "selection.json"), old, 0600); err != nil {
+		t.Fatal(err)
+	}
 	second := selectUpgradeFixture(t, source)
 	if second.history == nil || second.history.verified.ID != m.ID || second.store.path != m.Destination {
 		t.Fatal("restart switched generation")
@@ -266,33 +283,8 @@ func TestMigrationRejectsEditsUntilReady(t *testing.T) {
 	}
 }
 
-func TestMigrationColdLegacy(t *testing.T) {
+func TestMigrationRequiresCleanClose(t *testing.T) {
 	if !needsLegacyImport(errors.Join(errLegacyImport, nil)) || needsLegacyImport(errors.Join(errLegacyImport, errUsageOwnerClose)) {
 		t.Fatal("cold handoff requires a clean close")
-	}
-	for _, tc := range []string{"v0.4.0", "v0.5.9", "v0.7.1", "invalid prices"} {
-		t.Run(tc, func(t *testing.T) {
-			resetModelRouterABIState(t)
-			f := seedReleasedUsageFixture(t, tc)
-			recoveryFixtureExec(t, f.db, "INSERT INTO requests VALUES(8,?,'bad')", f.stamp.UnixNano())
-			if tc == "invalid prices" {
-				recoveryFixtureExec(t, f.db, "UPDATE store_state SET prices_json='bad'")
-			}
-			recoveryFixtureClose(t, f.db)
-			before := recoveryFixtureFile(t, f.path)
-			p := selectUpgradeFixture(t, f.path)
-			if !bytes.Equal(before, recoveryFixtureFile(t, f.path)) {
-				t.Fatal("legacy file changed")
-			}
-			if tc == "invalid prices" {
-				if p.store != nil || p.upgrade.failure == nil || absentRecoveryFile(upgradeDirectory(f.path)) != nil {
-					t.Fatal("activated invalid settings")
-				}
-				return
-			}
-			if p.history == nil || p.history.skipped != 1 || p.store.path == f.path || recoveryFixtureInt(t, p.store.db, "SELECT count(*) FROM requests WHERE sequence=7 AND payload=?", f.record) != 1 || recoveryFixtureInt(t, p.store.db, "SELECT next_sequence FROM store_state") != 27 {
-				t.Fatal("wrong recovery result")
-			}
-		})
 	}
 }

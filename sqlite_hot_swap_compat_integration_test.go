@@ -31,25 +31,17 @@ func TestSQLiteHotSwapPreservesHealthyDatabaseWithCLIProxyAPI(t *testing.T) {
 	t.Setenv("GOENV", "off")
 	t.Setenv("GOFLAGS", "")
 	t.Run("candidate_to_candidate", func(t *testing.T) {
-		exerciseSQLiteHotSwap(t, ".", pluginVersion, false, false, nil)
+		exerciseSQLiteHotSwap(t, ".", pluginVersion, false, nil)
 	})
-	for _, tc := range []struct {
-		name      string
-		prunedGap bool
-	}{
-		{"v071_to_candidate_clean_wal_with_ordinary_request_held", false},
-		{"v071_to_candidate_released_pruner_gap_with_ordinary_request_held", true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			source := os.Getenv("MODEL_ROUTER_V071_SOURCE")
-			if source == "" {
-				t.Skip("set MODEL_ROUTER_V071_SOURCE to the clean exact v0.7.1 checkout")
-			}
-			root := verifiedV071FixtureSource(t, source)
-			exerciseSQLiteHotSwap(t, root, "0.7.1", true, tc.prunedGap, nil)
-			_ = verifiedV071FixtureSource(t, root)
-		})
-	}
+	t.Run("v071_to_candidate_with_ordinary_request_held", func(t *testing.T) {
+		source := os.Getenv("MODEL_ROUTER_V071_SOURCE")
+		if source == "" {
+			t.Skip("set MODEL_ROUTER_V071_SOURCE to the clean exact v0.7.1 checkout")
+		}
+		root := verifiedV071FixtureSource(t, source)
+		exerciseSQLiteHotSwap(t, root, "0.7.1", true, nil)
+		verifiedV071FixtureSource(t, root)
+	})
 }
 
 func verifiedV071FixtureSource(t *testing.T, source string) string {
@@ -84,20 +76,16 @@ func verifiedUpgradeSource(t *testing.T, source, commit string) string {
 	return root
 }
 
-func exerciseSQLiteHotSwap(t *testing.T, source, oldVersion string, legacy, prunedGap bool, published []byte) {
+func exerciseSQLiteHotSwap(t *testing.T, source, oldVersion string, legacy bool, published []byte) {
 	t.Helper()
 	const nextVersion = "9.90.2"
 	if oldVersion == nextVersion {
 		t.Fatal("the two fixture versions must be distinct")
 	}
 	path := filepath.Join(t.TempDir(), "usage.db")
-	releaseVersion, legacyPruner := "", ""
+	releaseVersion := ""
 	if legacy {
 		releaseVersion = oldVersion
-	}
-	if prunedGap {
-		// Build the stock pruner before starting the live synthetic route.
-		legacyPruner = buildPinnedV071BoundaryPruner(t, source)
 	}
 	f := launchRoutingFixture(t, source, releaseVersion, fmt.Sprintf(`
       data_path: %q
@@ -168,7 +156,7 @@ func exerciseSQLiteHotSwap(t *testing.T, source, oldVersion string, legacy, prun
 	}
 	var pending chan response
 	var release func()
-	var expired, boundary storedUsageRecord
+	var expired storedUsageRecord
 	var expiredURL, heldID string
 	if legacy {
 		if hotSwapHasCurrentPolicy(t, path) {
@@ -197,21 +185,10 @@ func exerciseSQLiteHotSwap(t *testing.T, source, oldVersion string, legacy, prun
 		}()
 		heldID = waitForActivity(t, f.baseURL, "live", "still-running").ID
 		waitForHeldDispatch(t, f)
-		// Both stock fixtures retain their prior ordinary request and the
+		// The old library retains its prior ordinary request and the
 		// completed 31-day control with correct aggregates before update.
-		assertStockHotSwapSeed(t, path, old, 1)
-		assertStockHotSwapSeed(t, path, expired, 1)
-		if prunedGap {
-			// The old stock image is still serving its held ordinary
-			// request. Its exact independently built pruner removes the
-			// earliest-minute aggregate before the candidate opens. This
-			// does not arrange a legacy commit DURING the new snapshot.
-			stamp := time.Now().UTC().AddDate(0, 0, -365).Truncate(time.Minute).Add(40 * time.Second)
-			boundary = seedStockHotSwapUsage(t, path, stamp, "legacy-boundary-proof")
-			assertStockHotSwapSeed(t, path, boundary, 1)
-			runPinnedV071BoundaryPruner(t, legacyPruner, path, stamp, boundary.Sequence, 365)
-			assertStockHotSwapSeed(t, path, boundary, 0)
-		}
+		assertStockHotSwapSeed(t, path, old)
+		assertStockHotSwapSeed(t, path, expired)
 	}
 	requestHotSwapVersion(t, f, staged, nextVersion)
 	// A saved setting or a routed HTTP 200 alone would also pass on a stock rollback.
@@ -275,7 +252,7 @@ func exerciseSQLiteHotSwap(t *testing.T, source, oldVersion string, legacy, prun
 	if legacy {
 		wantCalls = []string{"west/shared", "west/held", "west/sibling"}
 	}
-	if fresh.Sequence <= old.Sequence || legacy && (fresh.Sequence <= expired.Sequence || fresh.Sequence <= boundary.Sequence) || !slices.Equal(f.calls(), wantCalls) {
+	if fresh.Sequence <= old.Sequence || legacy && fresh.Sequence <= expired.Sequence || !slices.Equal(f.calls(), wantCalls) {
 		t.Fatalf("old sequence=%d expired sequence=%d new sequence=%d provider calls=%v", old.Sequence, expired.Sequence, fresh.Sequence, f.calls())
 	}
 
@@ -317,11 +294,8 @@ func exerciseSQLiteHotSwap(t *testing.T, source, oldVersion string, legacy, prun
 			recoveryFixtureInt(t, sourceDB, "SELECT count(*) FROM requests WHERE sequence=?", fresh.Sequence) != 0 {
 			t.Fatal("expected late activity only on the source and fresh usage only on the destination")
 		}
-		assertStockHotSwapSeed(t, path, old, 1)
-		assertStockHotSwapSeed(t, path, expired, 1)
-		if prunedGap {
-			assertStockHotSwapSeed(t, path, boundary, 0)
-		}
+		assertStockHotSwapSeed(t, path, old)
+		assertStockHotSwapSeed(t, path, expired)
 		if !hotSwapHasCurrentPolicy(t, selected) || os.SameFile(after, recoveryFixtureStat(t, selected)) {
 			t.Fatal("lost migration destination after shutdown")
 		}
@@ -351,9 +325,7 @@ func exerciseSQLiteHotSwap(t *testing.T, source, oldVersion string, legacy, prun
 			t.Fatal("missing fresh activity or stale legacy activity on destination")
 		}
 		assertLegacyHotExpiryRemoved(t, db, expired)
-		if prunedGap {
-			assertLegacyHotExpiryRemoved(t, db, boundary)
-		}
+
 	}
 	for query, want := range checks {
 		var got string
@@ -444,7 +416,7 @@ func legacyFixtureMinute(t *testing.T, r storedUsageRecord) ([]byte, []byte) {
 	return append(key, recoveryFixtureJSON(t, fields)...), recoveryFixtureJSON(t, m)
 }
 
-func assertStockHotSwapSeed(t *testing.T, path string, record storedUsageRecord, wantAggregate int64) {
+func assertStockHotSwapSeed(t *testing.T, path string, record storedUsageRecord) {
 	t.Helper()
 	db, err := sql.Open("sqlite3", sqliteReadOnlyDSN(path))
 	if err != nil {
@@ -453,8 +425,8 @@ func assertStockHotSwapSeed(t *testing.T, path string, record storedUsageRecord,
 	defer recoveryFixtureClose(t, db)
 	key, _ := legacyFixtureMinute(t, record)
 	if recoveryFixtureInt(t, db, "SELECT count(*) FROM requests WHERE sequence=?", record.Sequence) != 1 ||
-		recoveryFixtureInt(t, db, "SELECT count(*) FROM minute_aggregates WHERE key=?", key) != wantAggregate {
-		t.Fatalf("stock native fixture did not prove raw history and aggregate presence=%d before update", wantAggregate)
+		recoveryFixtureInt(t, db, "SELECT count(*) FROM minute_aggregates WHERE key=?", key) != 1 {
+		t.Fatal("missing legacy request or aggregate")
 	}
 }
 

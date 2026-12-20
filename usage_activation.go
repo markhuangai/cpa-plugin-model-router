@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -17,24 +16,22 @@ import (
 var errStaleActivation = errors.New("migration selection is no longer current")
 
 type usageImport struct {
-	ID, Source, Destination, SourceID, DestinationID string
-	Sequence                                         int64
-	Status                                           string
-	Skipped                                          int64
+	ID          string
+	Sequence    int64
+	Status      string
+	Skipped     int64
+	Destination string `json:"-"`
 }
 
-func privateImportID(path string) (string, error) {
+func privateImportFile(path string) (os.FileInfo, error) {
 	info, err := usageFileIdentity(path)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
-		return "", errRecoveryPrivacy
+		return nil, errRecoveryPrivacy
 	}
-	if err = verifyRecoveryPrivateAccess(path, false); err != nil {
-		return "", err
-	}
-	return upgradeFileID(path, info)
+	return info, verifyRecoveryPrivateAccess(path, false)
 }
 
 func writeUpgradeReceipt(path string, value usageImport) (result error) {
@@ -57,7 +54,7 @@ func writeUpgradeReceipt(path string, value usageImport) (result error) {
 	if err = errors.Join(err, f.Close()); err != nil {
 		return err
 	}
-	if _, err = privateImportID(tmp); err != nil {
+	if _, err = privateImportFile(tmp); err != nil {
 		return err
 	}
 	if err = os.Rename(tmp, path); err != nil {
@@ -67,90 +64,48 @@ func writeUpgradeReceipt(path string, value usageImport) (result error) {
 	return syncParentDirectory(path)
 }
 
-func readUpgradeReceipt(path string, value any) error {
-	before, err := privateImportID(path)
-	if err != nil {
-		return err
-	}
-	f, err := openLegacyReadOnly(path)
-	if err != nil {
-		return err
-	}
-	info, err := f.Stat()
-	if err == nil {
-		var id string
-		id, err = upgradeFileID(path, info)
-		if id != before {
-			err = errors.Join(errRecoveryIdentity, err)
-		}
-	}
-	var raw []byte
-	if err == nil {
-		raw, err = io.ReadAll(io.LimitReader(f, 65537))
-	}
-	if err = errors.Join(err, f.Close()); err != nil {
-		return err
-	}
-	if len(raw) > 65536 || json.Unmarshal(raw, value) != nil {
-		return errRecoveryJournal
-	}
-	canonical, err := json.Marshal(value)
-	if err != nil || !bytes.Equal(bytes.TrimSpace(raw), canonical) {
-		return errRecoveryJournal
-	}
-	after, err := privateImportID(path)
-	if err != nil || after != before {
-		return errors.Join(errRecoveryIdentity, err)
-	}
-	return nil
-}
-
 func selectedUsage(source string) (*usageImport, error) {
 	root := upgradeDirectory(source)
 	if err := privateRecoveryDir(root); err != nil {
 		return nil, err
 	}
-	m := new(usageImport)
-	if absentRecoveryFile(root+".selected") != nil {
-		if absentRecoveryFile(filepath.Join(root, "selection.json")) != nil {
-			return nil, errRecoveryJournal
-		}
-		// Earlier builds published a dated store and two identical activation records.
-		var old struct {
-			Import struct {
-				ID, Source, Destination, DestinationID string
-				Reference                              time.Time
-			}
-		}
-		var raw, committed json.RawMessage
-		if readUpgradeReceipt(root+".selected", &raw) != nil || readUpgradeReceipt(filepath.Join(root, "activated.json"), &committed) != nil || !bytes.Equal(raw, committed) || json.Unmarshal(raw, &old) != nil {
-			return nil, errRecoveryJournal
-		}
-		prev := old.Import
-		if prev.Destination != source+"."+prev.Reference.UTC().Format("20060102")+"."+prev.ID+".db" {
-			return nil, errRecoveryIdentity
-		}
-		m.ID, m.Source, m.Destination, m.DestinationID, m.Status = prev.ID, prev.Source, prev.Destination, prev.DestinationID, "complete"
-	} else {
-		if err := readUpgradeReceipt(filepath.Join(root, "selection.json"), m); err != nil {
-			return nil, err
-		}
-		if m.Destination != filepath.Join(root, "usage.db") || m.SourceID == "" || m.SourceID == m.DestinationID || m.Sequence < 0 || m.Skipped < 0 || m.Status != "pending" && m.Status != "partial" && m.Status != "complete" {
-			return nil, errRecoveryJournal
-		}
+	if err := absentRecoveryFile(root + ".selected"); err != nil {
+		return nil, errRecoveryJournal
 	}
-	if !validRecoveryID(m.ID) || m.Source != source {
-		return nil, errRecoveryIdentity
+	path := filepath.Join(root, "selection.json")
+	before, err := privateImportFile(path)
+	if err != nil {
+		return nil, err
 	}
-	if id, err := privateImportID(m.Destination); err != nil || id != m.DestinationID {
-		return nil, errors.Join(errUsageOwnerIdentity, err)
+	f, err := openLegacyReadOnly(path)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil || !os.SameFile(info, before) {
+		return nil, errors.Join(errRecoveryIdentity, err, f.Close())
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, 65537))
+	if err = errors.Join(err, f.Close(), verifySnapshotIdentity(path, before)); err != nil {
+		return nil, err
+	}
+	// Earlier selection.json files include absolute paths and physical file IDs.
+	// Always derive the destination from the configured path, including after a restore.
+	m := &usageImport{Destination: filepath.Join(root, "usage.db")}
+	fields, ok := recoveryJSONMembers(raw)
+	if len(raw) > 65536 || !ok || !requiredRecoveryMembers(fields, "ID", "Sequence", "Status", "Skipped") ||
+		json.Unmarshal(fields["ID"], &m.ID) != nil || !validRecoveryID(m.ID) ||
+		json.Unmarshal(fields["Sequence"], &m.Sequence) != nil || m.Sequence < 0 ||
+		json.Unmarshal(fields["Skipped"], &m.Skipped) != nil || m.Skipped < 0 ||
+		json.Unmarshal(fields["Status"], &m.Status) != nil || m.Status != "pending" && m.Status != "partial" && m.Status != "complete" {
+		return nil, errRecoveryJournal
 	}
 	return m, nil
 }
 
 // Publish the directory and its binding together, before the first live write.
-func (u *usageUpgrade) publish(ctx context.Context, m *usageImport, state recoveryState) error {
-	root := upgradeDirectory(m.Source)
+func (u *usageUpgrade) publish(ctx context.Context, source string, m *usageImport, state recoveryState) error {
+	root := upgradeDirectory(source)
 	stage := root + ".pending-" + u.id
 	if err := createRecoveryDirectory(stage); err != nil {
 		return err
@@ -169,11 +124,12 @@ func (u *usageUpgrade) publish(ctx context.Context, m *usageImport, state recove
 	if err = restrictNewRecoveryMarker(path); err != nil {
 		return err
 	}
-	if m.DestinationID, err = privateImportID(path); err != nil {
+	staged, err := privateImportFile(path)
+	if err != nil {
 		return err
 	}
 	if err = withRecoverySnapshot(path, func(tx *sql.Tx) error {
-		_, got, e := readRecoveryLayout(tx)
+		got, e := readCurrentState(tx)
 		if e != nil {
 			return e
 		}
@@ -191,13 +147,13 @@ func (u *usageUpgrade) publish(ctx context.Context, m *usageImport, state recove
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	if err = verifySnapshotIdentity(m.Source, u.original); err != nil {
+	if err = verifySnapshotIdentity(source, u.original); err != nil {
 		return err
 	}
 	if err = renameLegacyNoReplace(stage, root); err != nil {
 		return err
 	}
-	return syncParentDirectory(root)
+	return errors.Join(syncParentDirectory(root), verifySnapshotIdentity(filepath.Join(root, "usage.db"), staged))
 }
 
 func checkImportWriter(ctx context.Context, db *sql.DB) error {
@@ -258,6 +214,10 @@ func (u *usageUpgrade) resume(ctx context.Context) (result error) {
 		if err := rejectOfflineArtifacts(m.Destination); err != nil {
 			return err
 		}
+		before, e := privateImportFile(m.Destination)
+		if e != nil {
+			return e
+		}
 		store, err = openUsageStore(m.Destination)
 		if err != nil {
 			return err
@@ -265,9 +225,8 @@ func (u *usageUpgrade) resume(ctx context.Context) (result error) {
 		h := store.current.Load()
 		h.upgradeGuard = guard
 		guard = nil
-		id, e := privateImportID(m.Destination)
-		if e != nil || id != m.DestinationID || h.path != m.Destination {
-			return errors.Join(errUsageOwnerIdentity, e, store.Close())
+		if h.path != m.Destination || !os.SameFile(before, h.file) {
+			return errors.Join(errUsageOwnerIdentity, store.Close())
 		}
 		if m.Status == "pending" {
 			var high int64
@@ -287,32 +246,32 @@ func (u *usageUpgrade) resume(ctx context.Context) (result error) {
 		}
 	}
 	var outcome usageImport
-	err = u.withLegacy(ctx, source, func(q usageQuery, id string) error {
+	err = u.withLegacy(ctx, source, func(q usageQuery) error {
+		legacy, e := q.legacyLayout()
+		if e != nil {
+			return e
+		}
+		if !legacy {
+			return errCriticalSQLiteState
+		}
 		if fresh {
-			schema, e := q.schema()
+			state, e := q.settings(legacy)
 			if e != nil {
 				return e
 			}
-			if !schema["released_state_before_policy"] {
-				return errCriticalSQLiteState
-			}
-			state, e := q.settings(schema)
-			if e != nil {
-				return e
-			}
-			m = &usageImport{ID: u.id, Source: source, SourceID: id, Sequence: state.Sequence, Status: "pending", Destination: filepath.Join(root, "usage.db")}
-			if e = u.publish(ctx, m, state); e != nil {
+			m = &usageImport{ID: u.id, Sequence: state.Sequence, Status: "pending"}
+			if e = u.publish(ctx, source, m, state); e != nil {
 				return e
 			}
 			if e = activate(); e != nil {
 				return e
 			}
 		} else {
-			v, e := q.singleton("SELECT next_sequence FROM store_state", 1)
+			v, e := q.singleton("SELECT storage_schema_version,next_sequence FROM store_state WHERE id=1", 2)
 			if e != nil {
 				return e
 			}
-			if high, ok := v[0].(int64); !ok || high < m.Sequence {
+			if high, ok := v[1].(int64); v[0] != int64(usageStorageSchemaVersion) || !ok || high < m.Sequence {
 				return errUsageOwnerIdentity
 			}
 		}

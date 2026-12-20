@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -58,10 +57,10 @@ CREATE TABLE IF NOT EXISTS route_activity_usage (
 	)`
 
 type releasedUsageFixture struct {
-	path        string
-	db          *sql.DB
-	stamp       time.Time
-	key, record []byte
+	path   string
+	db     *sql.DB
+	stamp  time.Time
+	record []byte
 }
 
 const releasedUsageFixturePrices = `{"schema_version":1,"revision":17,"prices":{"fixture/model":{"input":1.25,"output":0,"cache_read":0,"cache_creation":0}},"sync_settings":{"provider_priority":null,"ignored_suffixes":null,"mappings":null}}`
@@ -111,7 +110,24 @@ func seedReleasedUsageFixtureAt(t *testing.T, layout string, stamp time.Time) re
 			recoveryFixtureOperation(t, tx, recoveryFixtureRecord(7, stamp))
 		}
 	})
-	return releasedUsageFixture{path: path, db: db, stamp: stamp, key: key, record: record}
+	return releasedUsageFixture{path: path, db: db, stamp: stamp, record: record}
+}
+
+func (f releasedUsageFixture) migrate(t *testing.T) *modelRouterPlugin {
+	t.Helper()
+	recoveryFixtureClose(t, f.db)
+	before := recoveryFixtureFile(t, f.path)
+	id := recoveryFixtureStat(t, f.path)
+	resetModelRouterABIState(t)
+	plugin := selectUpgradeFixture(t, f.path)
+	if plugin.store == nil {
+		t.Fatal(plugin.upgrade.failure)
+	}
+	if plugin.store.path == f.path || !os.SameFile(id, recoveryFixtureStat(t, f.path)) ||
+		!bytes.Equal(before, recoveryFixtureFile(t, f.path)) || len(recoveryFixtureArchives(t, f.path)) != 0 {
+		t.Fatal("migration changed the original database")
+	}
+	return plugin
 }
 
 func TestMigrationColdReleasedLayouts(t *testing.T) {
@@ -121,25 +137,14 @@ func TestMigrationColdReleasedLayouts(t *testing.T) {
 			if have := recoveryFixtureInt(t, fixture.db, "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name LIKE 'route_activity%'"); (release == "v0.7.1" && have != 4) || (release != "v0.7.1" && have != 0) {
 				t.Fatal("fixture does not match its pinned release")
 			}
-			old := recoveryFixtureStat(t, fixture.path)
-			resetModelRouterABIState(t)
-			plugin := selectUpgradeFixture(t, fixture.path)
-			if plugin.store == nil || plugin.store.path == fixture.path || !os.SameFile(old, recoveryFixtureStat(t, fixture.path)) {
-				t.Fatal("expected separate verified destination")
-			}
+			recoveryFixtureExec(t, fixture.db, "INSERT INTO requests VALUES(8,?,'bad')", fixture.stamp.UnixNano())
+			plugin := fixture.migrate(t)
 			store := plugin.store
-			var err error
-			var rawRequest, prices, prefs []byte
-			if err = store.db.QueryRow("SELECT payload FROM requests WHERE sequence=7").Scan(&rawRequest); err != nil {
-				t.Fatal(err)
-			}
-			if err = store.db.QueryRow("SELECT prices_json,preferences_json FROM store_state WHERE id=1").Scan(&prices, &prefs); err != nil {
-				t.Fatal(err)
-			}
-			if !bytes.Equal(rawRequest, fixture.record) || recoveryFixtureInt(t, store.db, "SELECT count(*) FROM sqlite_schema WHERE name='minute_aggregates'") != 0 ||
-				string(prices) != releasedUsageFixturePrices || string(prefs) != releasedUsageFixturePrefs ||
-				recoveryFixtureInt(t, store.db, "SELECT next_sequence FROM store_state WHERE id=1") != 27 {
-				t.Fatal("historic request, schema, price, preferences or sequence changed")
+			if plugin.history.skipped != 1 ||
+				recoveryFixtureInt(t, store.db, "SELECT count(*) FROM requests WHERE sequence=7 AND payload=?", fixture.record) != 1 ||
+				recoveryFixtureInt(t, store.db, "SELECT count(*) FROM sqlite_schema WHERE name='minute_aggregates'") != 0 ||
+				recoveryFixtureInt(t, store.db, "SELECT count(*) FROM store_state WHERE id=1 AND next_sequence=27 AND prices_json IS ? AND preferences_json IS ?", []byte(releasedUsageFixturePrices), releasedUsageFixturePrefs) != 1 {
+				t.Fatal("unexpected history, schema, settings or sequence")
 			}
 			page, err := store.Requests(usageFilter{From: fixture.stamp.Add(-time.Minute), To: fixture.stamp.Add(time.Minute)}, "time", "asc", 0, 10)
 			if err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].Sequence != 7 {
@@ -162,7 +167,7 @@ func TestMigrationColdReleasedLayouts(t *testing.T) {
 			if recoveryFixtureInt(t, store.db, "SELECT count(*) FROM route_activity_usage WHERE operation_id='new-ordinary-route' AND sequence=28") != 1 {
 				t.Fatal("imported database did not accept linked activity")
 			}
-			if len(recoveryFixtureArchives(t, fixture.path)) != 0 || absentRecoveryFile(recoveryMarkerName(fixture.path)) != nil {
+			if absentRecoveryFile(recoveryMarkerName(fixture.path)) != nil {
 				t.Fatal("ordinary additive schema enablement started raw recovery")
 			}
 			recoveryFixtureIntegrity(t, store.db)
@@ -170,72 +175,37 @@ func TestMigrationColdReleasedLayouts(t *testing.T) {
 	}
 }
 
-func TestSQLiteOrdinaryOpenDoesNotPromoteUnprovedReleasedLookalikes(t *testing.T) {
-	const retentionScheduleDDL = "CREATE TABLE " + retentionScheduleTable + " (" + retentionScheduleColumns + ")"
-	const activityAndIndex = releasedActivityFixtureDDL + ";" + activityUsageSequenceDDL + ";"
-	for _, tc := range []struct {
-		name, mutation string
-		want           error
-	}{
-		{"partial-routing-schema", "CREATE TABLE route_activity_owners(id TEXT PRIMARY KEY,heartbeat_ns INTEGER NOT NULL)", errCriticalSQLiteState},
-		{"missing-core-index", "DROP INDEX minute_aggregates_minute", errCriticalSQLiteState},
-		{"foreign-table", "CREATE TABLE unrelated_store(id INTEGER PRIMARY KEY)", errCriticalSQLiteState},
-
-		{"schedule-without-activity", retentionScheduleDDL + "; INSERT INTO usage_retention_schedule VALUES(1,'2026-12-18')", errCriticalSQLiteState},
-		{"unrecognized-schedule-definition", activityAndIndex + "CREATE TABLE usage_retention_schedule(id INTEGER PRIMARY KEY, completed_utc_day TEXT NOT NULL, foreign_flag BLOB)", errCriticalSQLiteState},
-		{"empty-schedule-singleton", activityAndIndex + retentionScheduleDDL, errCriticalSQLiteState},
-		{"invalid-schedule-date", activityAndIndex + retentionScheduleDDL + "; INSERT INTO usage_retention_schedule VALUES(1,'not-a-utc-date')", errCriticalSQLiteState},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fixture := seedReleasedUsageFixture(t, "v0.5.9")
-			recoveryFixtureExec(t, fixture.db, tc.mutation)
-			var before, after string
-			const catalog = "SELECT group_concat(sql, ';') FROM (SELECT sql FROM sqlite_schema ORDER BY type,name)"
-			if err := fixture.db.QueryRow(catalog).Scan(&before); err != nil {
-				t.Fatal(err)
-			}
-			old := recoveryFixtureStat(t, fixture.path)
-			store, err := openUsageStore(fixture.path)
-			if store != nil {
-				_ = store.Close()
-				t.Fatal("unproved schema was upgraded")
-			}
-			if !errors.Is(err, tc.want) {
-				t.Fatalf("wrong refusal: %v", err)
-			}
-			if err = fixture.db.QueryRow(catalog).Scan(&after); err != nil || before != after ||
-				!os.SameFile(old, recoveryFixtureStat(t, fixture.path)) || len(recoveryFixtureArchives(t, fixture.path)) != 0 ||
-				absentRecoveryFile(recoveryMarkerName(fixture.path)) != nil {
-				t.Fatalf("refusal changed the source schema, identity or recovery state: %v", err)
-			}
-		})
+func TestMigrationIgnoresUnusedSchema(t *testing.T) {
+	f := seedReleasedUsageFixture(t, "v0.5.9")
+	recoveryFixtureExec(t, f.db, `DROP TABLE minute_aggregates;
+		DROP INDEX requests_requested_at_sequence;
+		CREATE TABLE unrelated(id INTEGER PRIMARY KEY);
+		CREATE INDEX custom_time ON requests(requested_at_ns DESC);
+		ALTER TABLE requests ADD COLUMN note TEXT`)
+	p := f.migrate(t)
+	if p.history.copied != 1 || recoveryFixtureInt(t, p.store.db, "SELECT count(*) FROM requests WHERE sequence=7 AND payload=?", f.record) != 1 {
+		t.Fatal("lost legacy request")
 	}
 }
 
-func TestSQLiteReleasedCacheMismatchRequiresAuthorizedCopy(t *testing.T) {
-	fixture := seedReleasedUsageFixture(t, "v0.4.0")
-	recoveryFixtureTx(t, fixture.db, func(tx *sql.Tx) {
-		// v0.4.0–v0.4.3 counted old CachedTokens even when the raw
-		// record independently reported positive cache creation.
-		recoveryFixtureExec(t, tx, "UPDATE requests SET payload=CAST(json_set(payload,'$.cached_tokens',3,'$.cache_read_tokens',0,'$.cache_creation_tokens',2) AS BLOB)")
-		recoveryFixtureExec(t, tx, "UPDATE minute_aggregates SET payload=CAST(json_set(payload,'$.cached_tokens',3,'$.cache_read_tokens',0,'$.cache_creation_tokens',2,'$.effective_cache_read_tokens',3) AS BLOB)")
-	})
-	recoveryFixtureIntegrity(t, fixture.db)
-	var raw []byte
-	if err := fixture.db.QueryRow("SELECT payload FROM requests WHERE sequence=7").Scan(&raw); err != nil {
-		t.Fatal(err)
+func TestMigrationRequiresUsableSource(t *testing.T) {
+	for name, change := range map[string]string{
+		"version":         "UPDATE store_state SET storage_schema_version=99",
+		"malformed-price": "UPDATE store_state SET prices_json='bad'",
+		"missing-setting": "ALTER TABLE store_state DROP COLUMN preferences_json",
+		"missing-payload": "ALTER TABLE requests DROP COLUMN payload",
+		"nonunique":       "ALTER TABLE requests RENAME TO old; CREATE TABLE requests AS SELECT * FROM old",
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetModelRouterABIState(t)
+			f := seedReleasedUsageFixture(t, "v0.7.1")
+			recoveryFixtureExec(t, f.db, change)
+			recoveryFixtureClose(t, f.db)
+			before := recoveryFixtureFile(t, f.path)
+			p := selectUpgradeFixture(t, f.path)
+			if p.store != nil || p.upgrade.failure == nil || absentRecoveryFile(upgradeDirectory(f.path)) != nil || !bytes.Equal(before, recoveryFixtureFile(t, f.path)) {
+				t.Fatal("invalid legacy source activated or changed")
+			}
+		})
 	}
-	identity := recoveryFixtureStat(t, fixture.path)
-	s, err := openUsageStore(fixture.path)
-	if s != nil {
-		_ = s.Close()
-		t.Fatal("ordinary open silently normalized older accounting")
-	}
-	if !errors.Is(err, errLegacyImport) ||
-		!os.SameFile(identity, recoveryFixtureStat(t, fixture.path)) || len(recoveryFixtureArchives(t, fixture.path)) != 0 ||
-		recoveryFixtureInt(t, fixture.db, "SELECT count(*) FROM requests WHERE sequence=7 AND payload=?", raw) != 1 ||
-		recoveryFixtureInt(t, fixture.db, "SELECT json_extract(payload,'$.effective_cache_read_tokens') FROM minute_aggregates") != 3 {
-		t.Fatalf("ordinary open did not preserve the source mismatch: %v", err)
-	}
-
 }

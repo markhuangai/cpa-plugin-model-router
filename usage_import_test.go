@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,6 +15,16 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
+func releasedRequest(t *testing.T, fixture releasedUsageFixture, id uint64) storedUsageRecord {
+	t.Helper()
+	var record storedUsageRecord
+	if err := json.Unmarshal(fixture.record, &record); err != nil {
+		t.Fatal(err)
+	}
+	record.Sequence = id
+	return record
+}
+
 func TestMigrationDashboardFromRequests(t *testing.T) {
 	for _, count := range []int{1, 4097} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
@@ -23,18 +34,13 @@ func TestMigrationDashboardFromRequests(t *testing.T) {
 					recoveryFixtureExec(t, tx, "UPDATE requests SET payload=json_set(payload,'$.extra_metadata',?)", strings.Repeat("a", 1<<20))
 				}
 				for i := 1; i < count; i++ {
-					r := boundaryMatchingRequest(t, f, uint64(i+7), f.stamp)
+					r := releasedRequest(t, f, uint64(i+7))
 					r.Source = fmt.Sprint(i)
 					recoveryFixturePut(t, tx, r)
 				}
 				recoveryFixtureExec(t, tx, "UPDATE store_state SET next_sequence=max(next_sequence,?)", count+6)
 			})
-			resetModelRouterABIState(t)
-			recoveryFixtureClose(t, f.db)
-			p := selectUpgradeFixture(t, f.path)
-			if p.store == nil {
-				t.Fatal(p.upgrade.failure)
-			}
+			p := f.migrate(t)
 			if recoveryFixtureInt(t, p.store.db, "SELECT count(*) FROM sqlite_schema WHERE name='minute_aggregates'") != 0 {
 				t.Fatal("new database still has a minute table")
 			}
@@ -50,8 +56,10 @@ func TestMigrationDashboardFromRequests(t *testing.T) {
 func TestMigrationDetachedImport(t *testing.T) {
 	now := time.Now().UTC()
 	f := seedReleasedUsageFixtureAt(t, "v0.7.1", now.AddDate(0, 0, -7).Truncate(time.Minute).Add(40*time.Second))
-	fixtureStockBoundaryPrune(t, f, 7)
+	// The old pruner could drop a minute total while retaining its last request.
+	recoveryFixtureExec(t, f.db, "DELETE FROM minute_aggregates")
 	recoveryFixtureTx(t, f.db, func(tx *sql.Tx) {
+		recoveryFixturePut(t, tx, recoveryFixtureRecord(1508, now.AddDate(0, 0, -365)))
 		for seq := 8; seq <= 1507; seq++ {
 			r := recoveryFixtureRecord(seq, now.Add(-time.Minute))
 			recoveryFixturePut(t, tx, r)
@@ -63,16 +71,10 @@ func TestMigrationDetachedImport(t *testing.T) {
 		recoveryFixtureExec(t, tx, "INSERT INTO route_activity_owners VALUES('fixture-owner',?)", now.UnixNano())
 		recoveryFixtureExec(t, tx, "UPDATE store_state SET next_sequence=2000")
 	})
-	recoveryFixtureClose(t, f.db)
-	original := recoveryFixtureFile(t, f.path)
-	resetModelRouterABIState(t)
-	p := selectUpgradeFixture(t, f.path)
-	if p.store == nil {
-		t.Fatal(p.upgrade.failure)
-	}
+	p := f.migrate(t)
 	db := p.store.db
-	if p.history.copied != 1501 || !bytes.Equal(original, recoveryFixtureFile(t, f.path)) {
-		t.Fatal("wrong count or changed source")
+	if p.history.copied != 1501 || recoveryFixtureInt(t, db, "SELECT count(*) FROM requests WHERE sequence=1508") != 0 {
+		t.Fatal("wrong import count or expired request retained")
 	}
 	if recoveryFixtureInt(t, db, "SELECT count(*) FROM requests WHERE sequence=7 AND payload=?", f.record) != 1 ||
 		recoveryFixtureInt(t, db, "SELECT count(*) FROM route_activity") != 0 ||
@@ -96,7 +98,7 @@ func TestMigrationRecoversReadableHistory(t *testing.T) {
 				recoveryFixtureExec(t, f.db, "UPDATE route_activity SET finish_ns=start_ns-1000000000")
 			case "alias":
 				recoveryFixtureTx(t, f.db, func(tx *sql.Tx) {
-					recoveryFixturePut(t, tx, boundaryMatchingRequest(t, f, 8, f.stamp))
+					recoveryFixturePut(t, tx, releasedRequest(t, f, 8))
 					recoveryFixtureExec(t, tx, "UPDATE requests SET payload=json_set(payload,'$.route_attempt',2,'$.ROUTE_ATTEMPT',1) WHERE sequence=8")
 				})
 			case "aggregate":
@@ -110,7 +112,7 @@ func TestMigrationRecoversReadableHistory(t *testing.T) {
 				want = 2
 				recoveryFixtureTx(t, f.db, func(tx *sql.Tx) {
 					for _, n := range []uint64{8, 9, 27} {
-						r := boundaryMatchingRequest(t, f, n, f.stamp)
+						r := releasedRequest(t, f, n)
 						recoveryFixturePut(t, tx, r)
 						recoveryFixtureOperation(t, tx, r)
 					}
@@ -120,17 +122,7 @@ func TestMigrationRecoversReadableHistory(t *testing.T) {
 					recoveryFixtureExec(t, tx, "UPDATE route_activity_events SET payload='bad' WHERE ordinal=1 AND operation_id=?", recoveryFixtureOperationID(7))
 				})
 			}
-			recoveryFixtureClose(t, f.db)
-			original := recoveryFixtureFile(t, f.path)
-			resetModelRouterABIState(t)
-			plugin := selectUpgradeFixture(t, f.path)
-			if plugin.store == nil {
-				t.Fatal(plugin.upgrade.failure)
-			}
-			store := plugin.store
-			if !bytes.Equal(original, recoveryFixtureFile(t, f.path)) {
-				t.Fatal("changed source")
-			}
+			plugin := f.migrate(t)
 			for _, endpoint := range []string{"/dashboard", "/overview"} {
 				resp := handleModelRouterManagement(plugin, pluginapi.ManagementRequest{Method: "GET", Path: modelRouterUsageBasePath + endpoint})
 				if resp.StatusCode != 200 || bytes.Contains(resp.Body, []byte("History import skipped")) != (plugin.history.skipped > 0) ||
@@ -138,7 +130,7 @@ func TestMigrationRecoversReadableHistory(t *testing.T) {
 					t.Fatal("incorrect migration warning", endpoint, resp.StatusCode)
 				}
 			}
-			db := store.db
+			db := plugin.store.db
 			recoveryFixtureIntegrity(t, db)
 			if plugin.history.copied != want || recoveryFixtureInt(t, db, "SELECT count(*) FROM requests WHERE sequence IN (7,9)") != want ||
 				recoveryFixtureInt(t, db, "SELECT count(*) FROM store_state WHERE next_sequence=27 AND prices_json IS ? AND preferences_json IS ?", []byte(releasedUsageFixturePrices), releasedUsageFixturePrefs) != 1 {
@@ -156,15 +148,15 @@ func TestLegacySettingsBeforeHistory(t *testing.T) {
 	f := seedReleasedUsageFixture(t, "v0.7.1")
 	recoveryFixtureClose(t, f.db)
 	err := readLegacyFile(t.Context(), f.path, true, func(q usageQuery) error {
-		s, err := q.schema()
+		legacy, err := q.legacyLayout()
 		if err != nil {
 			return err
 		}
-		state, err := q.settings(s)
+		state, err := q.settings(legacy)
 		if err != nil {
 			return err
 		}
-		if state.Sequence != 27 || !s["released_state_before_policy"] {
+		if state.Sequence != 27 || !legacy {
 			t.Fatal("invalid legacy state")
 		}
 		return nil
@@ -187,17 +179,17 @@ func TestMigrationLiveWritesBeforeHistoryAndReplay(t *testing.T) {
 	paused := registerUpgradeFixture(t, f.path)
 	u := paused.upgrade
 	ctx := t.Context()
-	err := u.withLegacy(ctx, f.path, func(q usageQuery, id string) error {
-		schema, e := q.schema()
+	err := u.withLegacy(ctx, f.path, func(q usageQuery) error {
+		legacy, e := q.legacyLayout()
 		if e != nil {
 			return e
 		}
-		state, e := q.settings(schema)
+		state, e := q.settings(legacy)
 		if e != nil {
 			return e
 		}
-		m := &usageImport{ID: u.id, Source: f.path, SourceID: id, Sequence: state.Sequence, Status: "pending", Destination: filepath.Join(upgradeDirectory(f.path), "usage.db")}
-		if e = u.publish(ctx, m, state); e != nil {
+		m := &usageImport{ID: u.id, Sequence: state.Sequence, Status: "pending", Destination: filepath.Join(upgradeDirectory(f.path), "usage.db")}
+		if e = u.publish(ctx, f.path, m, state); e != nil {
 			return e
 		}
 		store, e := openUsageStore(m.Destination)
@@ -243,18 +235,12 @@ func TestMigrationLiveWritesBeforeHistoryAndReplay(t *testing.T) {
 	if err := os.Rename(f.path, f.path+".original"); err != nil {
 		t.Fatal(err)
 	}
-	recoveryFixtureWriteNew(t, f.path, recoveryFixtureFile(t, f.path+".original"))
 	p := selectUpgradeFixture(t, f.path)
 	if p.store == nil || !p.storageStatus().Pending || p.storageStatus().Locked || p.history.phase != "failed" || recoveryFixtureInt(t, p.store.db, "SELECT count(*) FROM requests") != 129 {
-		t.Fatal("replayed a replaced source or blocked live storage")
+		t.Fatal("missing source blocked live storage or marked history complete")
 	}
 	resetModelRouterABIState(t)
-	if err := os.Rename(f.path, f.path+".copy"); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(f.path+".original", f.path); err != nil {
-		t.Fatal(err)
-	}
+	recoveryFixtureWriteNew(t, f.path, recoveryFixtureFile(t, f.path+".original"))
 	p = selectUpgradeFixture(t, f.path)
 	if p.store == nil || p.history.phase != "complete" {
 		t.Fatal("did not finish on reload")

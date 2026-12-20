@@ -150,14 +150,7 @@ func openVerifiedUsage(path, operation string) (db *sql.DB, resultErr error) {
 		if !strings.EqualFold(mode, "wal") && !strings.EqualFold(mode, "delete") {
 			return errRecoveryOfflineRequired
 		}
-		schema, err := readUsageSchema(tx)
-		if err != nil {
-			return err
-		}
-		if schema["released_state_before_policy"] {
-			return errLegacyImport
-		}
-		_, state, err := readUsageState(tx, schema)
+		state, err := readCurrentState(tx)
 		if err != nil {
 			return err
 		}
@@ -206,9 +199,6 @@ func createUsageDatabase(path string) (*sql.DB, error) {
 		return nil, err
 	}
 	if err := rejectRecoverySidecars(path); err != nil {
-		return nil, err
-	}
-	if err := requireBareRecoveryMain(path); err != nil {
 		return nil, err
 	}
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
