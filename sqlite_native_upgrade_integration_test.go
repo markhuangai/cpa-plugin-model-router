@@ -88,7 +88,74 @@ func TestSQLiteNativeWriterExclusion(t *testing.T) {
 			})
 		}
 	})
-	t.Run("published", func(t *testing.T) { exerciseSQLiteHotSwap(t, router, "0.7.1", true, release) })
+	t.Run("published", func(t *testing.T) { exerciseSQLiteHotSwap(t, router, "0.7.1", true, release, nil) })
+	t.Run("repeated_legacy", func(t *testing.T) {
+		if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
+			t.Skip("published RC.1 Linux amd64 regression")
+		}
+		archive := recoveryFixtureFile(t, os.Getenv("MODEL_ROUTER_RC1_ARCHIVE"))
+		if fmt.Sprintf("%x", sha256.Sum256(archive)) != "5c445b2f626e45a5a4b07336a70e7b5801c4bd806dcd30dc102bdcabbce6ac74" {
+			t.Fatal("wrong RC.1 archive")
+		}
+		z, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
+		if err != nil || len(z.File) != 1 || z.File[0].Name != "model-router.so" {
+			t.Fatal("invalid RC.1 archive", err)
+		}
+		r, err := z.File[0].Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		rc1, err := io.ReadAll(r)
+		if closeErr := r.Close(); err != nil || closeErr != nil {
+			t.Fatal(err, closeErr)
+		}
+		t.Run("direct", func(t *testing.T) { exerciseSQLiteHotSwap(t, router, "0.7.1", true, release, []byte{}) })
+		t.Run("rollback", func(t *testing.T) { exerciseSQLiteHotSwap(t, router, "0.7.1", true, release, rc1) })
+	})
+}
+
+func repeatLegacyReloads(t *testing.T, f *routingFixture, release, rc1 []byte) {
+	t.Helper()
+	pid := f.process.command.Process.Pid
+	install := func(version string, data []byte) {
+		t.Helper()
+		before := strings.Count(upgradeLogs(t, f), "pluginhost: plugin hot reloaded")
+		staged := filepath.Join(filepath.Dir(f.config), "reload.so")
+		recoveryFixtureWriteNew(t, staged, data)
+		requestHotSwapVersion(t, f, staged, version)
+		for deadline := time.Now().Add(12 * time.Second); ; {
+			if strings.Count(upgradeLogs(t, f), "pluginhost: plugin hot reloaded") > before {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("missing hot reload", version)
+			}
+			time.Sleep(30 * time.Millisecond)
+		}
+	}
+	for i := 1; i <= 3; i++ {
+		install(fmt.Sprintf("0.7.1-%d", i), release)
+	}
+	maps := recoveryFixtureFile(t, fmt.Sprintf("/proc/%d/maps", pid))
+	paths := map[string]bool{}
+	for _, line := range strings.Split(string(maps), "\n") {
+		if strings.Contains(line, publishedLegacyDigest()[:32]+".so") {
+			paths[strings.Fields(line)[5]] = true
+		}
+	}
+	if len(paths) != 4 {
+		t.Fatalf("expected four v0.7.1 mappings in CPA pid %d, got %d", pid, len(paths))
+	}
+	if len(rc1) == 0 {
+		return
+	}
+	install("0.8.0-rc.1", rc1)
+	waitForSelectionEvent(t, f, "0.8.0", "failed")
+	if !strings.Contains(upgradeLogs(t, f), `"cause":"unverified_legacy_owner"`) {
+		t.Fatal("expected RC.1 owner refusal")
+	}
+	install("0.7.1", release)
+	waitForStockRouterVersion(t, f.baseURL, "0.7.1")
 }
 
 func exerciseRejectedUpgrade(t *testing.T, release []byte, days int, stage string) {

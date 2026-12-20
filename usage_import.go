@@ -95,24 +95,28 @@ func (u *usageUpgrade) importRequests(ctx context.Context, store *usageStore, q 
 	return nil
 }
 
-// A hot source belongs to the SQLite engine already mapped by CPA.
-func legacyReader() (legacyImage, error) {
-	image, err := storageOwner()
-	if err != nil || image.base == 0 {
-		return image, err
+func legacyReaders() ([]legacyImage, error) {
+	owners, _, err := storagePeers()
+	if err != nil {
+		return nil, err
 	}
-	return image, image.verify()
+	for _, owner := range owners {
+		if err := owner.verify(); err != nil {
+			return nil, err
+		}
+	}
+	return owners, nil
 }
 
 func (u *usageUpgrade) withLegacy(ctx context.Context, source string, visit func(usageQuery) error) (result error) {
 	if u.sourceErr != nil {
 		return u.sourceErr
 	}
-	image, err := legacyReader()
+	owners, err := legacyReaders()
 	if err != nil {
 		return err
 	}
-	if image.base == 0 {
+	if len(owners) == 0 {
 		lock, e := acquireUsageFileLock(source)
 		if e != nil {
 			return e
@@ -131,10 +135,13 @@ func (u *usageUpgrade) withLegacy(ctx context.Context, source string, visit func
 	if err = rejectOfflineArtifacts(source); err != nil {
 		return err
 	}
-	if image.base == 0 {
+	if len(owners) == 0 {
 		err = readLegacyFile(ctx, source, true, visit)
+	} else if len(owners) == 1 {
+		err = owners[0].read(ctx, source, visit)
 	} else {
-		err = image.read(ctx, source, visit)
+		u.log("legacy_reader", "isolated", nil)
+		err = readIsolated(ctx, source, visit)
 	}
 	return errors.Join(err, verifySnapshotIdentity(source, u.original))
 }

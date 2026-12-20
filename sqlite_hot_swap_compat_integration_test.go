@@ -31,7 +31,7 @@ func TestSQLiteHotSwapPreservesHealthyDatabaseWithCLIProxyAPI(t *testing.T) {
 	t.Setenv("GOENV", "off")
 	t.Setenv("GOFLAGS", "")
 	t.Run("candidate_to_candidate", func(t *testing.T) {
-		exerciseSQLiteHotSwap(t, ".", pluginVersion, false, nil)
+		exerciseSQLiteHotSwap(t, ".", pluginVersion, false, nil, nil)
 	})
 	t.Run("v071_to_candidate_with_ordinary_request_held", func(t *testing.T) {
 		source := os.Getenv("MODEL_ROUTER_V071_SOURCE")
@@ -39,7 +39,7 @@ func TestSQLiteHotSwapPreservesHealthyDatabaseWithCLIProxyAPI(t *testing.T) {
 			t.Skip("set MODEL_ROUTER_V071_SOURCE to the clean exact v0.7.1 checkout")
 		}
 		root := verifiedV071FixtureSource(t, source)
-		exerciseSQLiteHotSwap(t, root, "0.7.1", true, nil)
+		exerciseSQLiteHotSwap(t, root, "0.7.1", true, nil, nil)
 		verifiedV071FixtureSource(t, root)
 	})
 }
@@ -76,9 +76,12 @@ func verifiedUpgradeSource(t *testing.T, source, commit string) string {
 	return root
 }
 
-func exerciseSQLiteHotSwap(t *testing.T, source, oldVersion string, legacy bool, published []byte) {
+func exerciseSQLiteHotSwap(t *testing.T, source, oldVersion string, legacy bool, published, rc1 []byte) {
 	t.Helper()
-	const nextVersion = "9.90.2"
+	nextVersion, buildTag, storeVersion := "9.90.2", "", "9.90.2"
+	if rc1 != nil {
+		nextVersion, buildTag, storeVersion = "0.8.0", "v0.8.0-rc.2", "0.8.0-rc.2"
+	}
 	if oldVersion == nextVersion {
 		t.Fatal("the two fixture versions must be distinct")
 	}
@@ -101,7 +104,7 @@ func exerciseSQLiteHotSwap(t *testing.T, source, oldVersion string, legacy bool,
 	dir := filepath.Dir(f.config)
 	staged := filepath.Join(dir, "next"+sharedLibraryExtension())
 	args := []string{"build", "-buildmode=c-shared"}
-	flags := "-X main.pluginVersion=" + nextVersion
+	flags := "-X main.pluginVersion=" + nextVersion + " -X main.pluginBuildTag=" + buildTag
 	if legacy && published == nil {
 		digest, err := sha256File(filepath.Join(dir, "plugins", "model-router"+sharedLibraryExtension()))
 		if err != nil {
@@ -110,9 +113,18 @@ func exerciseSQLiteHotSwap(t *testing.T, source, oldVersion string, legacy bool,
 		args = append(args, "-tags=router_legacy_fixture")
 		flags += " -X main.legacyFixtureDigest=" + digest
 	}
-	runSmokeCommand(t, ".", "go", append(args, "-ldflags", flags, "-o", staged, ".")...)
+	args = append(args, "-ldflags", flags, "-o", staged, ".")
+	if rc1 != nil {
+		runSmokeCommand(t, ".", "bash", append([]string{".github/xgo/build-plugin.sh"}, args...)...)
+	} else {
+		runSmokeCommand(t, ".", "go", args...)
+	}
 
+	pid := f.process.command.Process.Pid
 	waitForStockRouterVersion(t, f.baseURL, oldVersion)
+	if rc1 != nil {
+		repeatLegacyReloads(t, f, published, rc1)
+	}
 	send := func(alias string) {
 		t.Helper()
 		if !waitForSmokeModel(t, f.baseURL, alias, 10*time.Second) {
@@ -190,12 +202,15 @@ func exerciseSQLiteHotSwap(t *testing.T, source, oldVersion string, legacy bool,
 		assertStockHotSwapSeed(t, path, old)
 		assertStockHotSwapSeed(t, path, expired)
 	}
-	requestHotSwapVersion(t, f, staged, nextVersion)
+	requestHotSwapVersion(t, f, staged, storeVersion)
 	// A saved setting or a routed HTTP 200 alone would also pass on a stock rollback.
 	waitForStockRouterVersion(t, f.baseURL, nextVersion)
 	selected := path
 	if legacy {
-		selected = waitForVerifiedDestination(t, f, path, nextVersion)
+		selected = waitForVerifiedDestination(t, f, path, nextVersion, buildTag)
+		if rc1 != nil && (pid != f.process.command.Process.Pid || !strings.Contains(upgradeLogs(t, f), `"outcome":"isolated","phase":"legacy_reader"`)) {
+			t.Fatal("expected isolated migration in the original CPA process")
+		}
 		if os.SameFile(before, recoveryFixtureStat(t, selected)) || !hotSwapHasCurrentPolicy(t, selected) {
 			t.Fatal("expected a distinct verified destination with the current retention policy")
 		}
@@ -475,9 +490,9 @@ func hotSwapHasCurrentPolicy(t *testing.T, path string) bool {
 	return policy >= recoveryPolicyVersion
 }
 
-func waitForVerifiedDestination(t *testing.T, f *routingFixture, path, version string) string {
+func waitForVerifiedDestination(t *testing.T, f *routingFixture, path, version, buildTag string) string {
 	t.Helper()
-	attempt := waitForSelectionEvent(t, f, version, "ready")
+	attempt := waitForBuildEvent(t, f, version, buildTag, "ready")
 	path, err := canonicalUsagePathMode(path, false)
 	if err != nil {
 		t.Fatal(err)

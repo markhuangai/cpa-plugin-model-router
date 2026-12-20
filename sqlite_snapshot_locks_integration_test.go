@@ -161,6 +161,10 @@ func exerciseSnapshotLocks(t *testing.T, root, source string, image legacyImage,
 		t.Fatal(err)
 	}
 	externalSnapshotWriter(t, root, nil)
+	if err := readIsolated(t.Context(), source, read); err != nil {
+		t.Fatal(err)
+	}
+	externalSnapshotWriter(t, root, nil)
 	execSQL(a, "ROLLBACK")
 	execSQL(a, "PRAGMA wal_autocheckpoint=0")
 	execSQL(a, "CREATE TABLE snapshot_probe(data BLOB)")

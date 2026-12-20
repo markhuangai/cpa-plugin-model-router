@@ -184,6 +184,12 @@ func stopSelectionCPA(t *testing.T, f *routingFixture) string {
 
 func waitForSelectionEvent(t *testing.T, f *routingFixture, version, phase string) string {
 	t.Helper()
+	return waitForBuildEvent(t, f, version, "", phase)
+}
+
+// Release candidates share the same plugin version across different builds.
+func waitForBuildEvent(t *testing.T, f *routingFixture, version, buildTag, phase string) string {
+	t.Helper()
 	for deadline := time.Now().Add(12 * time.Second); time.Now().Before(deadline); {
 		var attempt string
 		found := false
@@ -193,12 +199,13 @@ func waitForSelectionEvent(t *testing.T, f *routingFixture, version, phase strin
 				continue
 			}
 			var event struct {
-				Version string `json:"plugin_version"`
-				Phase   string `json:"phase"`
-				ID      string `json:"operation_id"`
-				Outcome string `json:"outcome"`
+				Version  string `json:"plugin_version"`
+				BuildTag string `json:"plugin_build_tag"`
+				Phase    string `json:"phase"`
+				ID       string `json:"operation_id"`
+				Outcome  string `json:"outcome"`
 			}
-			if json.NewDecoder(strings.NewReader(raw)).Decode(&event) != nil || event.Version != version {
+			if json.NewDecoder(strings.NewReader(raw)).Decode(&event) != nil || event.Version != version || buildTag != "" && event.BuildTag != buildTag {
 				continue
 			}
 			if event.Phase == "pause" && event.Outcome == "started" {

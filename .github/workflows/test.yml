@@ -77,16 +77,20 @@ jobs:
             --output "$archive"
           echo "c0e72a4e5b56f5ae3e887d6346fd46d544808687f4f156cfc026c487540a61ed  $archive" | sha256sum --check -
           unzip -p "$archive" model-router.so > model-router-v071.so
+      - name: Fetch the published RC.1 rollback fixture
+        run: |
+          curl --fail --silent --show-error --location --retry 3 --max-time 60 \
+            "https://github.com/markhuangai/cpa-plugin-model-router/releases/download/v0.8.0-rc.1/model-router_0.8.0-rc.1_linux_amd64.zip" \
+            --output "$RUNNER_TEMP/model-router-rc1.zip"
       - name: Test minimum supported CPA integration
         env:
           CPA_SOURCE: ${{ github.workspace }}/.cpa-source
           MODEL_ROUTER_V071_SOURCE: ${{ github.workspace }}/.router-v071
+          MODEL_ROUTER_RC1_ARCHIVE: ${{ runner.temp }}/model-router-rc1.zip
           MODEL_ROUTER_RELEASE_BIN: ${{ runner.temp }}/model-router-v071.so
         run: go test -tags=integration ./... -count=1 -timeout=20m
       - name: Build native plugin
-        run: |
-          mkdir -p dist
-          CGO_ENABLED=1 go build -trimpath -buildmode=c-shared -o dist/model-router.so .
+        run: make build
 
   windows-sqlite:
     runs-on: windows-latest
