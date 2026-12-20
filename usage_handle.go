@@ -385,24 +385,25 @@ func closeUsageWithGuard(db *sql.DB, guard *usageFileLock) error {
 	}
 	return nil
 }
-func deliveryPool(path string, original os.FileInfo) (*sql.DB, func() error, error) {
+func deliveryPool(origin *usageDatabaseHandle) (*sql.DB, *usageDatabaseHandle, func() error, error) {
+	path, original := origin.path, origin.file
 	usageHandles.Lock()
 	h := usageHandles.m[path]
 	if h != nil {
 		if h.transition != nil || h.poisoned || !os.SameFile(h.file, original) {
 			usageHandles.Unlock()
-			return nil, nil, errUsageOwnerIdentity
+			return nil, origin, nil, errUsageOwnerIdentity
 		}
 		h.refs++
 		usageHandles.Unlock()
 		if err := h.verifyIdentity(); err != nil {
-			return nil, nil, errors.Join(err, h.release())
+			return nil, origin, nil, errors.Join(err, h.release())
 		}
-		return h.db, h.release, nil
+		return h.db, h, h.release, nil
 	}
 	usageHandles.Unlock()
 	db, guard, err := openExistingUsageForDelivery(path, original)
-	return db, func() error { return closeUsageWithGuard(db, guard) }, err
+	return db, origin, func() error { return closeUsageWithGuard(db, guard) }, err
 }
 func openExistingUsageForDelivery(path string, original os.FileInfo) (database *sql.DB, guard *usageFileLock, resultErr error) {
 	guard, err := acquireUsageFileLock(path)

@@ -63,14 +63,14 @@ func testLegacyBoundaryOrdinaryOpen(t *testing.T, days int, prune func(*testing.
 	}
 	if !os.SameFile(identity, recoveryFixtureStat(t, fixture.path)) ||
 		recoveryFixtureInt(t, store.db, "SELECT count(*) FROM requests WHERE sequence=7 AND payload=?", fixture.record) != keep ||
-		recoveryFixtureInt(t, store.db, "SELECT count(*) FROM route_activity_usage WHERE sequence=7") != keep ||
+		recoveryFixtureInt(t, store.db, "SELECT count(*) FROM route_activity_usage WHERE sequence=7") != 0 ||
 		recoveryFixtureInt(t, store.db, "SELECT count(*) FROM pragma_table_info('store_state') WHERE name='retention_policy_version'") != 1 ||
 		recoveryFixtureInt(t, store.db, "SELECT count(*) FROM requests WHERE sequence=29 AND payload=?", recoveryFixtureJSON(t, fresh)) != 1 ||
-		recoveryFixtureInt(t, store.db, "SELECT count(*) FROM route_activity_usage WHERE sequence=29") != 1 ||
+		recoveryFixtureInt(t, store.db, "SELECT count(*) FROM route_activity_usage WHERE sequence=29") != 0 ||
 		recoveryFixtureInt(t, store.db, "SELECT next_sequence=81 AND prices_json=? AND preferences_json=? FROM store_state",
 			[]byte(releasedUsageFixturePrices), releasedUsageFixturePrefs) != 1 ||
 		len(recoveryFixtureArchives(t, fixture.path)) != 0 {
-		t.Fatal("import lost history, settings or links")
+		t.Fatal("wrong retained records, settings or imported links")
 	}
 	recoveryFixtureIntegrity(t, store.db)
 	if err := store.recordUsage(recoveryFixtureRecord(0, time.Now().UTC()), "", 0, nil); err != nil ||
@@ -85,10 +85,6 @@ func TestSQLiteLegacyBoundaryOrdinaryRetention(t *testing.T) {
 			testLegacyBoundaryOrdinaryOpen(t, days, fixtureStockBoundaryPrune)
 		})
 	}
-}
-
-func legacyBoundaryTestOp() *recoverOp {
-	return &recoverOp{id: "synthetic-boundary", generation: "synthetic-boundary", start: time.Now(), attempt: 1}
 }
 
 func boundaryMatchingRequest(t *testing.T, fixture releasedUsageFixture, id uint64, stamp time.Time) storedUsageRecord {

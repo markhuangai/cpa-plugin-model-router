@@ -145,12 +145,8 @@ func TestMigrationColdReleasedLayouts(t *testing.T) {
 			if err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].Sequence != 7 {
 				t.Fatalf("historical usage not served: count=%d err=%v", page.Total, err)
 			}
-			links := int64(0)
-			if release == "v0.7.1" {
-				links = 1
-			}
-			if recoveryFixtureInt(t, store.db, "SELECT count(*) FROM route_activity_usage WHERE sequence=7") != links {
-				t.Fatal("preexisting linked history was lost or invented")
+			if recoveryFixtureInt(t, store.db, "SELECT count(*) FROM route_activity_usage WHERE sequence=7") != 0 {
+				t.Fatal("legacy activity was imported")
 			}
 			stamp := time.Now().UTC()
 			route, err := store.beginActivity("new-ordinary-route", "new-route", false, stamp)
@@ -199,7 +195,7 @@ func TestSQLiteOrdinaryOpenDoesNotPromoteUnprovedReleasedLookalikes(t *testing.T
 				t.Fatal(err)
 			}
 			old := recoveryFixtureStat(t, fixture.path)
-			store, err := openUsageStore(fixture.path, 30)
+			store, err := openUsageStore(fixture.path)
 			if store != nil {
 				_ = store.Close()
 				t.Fatal("unproved schema was upgraded")
@@ -230,7 +226,7 @@ func TestSQLiteReleasedCacheMismatchRequiresAuthorizedCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	identity := recoveryFixtureStat(t, fixture.path)
-	s, err := openUsageStore(fixture.path, 30)
+	s, err := openUsageStore(fixture.path)
 	if s != nil {
 		_ = s.Close()
 		t.Fatal("ordinary open silently normalized older accounting")

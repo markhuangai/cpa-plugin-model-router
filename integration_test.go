@@ -751,7 +751,7 @@ func TestNativeUnloadAndAccountingDiagnostics(t *testing.T) {
 			usagePath := filepath.Join(pluginsDir, defaultDataFileName)
 			now := time.Now().UTC().Add(-time.Minute)
 			const groups = 300
-			store, err := openUsageStore(usagePath, 365)
+			store, err := openUsageStore(usagePath)
 			if err != nil {
 				t.Fatal(err)
 			}

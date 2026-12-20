@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -51,11 +50,10 @@ func exerciseUpgradeSelection(t *testing.T, release []byte, blocked bool) {
 		t.Fatal("unexpected traffic before selection")
 	}
 	if !blocked {
-		var choice upgradeSelection
-		if err := readUpgradeReceipt(upgradeDirectory(path)+".selected", &choice); err != nil || choice.Import.ID != attempt {
+		m, err := selectedUsage(path)
+		if err != nil || m.ID != attempt {
 			t.Fatal("missing durable selection", err)
 		}
-		m := choice.Import
 		checkSnapshotRecords(t, m.Destination, 0)
 	}
 	if got := postSmokeChat(t, f.baseURL, "selected-router")["model"]; got != "selected-router" || !slices.Equal(f.calls(), []string{"west/shared"}) {
@@ -80,19 +78,11 @@ func exerciseUpgradeSelection(t *testing.T, release []byte, blocked bool) {
 		}
 		return
 	}
-	entries, err := filepath.Glob(filepath.Join(upgradeDirectory(path), "*", "snapshot.db"))
-	if err != nil || len(entries) != 1 || filepath.Base(filepath.Dir(entries[0])) != attempt {
-		t.Fatal("missing or duplicate migration worker directory")
+	m, err := selectedUsage(path)
+	if err != nil || m.Status != "complete" || !hotSwapHasCurrentPolicy(t, m.Destination) {
+		t.Fatal("missing active store", err)
 	}
-	if recoveryFixtureStat(t, filepath.Join(upgradeDirectory(path), attempt, "snapshot.db")).Size() == 0 {
-		t.Fatal("idle snapshot empty")
-	}
-	matches, err := filepath.Glob(path + ".*." + attempt + ".db")
-	if err != nil || len(matches) != 1 || !hotSwapHasCurrentPolicy(t, matches[0]) {
-		t.Fatal("missing private verified destination")
-	}
-	checkSnapshotRecords(t, filepath.Join(upgradeDirectory(path), attempt, "snapshot.db"), 0)
-	db, err := openExistingUsagePool(matches[0])
+	db, err := openExistingUsagePool(m.Destination)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,10 +113,9 @@ func exerciseUpgradeLifecycle(t *testing.T, source string) {
 	}
 	wg.Wait()
 	waitUpgradeWorker(t, p.upgrade)
-	if p.upgrade.phase != "ready" || p.upgrade.verified == nil {
+	if p.upgrade.phase != "complete" || p.upgrade.verified == nil {
 		t.Fatalf("worker ended in %s", p.upgrade.phase)
 	}
-	checkSnapshotRecords(t, p.upgrade.snapshot, 1)
 	checkSnapshotRecords(t, p.upgrade.verified.Destination, 1)
 	next := registerUpgradeFixture(t, source)
 	if next.upgrade != nil || next.store == nil || next.store.path != p.upgrade.verified.Destination {
@@ -148,7 +137,7 @@ func exerciseUpgradeLifecycle(t *testing.T, source string) {
 	}
 	restored.RegisterModels(t.Context(), pluginapi.ModelRegistrationRequest{})
 	waitUpgradeWorker(t, restored.upgrade)
-	if restored.upgrade.phase != "ready" || restored.upgrade.verified.ID != p.upgrade.verified.ID {
+	if restored.upgrade.phase != "complete" || restored.upgrade.verified.ID != p.upgrade.verified.ID {
 		t.Fatal("rollback did not reopen the same generation")
 	}
 	if err = held.append(activityEvent{Event: "late"}); err != nil {
@@ -168,13 +157,12 @@ func exerciseUpgradeLifecycle(t *testing.T, source string) {
 	restored.RegisterModels(t.Context(), pluginapi.ModelRegistrationRequest{})
 	ModelRouterPluginShutdown()
 	waitUpgradeWorker(t, restored.upgrade)
-	if !restored.upgrade.stopped || restored.upgrade.snapshot != "" {
+	if !restored.upgrade.stopped || !noUsageHandles() {
 		t.Fatal("shutdown failed to fence the worker")
 	}
 	p.RegisterModels(t.Context(), pluginapi.ModelRegistrationRequest{})
-	entries, err := filepath.Glob(filepath.Join(upgradeDirectory(source), "*", "snapshot.db"))
-	if err != nil || len(entries) != 1 {
-		t.Fatal("stale selection or repeated callback started another worker")
+	if m, e := selectedUsage(source); e != nil || m.ID != p.upgrade.id {
+		t.Fatal("selection changed", e)
 	}
 }
 
@@ -219,7 +207,7 @@ func waitForSelectionEvent(t *testing.T, f *routingFixture, version, phase strin
 				}
 				attempt = event.ID
 			}
-			if event.Phase == phase && event.ID == attempt && attempt != "" && (phase != "selection" || event.Outcome == "already_started") {
+			if event.Phase == phase && event.ID == attempt && attempt != "" {
 				found = true
 			}
 		}
@@ -235,11 +223,11 @@ func waitForSelectionEvent(t *testing.T, f *routingFixture, version, phase strin
 func refreshUpgradeSelection(t *testing.T, f *routingFixture, version, attempt string, locked bool) {
 	t.Helper()
 	patchRouterForUpgrade(t, f, `{"priority":17}`)
-	phase := "selection"
-	if locked {
-		phase = "configuration"
+	if !locked {
+		waitForStockRouterVersion(t, f.baseURL, version, 17)
+		return
 	}
-	if waitForSelectionEvent(t, f, version, phase) != attempt {
+	if waitForSelectionEvent(t, f, version, "configuration") != attempt {
 		t.Fatal("host model refresh replaced the worker")
 	}
 }
@@ -298,37 +286,9 @@ func exerciseUpgradeBoot(t *testing.T) {
 	}
 	logs := stopSelectionCPA(t, f)
 	assertUpgradeCanary(t, logs, "boot-router", version)
-	assertGapTotals(t, logs, attempt, version)
 	if entries, err := os.ReadDir(upgradeDirectory(path)); err != nil || len(entries) != 0 || absentRecoveryFile(path) != nil {
 		t.Fatal("boot created an attempt or a fresh primary without a source")
 	}
-}
-
-func assertGapTotals(t *testing.T, logs, attempt, version string) {
-	t.Helper()
-	for _, line := range strings.Split(logs, "\n") {
-		prefix, raw, ok := strings.Cut(line, "model_router.storage.migration ")
-		if !ok {
-			continue
-		}
-		var fields map[string]any
-		if json.NewDecoder(strings.NewReader(raw)).Decode(&fields) != nil || fields["phase"] != "tracking_gap" || fields["operation_id"] != attempt {
-			continue
-		}
-		// Once CPA detaches callbacks, logModelRouterEvent writes the level directly to stderr.
-		if !strings.Contains(prefix, "[info ") && !strings.HasSuffix(prefix, "[info] ") {
-			t.Fatal("tracking gap totals were not logged at INFO")
-		}
-		if fields["outcome"] != "shutdown" || fields["plugin_version"] != version || fields["store_generation"] != attempt {
-			t.Fatal("tracking gap totals do not match the selected generation at shutdown")
-		}
-		skipped, _ := fields["skipped_paused"].(float64)
-		if skipped < 4 || fields["omitted_activity"] != float64(4) || fields["legacy_writes_observable"] != false {
-			t.Fatalf("missing tracking gap evidence: skipped %v, omitted %v", skipped, fields["omitted_activity"])
-		}
-		return
-	}
-	t.Fatal("missing INFO tracking gap totals")
 }
 
 func rejectUpdatedRegistration(t *testing.T, f *routingFixture, incumbent string, aliases []string) {
@@ -363,18 +323,33 @@ func rejectUpdatedRegistration(t *testing.T, f *routingFixture, incumbent string
 	}
 }
 
-func exerciseUpgradeHandoff(t *testing.T, release []byte) {
-	path := filepath.Join(t.TempDir(), "usage.db")
-	aliases := []string{"first-selected", "second-selected", "reused-selected", "restored-selected", "registration-restored-selected"}
+func swapRoutes(path string, aliases []string) string {
 	config := fmt.Sprintf("\n      data_path: %q\n      routes:\n", path)
 	for _, alias := range aliases {
 		config += fmt.Sprintf("        - alias: %s\n          targets: [{provider: openai-compatible-west, model: shared}]\n", alias)
 	}
-	f := launchRoutingFixture(t, "", "", config, release)
+	return config
+}
+
+func checkSwapUsage(t *testing.T, f *routingFixture, alias, version string, index int) {
+	t.Helper()
+	if postSmokeChat(t, f.baseURL, alias)["model"] != alias {
+		t.Fatal("swap lost the requested alias")
+	}
+	if row := waitForHotSwapUsage(t, "store handoff", f.baseURL, alias, "shared"); row.Sequence != uint64(index+1) {
+		t.Fatal("wrong sequence after handoff")
+	}
+	assertUpgradeCanary(t, upgradeLogs(t, f), alias, version)
+}
+
+func exerciseUpgradeHandoff(t *testing.T, release []byte) {
+	path := filepath.Join(t.TempDir(), "usage.db")
+	aliases := []string{"first-selected", "second-selected", "reused-selected", "restored-selected", "registration-restored-selected"}
+	f := launchRoutingFixture(t, "", "", swapRoutes(path, aliases), release)
 	waitForStockRouterVersion(t, f.baseURL, "0.7.1")
 	original := recoveryFixtureStat(t, path)
 	versions := []string{"9.90.2", "9.90.3", "9.90.2", "9.90.2", "9.90.2"}
-	var selected upgradeSelection
+	var selected *usageImport
 	var first []byte
 	for i, alias := range aliases {
 		version := versions[i]
@@ -416,34 +391,27 @@ func exerciseUpgradeHandoff(t *testing.T, release []byte) {
 			}
 			time.Sleep(30 * time.Millisecond)
 		}
-		var choice upgradeSelection
-		if err := readUpgradeReceipt(upgradeDirectory(path)+".selected", &choice); err != nil {
+		choice, err := selectedUsage(path)
+		if err != nil {
 			t.Fatal(err)
 		}
 		if i == 0 {
 			selected = choice
 			saveUpgradeSettings(t, f.baseURL)
-		} else if !reflect.DeepEqual(choice, selected) {
+		} else if choice.ID != selected.ID || choice.DestinationID != selected.DestinationID {
 			t.Fatal("changed generation on reload")
 		}
 		if got := getSmokeManagementJSON[dashboardPreferences](t, f.baseURL, modelRouterUsageBasePath+"/preferences"); got.RequestPageSize != 17 {
 			t.Fatal("lost preference edit")
 		}
-		if postSmokeChat(t, f.baseURL, alias)["model"] != alias {
-			t.Fatal("canary failed")
-		}
-		if row := waitForHotSwapUsage(t, "generation handoff", f.baseURL, alias, "shared"); row.Sequence != uint64(i+1) {
-			t.Fatal("wrong sequence after handoff")
-		}
-		assertUpgradeCanary(t, upgradeLogs(t, f), alias, version)
+		checkSwapUsage(t, f, alias, version, i)
 	}
 	logs := stopSelectionCPA(t, f)
 	if len(f.calls()) != len(aliases) || strings.Contains(logs, "model_router.shutdown.storage_failed") || !os.SameFile(original, recoveryFixtureStat(t, path)) {
 		t.Fatal("unexpected provider calls, storage error or source replacement")
 	}
 	checkSnapshotRecords(t, path, 0)
-	m := selected.Import
-	checkSnapshotRecords(t, m.snapshot(), 0)
+	m := selected
 	db, err := openExistingUsagePool(m.Destination)
 	if err != nil {
 		t.Fatal(err)
@@ -457,24 +425,11 @@ func exerciseUpgradeHandoff(t *testing.T, release []byte) {
 
 func exerciseCurrentStoreSwaps(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "current.db")
-	f := launchRoutingFixture(t, ".", "9.90.1", fmt.Sprintf(`
-      data_path: %q
-      routes:
-        - alias: registration-restored-current
-          targets: [{provider: openai-compatible-west, model: shared}]
-        - alias: original-current
-          targets: [{provider: openai-compatible-west, model: shared}]
-        - alias: next-current
-          targets: [{provider: openai-compatible-west, model: shared}]
-        - alias: reused-current
-          targets: [{provider: openai-compatible-west, model: shared}]
-        - alias: third-current
-          targets: [{provider: openai-compatible-west, model: shared}]
-`, path), nil)
+	aliases := []string{"original-current", "next-current", "third-current", "reused-current", "registration-restored-current"}
+	f := launchRoutingFixture(t, ".", "9.90.1", swapRoutes(path, aliases), nil)
 	waitForStockRouterVersion(t, f.baseURL, "9.90.1")
 	original := recoveryFixtureStat(t, path)
 	first := recoveryFixtureFile(t, filepath.Join(filepath.Dir(f.config), "plugins", "model-router"+sharedLibraryExtension()))
-	aliases := []string{"original-current", "next-current", "third-current", "reused-current", "registration-restored-current"}
 	for i, alias := range aliases {
 		version := fmt.Sprintf("9.90.%d", i+1)
 		if i == 4 {
@@ -491,13 +446,7 @@ func exerciseCurrentStoreSwaps(t *testing.T) {
 			requestHotSwapVersion(t, f, staged, version)
 			waitForStockRouterVersion(t, f.baseURL, version)
 		}
-		if postSmokeChat(t, f.baseURL, alias)["model"] != alias {
-			t.Fatal("current store route unavailable")
-		}
-		if row := waitForHotSwapUsage(t, "current store", f.baseURL, alias, "shared"); row.Sequence != uint64(i+1) {
-			t.Fatal("lost current store sequence")
-		}
-		assertUpgradeCanary(t, upgradeLogs(t, f), alias, version)
+		checkSwapUsage(t, f, alias, version, i)
 	}
 	logs := stopSelectionCPA(t, f)
 	if strings.Count(logs, "pluginhost: plugin hot reloaded") < 3 || !os.SameFile(original, recoveryFixtureStat(t, path)) || absentRecoveryFile(upgradeDirectory(path)) != nil || len(f.calls()) != len(aliases) {

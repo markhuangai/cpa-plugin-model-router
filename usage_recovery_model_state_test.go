@@ -91,21 +91,19 @@ func TestSQLiteOrdinaryAndImportedModelStatePreservePricing(t *testing.T) {
 				}
 				recoveryFixtureExec(t, tx, "UPDATE store_state SET next_sequence=9,prices_json=?", recoveryFixtureJSON(t, book))
 			})
-			u, capture := detachedImportFixture(t, f)
+			recoveryFixtureClose(t, f.db)
+			resetModelRouterABIState(t)
 			before := recoveryFixtureFile(t, path)
 			id := recoveryFixtureStat(t, path)
-			m, err := u.buildImport(t.Context(), capture, time.Now().UTC(), 1, true)
-			if err != nil {
-				t.Fatal(err)
+			plugin := selectUpgradeFixture(t, f.path)
+			if plugin.store == nil {
+				t.Fatal(plugin.upgrade.failure)
 			}
-			if (m.Skipped["requests"] == 1) != tc.malformed || !bytes.Equal(before, recoveryFixtureFile(t, path)) {
+
+			if (plugin.history.skipped == 1) != tc.malformed || !bytes.Equal(before, recoveryFixtureFile(t, path)) {
 				t.Fatal("wrong omission count or changed source")
 			}
-			s, err := openUsageStore(m.Destination, 30)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer s.Close()
+			s := plugin.store
 			page, err := s.Requests(usageFilter{}, "time", "asc", 0, 10)
 			if err != nil || page.Total != 3 || len(page.Items) != 3 ||
 				page.Items[0].ProviderModel != "unknown" || page.Items[0].ProviderModelState != "" ||

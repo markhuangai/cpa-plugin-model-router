@@ -25,7 +25,7 @@ func TestSQLiteUsageManagementRejectsOverflowedHistoryBounds(t *testing.T) {
 	insertRetentionRecord(t, s, storedUsageRecord{
 		RequestedAt: old, Attribution: attributionDirect, ProviderModel: "unpruned-old", TotalTokens: 27,
 	}, old)
-	if retentionInt(t, s.db, `SELECT count(*) FROM requests WHERE requested_at_ns < ?`, usageRetentionCutoff(now).UnixNano()) != 1 {
+	if recoveryFixtureInt(t, s.db, `SELECT count(*) FROM requests WHERE requested_at_ns < ?`, usageRetentionCutoff(now).UnixNano()) != 1 {
 		t.Fatal("fixture does not contain physically unpruned expired history")
 	}
 
@@ -142,7 +142,7 @@ func TestSQLiteUsageReadFloorPrecedesAllIndexedAndFilteredReads(t *testing.T) {
 			t.Fatalf("direct query compiled overflowing bounds: %+v, %v", got, err)
 		}
 	}
-	if retentionInt(t, s.db, `SELECT count(*) FROM requests`) != 3 {
+	if recoveryFixtureInt(t, s.db, `SELECT count(*) FROM requests`) != 3 {
 		t.Fatal("read test pruned or mutated its fixture")
 	}
 }

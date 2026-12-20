@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 )
@@ -18,25 +19,35 @@ var recoveredDetailOptional = [...]string{
 }
 
 func decodeRecoveryRequest(raw []byte, record *storedUsageRecord) bool {
-	members, ok := recoveryAccountingMembers(raw, recoveredDetailRequired[:], recoveredDetailOptional[:])
-	if !ok || !nonNullRecoveryMember(members["requested_at"]) {
+	if json.Unmarshal(raw, record) != nil || !releasedRecoveryAttribution(record.Attribution) {
 		return false
 	}
-	if json.Unmarshal(raw, record) != nil {
+	// A byte-identical round trip proves required fields and spelling for the current writer.
+	canonical, err := json.Marshal(record)
+	if err != nil {
 		return false
 	}
-	if !releasedRecoveryAttribution(record.Attribution) ||
-		!releasedRecoveryModelState(members, record.ProviderModelState, record.ProviderModel, record.PhysicalModel) {
+	state, accounting, reasoning := record.ProviderModelState != "", record.AccountingMode != "", record.ReasoningMode != ""
+	if !bytes.Equal(raw, canonical) {
+		members, ok := recoveryAccountingMembers(raw, recoveredDetailRequired[:], recoveredDetailOptional[:])
+		if !ok || !nonNullRecoveryMember(members["requested_at"]) {
+			return false
+		}
+		_, state = members["provider_model_state"]
+		_, accounting = members["accounting_mode"]
+		_, reasoning = members["reasoning_mode"]
+	}
+	if !releasedRecoveryModelState(state, record.ProviderModelState, record.ProviderModel, record.PhysicalModel) {
 		return false
 	}
 	// These optional fields are omitted on older rows. When present they
 	// select real billing rules; an empty or unknown mode is not evidence
 	// of the provider's default. Other readable extension fields stay opaque.
-	if _, present := members["accounting_mode"]; present &&
+	if accounting &&
 		record.AccountingMode != accountingModeInputIncludesCache && record.AccountingMode != accountingModeInputExcludesCache {
 		return false
 	}
-	if _, present := members["reasoning_mode"]; present &&
+	if reasoning &&
 		record.ReasoningMode != reasoningModeIncluded && record.ReasoningMode != reasoningModeSeparate {
 		return false
 	}
@@ -49,10 +60,10 @@ func releasedRecoveryAttribution(attribution string) bool {
 	return attribution == attributionRouted || attribution == attributionDirect || attribution == attributionUnresolved
 }
 
-func releasedRecoveryModelState(members map[string]json.RawMessage, state, providerModel, physicalModel string) bool {
+func releasedRecoveryModelState(present bool, state, providerModel, physicalModel string) bool {
 	// Older writers have no state or physical-model member. A known
 	// current physical model always has an identified provider model.
-	if _, present := members["provider_model_state"]; !present {
+	if !present {
 		return physicalModel == "" || strings.TrimSpace(providerModel) != ""
 	}
 	// Released explicit states describe the absence of an identified

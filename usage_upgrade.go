@@ -4,24 +4,21 @@ import (
 	"context"
 	"errors"
 	"os"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
-	"time"
 )
 
 type usageUpgrade struct {
-	verified                                *usageImport
-	failure                                 error
-	attempt                                 int
-	gap                                     *usageGap
-	mu                                      sync.Mutex
-	id, source, phase, snapshot, generation string
-	cancel                                  context.CancelFunc
-	done                                    chan struct{}
-	cold, stopped, repeatReported           bool
-	original                                os.FileInfo
-	admissionErr                            error
+	mu                    sync.Mutex
+	id, source, phase     string
+	verified              *usageImport
+	failure, admissionErr error
+	cancel                context.CancelFunc
+	done                  chan struct{}
+	stopped               bool
+	original              os.FileInfo
+	sourceErr             error
+	copied, skipped       int64
 }
 
 func upgradeDirectory(path string) string { return path + ".router-upgrade-v1" }
@@ -68,50 +65,36 @@ func resolveUsageUpgrade(path string) (*usageUpgrade, error) {
 
 func newUsageUpgrade(path string) *usageUpgrade {
 	original, err := usageFileIdentity(path)
-	id := diagnosticOperationID()
-	return &usageUpgrade{id: id, generation: id, gap: newUsageGap(id), source: path, phase: "pending", original: original, admissionErr: err}
+	return &usageUpgrade{id: diagnosticOperationID(), source: path, original: original, sourceErr: err, phase: "pending"}
 }
 
 func (u *usageUpgrade) log(phase, outcome string, err error) {
 	u.mu.Lock()
-	generation, attempt := u.generation, max(1, u.attempt)
-	verified := u.verified
+	generation := u.id
+	if u.verified != nil {
+		generation = u.verified.ID
+	}
+	active := u.verified != nil && !u.stopped
+	fields := map[string]any{"operation_id": u.id, "store_generation": generation, "phase": phase, "outcome": outcome, "tracking": active, "editable": active, "copied": u.copied}
+	if u.verified != nil {
+		fields["skipped"] = u.skipped
+	}
 	u.mu.Unlock()
-	ready := phase == "ready"
-	fields := map[string]any{"operation_id": u.id, "store_generation": generation, "phase": phase, "outcome": outcome, "attempt": attempt, "elapsed_ms": time.Since(u.gap.started).Milliseconds(), "deadline": u.gap.started.Add(10 * time.Minute)}
-	if verified != nil {
-		for k, v := range verified.counts() {
-			fields[k] = v
-		}
-		fields["source_generation"] = verified.CaptureID
-		fields["destination_generation"] = verified.ID
-	}
-	fields["tracking"], fields["editable"] = ready, ready
-	for k, v := range u.gap.counts() {
-		fields[k] = v
-	}
 	level := "info"
 	if err != nil {
 		level = "error"
 		for k, v := range recoveryCause(err) {
 			fields[k] = v
 		}
-		if errors.Is(err, errLegacyOwner) {
-			fields["cause"] = "unverified_legacy_owner"
-		}
-		if errors.Is(err, errUsageOwnerIdentity) {
-			fields["cause"] = "snapshot_identity_changed"
-		}
+		fields["next_action"] = "fix_storage_and_reload"
 		if errors.Is(err, errStaleActivation) {
 			fields["cause"] = "stale_activation"
 		}
-		if errors.Is(err, errUsageOwnerBusy) {
-			fields["cause"] = "contention"
+		if errors.Is(err, errLegacyOwner) {
+			fields["cause"] = "unverified_legacy_owner"
 		}
-		if phase == "retry" {
-			level = "warn"
-			fields["next_action"] = "retry_after_contention"
-		}
+	} else if outcome == "partial" {
+		level = "warn"
 	}
 	logModelRouterEvent("", level, "model_router.storage.migration", fields)
 }
@@ -122,16 +105,11 @@ func (u *usageUpgrade) start() {
 	}
 	u.mu.Lock()
 	if u.stopped || u.done != nil {
-		report := !u.stopped && !u.repeatReported
-		u.repeatReported = true
 		u.mu.Unlock()
-		if report {
-			u.log("selection", "already_started", nil)
-		}
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	u.cancel, u.done, u.phase = cancel, make(chan struct{}), "snapshot"
+	u.cancel, u.done, u.phase = cancel, make(chan struct{}), "settings"
 	go u.run(ctx)
 	u.mu.Unlock()
 }
@@ -140,35 +118,12 @@ func (u *usageUpgrade) run(ctx context.Context) {
 	defer close(u.done)
 	defer u.cancel()
 	u.log("pause", "started", nil)
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-	defer cancel()
-	var err error
-	for attempt := 1; attempt <= 3; attempt++ {
-		u.mu.Lock()
-		u.attempt = attempt
-		if attempt > 1 {
-			u.generation = diagnosticOperationID()
-		}
-		u.mu.Unlock()
-		err = u.resume(ctx, attempt)
-		if err == nil {
-			u.log("ready", "resumed", nil)
-			return
-		}
-		if attempt == 3 || !retryableUpgrade(err) {
-			break
-		}
-		u.log("retry", "waiting", err)
-		select {
-		case <-ctx.Done():
-			err = ctx.Err()
-		case <-time.After(time.Duration(attempt) * 150 * time.Millisecond):
-			continue
-		}
-		break
+	err := u.resume(ctx)
+	if err == nil {
+		return
 	}
 	u.mu.Lock()
-	if u.stopped || errors.Is(ctx.Err(), context.Canceled) {
+	if u.stopped || ctx.Err() != nil {
 		u.mu.Unlock()
 		u.log("cancel", "cancelled", nil)
 		return
@@ -178,48 +133,6 @@ func (u *usageUpgrade) run(ctx context.Context) {
 	u.log("failed", "failed", err)
 }
 
-func retryableUpgrade(err error) bool {
-	if errors.Is(err, errUsageOwnerClose) || errors.Is(err, errLegacyCleanup) || errors.Is(err, context.Canceled) {
-		return false
-	}
-	return errors.Is(err, errUsageOwnerBusy) || retentionTransient(err)
-}
-
-func (u *usageUpgrade) capture(ctx context.Context, stageID string, attempt int) (string, error) {
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	source, err := canonicalUsagePathMode(u.source, false)
-	if err != nil {
-		return "", err
-	}
-	if u.admissionErr != nil {
-		return "", u.admissionErr
-	}
-	if err = verifySnapshotIdentity(source, u.original); err != nil {
-		return "", err
-	}
-	if err = checkImportCapacity(source, 4); err != nil {
-		return "", err
-	}
-	root := upgradeDirectory(source)
-	stage := filepath.Join(root, stageID)
-	if err = createRecoveryDirectory(stage); err != nil {
-		return "", err
-	}
-	if err = syncParentDirectory(stage); err != nil {
-		return "", err
-	}
-	snapshot, err := (snapshotCopyOptions{cold: u.cold, attempt: attempt, generation: u.generation}).capture(ctx, source, stage, u.id)
-	if err != nil {
-		return "", err
-	}
-	if err = verifySnapshotIdentity(source, u.original); err != nil {
-		return "", err
-	}
-	return snapshot, nil
-}
-
 func (u *usageUpgrade) stop() {
 	if u == nil {
 		return
@@ -227,8 +140,6 @@ func (u *usageUpgrade) stop() {
 	u.mu.Lock()
 	u.stopped = true
 	u.phase = "stopped"
-	u.snapshot = ""
-	u.verified = nil
 	if u.cancel != nil {
 		u.cancel()
 	}
@@ -261,6 +172,7 @@ func (p *modelRouterPlugin) quiesce() error {
 	}
 	p.quiesced.Store(true)
 	p.upgrade.stop()
+	p.history.stop()
 	if p.store != nil {
 		if err := p.store.drain(); err != nil {
 			return err
@@ -270,12 +182,8 @@ func (p *modelRouterPlugin) quiesce() error {
 		return errUsageOwnerBusy
 	}
 	storageReleased.Store(true)
-	if p.generation != nil {
-		fields := p.gap.counts()
-		fields["operation_id"], fields["store_generation"] = p.gap.id, p.generation.ID
-		fields["phase"], fields["outcome"] = "quiesce", "released"
-		fields["tracking"], fields["editable"] = false, false
-		logModelRouterEvent("", "info", "model_router.storage.migration", fields)
+	if p.history != nil {
+		p.history.log("quiesce", "released", nil)
 	}
 	return nil
 }

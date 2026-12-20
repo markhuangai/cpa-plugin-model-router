@@ -74,7 +74,7 @@ func TestDecodeRouterConfigDefaults(t *testing.T) {
 	if route.Strategy != routeStrategyPriority || route.CooldownSeconds != defaultCooldownSeconds {
 		t.Fatalf("route defaults = %#v", route)
 	}
-	if config.DataPath != wantPath || config.RetentionDays != defaultRetentionDays {
+	if config.DataPath != wantPath {
 		t.Fatalf("storage defaults = %#v", config)
 	}
 }
@@ -83,7 +83,7 @@ func TestDecodeRouterConfigStorageOverrides(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "nested", "usage.db")
 	for _, days := range []string{"7", "30", "365", "0", "-4", "9999999999999999999999999999", "obsolete"} {
 		config, err := decodeRouterConfig([]byte("data_path: " + filepath.ToSlash(path) + "\nretention_days: " + days + "\nroutes: []\n"))
-		if err != nil || config.DataPath != path || config.RetentionDays != 30 {
+		if err != nil || config.DataPath != path {
 			t.Fatalf("legacy retention_days=%s: config=%#v, err=%v", days, config, err)
 		}
 	}

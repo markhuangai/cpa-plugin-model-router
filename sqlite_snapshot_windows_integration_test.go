@@ -3,26 +3,15 @@
 package main
 
 import (
-	"bytes"
 	"database/sql"
 	"errors"
 	"testing"
-	"time"
 )
 
-func checkLegacyRuntime(t *testing.T, image legacyImage, _, detached string, logs *bytes.Buffer) {
-	t.Helper()
-	o := newSnapshotObservation(diagnosticOperationID(), time.Now().Add(time.Second))
-	o.peers = image.peers
+func checkLegacyRuntime(t *testing.T, image legacyImage, detached string) {
 	image.base++
-	err := image.backup(t.Context(), detached, "", o)
-	if !errors.Is(err, errLegacyOwner) {
-		t.Fatal("unexpected Windows loader reference accepted")
-	}
-	o.emit("failed", err)
-	event := snapshotLog(t, logs, o.id, "failed")
-	if event["cause"] != "image_identity_mismatch" || event["cleanup"] != "complete" {
-		t.Fatal("missing Windows loader rejection evidence")
+	if err := image.read(t.Context(), detached, nil); !errors.Is(err, errLegacyOwner) {
+		t.Fatal("unexpected loader reference", err)
 	}
 }
 

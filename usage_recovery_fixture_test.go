@@ -377,7 +377,7 @@ func TestSQLiteRecoveryStrandedSidecarIsNotNewStore(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "usage.sqlite")
 			b := []byte("unclaimed disposable sibling")
 			recoveryFixtureWriteNew(t, path+suffix, b)
-			db, err := openUsageStore(path, 30)
+			db, err := openUsageStore(path)
 			if db != nil {
 				db.Close()
 				t.Fatal("created database against unknown sibling")
@@ -396,11 +396,7 @@ func TestSQLiteRecoveryStrandedSidecarIsNotNewStore(t *testing.T) {
 }
 func TestSQLiteVerifiedOpenDoesNotRetireSharedLiveDelayedOwner(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage.sqlite")
-	store, err := openUsageStore(path, 30)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := openTestUsageStore(t, path)
 	now := time.Now().UTC()
 	activity, err := store.beginActivity("active-local", "safe route", false, now)
 	if err != nil {
@@ -408,11 +404,7 @@ func TestSQLiteVerifiedOpenDoesNotRetireSharedLiveDelayedOwner(t *testing.T) {
 	}
 	defer activity.finish("fixture-complete", now)
 	recoveryFixtureExec(t, store.db, "UPDATE route_activity_owners SET heartbeat_ns=? WHERE id=?", now.Add(-time.Hour).UnixNano(), activity.owner.id)
-	other, err := openUsageStore(path, 30)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer other.Close()
+	other := openTestUsageStore(t, path)
 	page, err := other.listActivity(true, 0, 5, now.Add(activityLease+time.Second))
 	if err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].ID != "active-local" {
 		t.Fatalf("shared healthy generation lost its genuinely admitted delayed owner: %#v, %v", page, err)

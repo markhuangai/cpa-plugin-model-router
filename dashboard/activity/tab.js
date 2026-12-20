@@ -81,7 +81,7 @@ function showActivityDetail(detail) {
   const timing = detail.finished_at
     ? ' · ' + (new Date(detail.finished_at) - new Date(detail.started_at)) + ' ms'
     : '';
-  activityDetailStatus.textContent = formatRequestTime(detail.started_at) + (detail.stream ? ' · Stream' : '') + timing;
+  activityDetailStatus.textContent = formatRequestTime(detail.started_at) + (detail.stream ? ' · Stream' : '') + timing + (detail.storage_error ? ' · ' + detail.storage_error : '');
   activityTimeline.replaceChildren(...detail.events.map(event => {
     const row = activityText('li', '', 'activity-step');
     row.dataset.event = event.event;

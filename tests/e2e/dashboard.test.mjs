@@ -632,7 +632,7 @@ const headerGuidance = /check that CPAMP forwards the Model Router registration 
 const bridgeAllowed = [
   [configPath, ['GET', 'PATCH', 'PUT']], [discoveryPath, ['GET']],
   ...Object.entries({catalog:['GET'], validate:['POST'], activity:['GET'], 'activity/detail':['GET'],
-    'usage/preferences':['GET','PUT'], 'usage/dashboard':['GET'], 'usage/groups':['GET'], 'usage/prices':['GET','PUT']})
+    'usage/status':['GET'], 'usage/preferences':['GET','PUT'], 'usage/dashboard':['GET'], 'usage/groups':['GET'], 'usage/prices':['GET','PUT']})
     .map(([suffix, methods]) => [scopePath + pluginPath + '/' + suffix, methods]),
 ];
 
@@ -1005,7 +1005,7 @@ test('verified Full Web frame edits real CPA config using only versioned, valida
       assert.ok(events.some(e=>e.family==='config' && e.level==='error' && e.outcome==='missing_version'));
       assert.ok(events.some(e=>e.family==='config' && e.phase==='save' && e.status===412));
       const discovery=host.records.filter(r=>r.path===discoveryPath);
-      assert.ok(discovery.length>=2 && discovery.every(r=>r.pairs===14),'discovery must refresh after successful config writes');
+      assert.ok(discovery.length>=2 && discovery.every(r=>r.pairs===15),'discovery must refresh after successful config writes');
       assert.ok(host.records.every(r=>r.authorized && !r.cookie && r.noReferrer));
       assert.ok(host.records.every(r=>r.path.startsWith(scopePath+'/')?r.generation:(!r.generation&&!r.digest)));
       delete host.options.stripVersion;
@@ -1138,7 +1138,7 @@ test('registered bridge queries, scoped identity conflicts, and bounded console 
             assert.ok(e.mode==='bridge' && e.method==='GET' && e.context_revision===3 && e.auth_source==='remembered');
             assert.ok(e.api==='v8' && typeof e.elapsed_ms==='number' && e.elapsed_ms>=0 && typeof e.digest_present==='boolean');
           }
-          assert.ok(view.events.some(e=>e.phase==='discovery'&&e.discovery_id===recovered.discovery_id&&e.outcome==='success'&&e.format==='management_routes'&&e.route_count===14));
+          assert.ok(view.events.some(e=>e.phase==='discovery'&&e.discovery_id===recovered.discovery_id&&e.outcome==='success'&&e.format==='management_routes'&&e.route_count===15));
           checkPrivateEvents(view.events,[env.managementKey]);
         }finally{await view.close();}
       });

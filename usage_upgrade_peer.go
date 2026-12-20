@@ -49,18 +49,30 @@ func residentLegacyImage() (legacyImage, error) {
 }
 
 func allStorageReleased(first legacyImage) bool {
+	owner, err := storageOwner(first)
+	return err == nil && owner.base == 0
+}
+
+func storageOwner(first legacyImage) (legacyImage, error) {
+	var owner legacyImage
 	if first.peers < 1 {
-		return false
+		return owner, errLegacyOwner
 	}
 	seen := make(map[uintptr]bool)
 	for i := 0; i < first.peers; i++ {
 		image, err := residentRouterImage(i)
-		if err != nil || image.peers != first.peers || seen[image.base] || !image.storageReleased() {
-			return false
+		if err != nil || image.peers != first.peers || seen[image.base] {
+			return legacyImage{}, errLegacyOwner
 		}
 		seen[image.base] = true
+		if !image.storageReleased() {
+			if owner.base != 0 {
+				return legacyImage{}, errLegacyOwner
+			}
+			owner = image
+		}
 	}
-	return true
+	return owner, nil
 }
 
 func (image legacyImage) storageReleased() bool {

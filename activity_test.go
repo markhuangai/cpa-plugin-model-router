@@ -14,16 +14,8 @@ import (
 
 func TestActivityLeasesResetAndReconfigure(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "history.db")
-	store, err := openUsageStore(path, 30)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	other, err := openUsageStore(path, 30)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer other.Close()
+	store := openTestUsageStore(t, path)
+	other := openTestUsageStore(t, path)
 	now := time.Now().UTC()
 	first, err := store.beginActivity("first", "parent", true, now)
 	if err != nil {
@@ -52,7 +44,7 @@ func TestActivityLeasesResetAndReconfigure(t *testing.T) {
 	if err != nil || history.Total != 0 {
 		t.Fatalf("a delayed heartbeat hid an admitted operation: %#v, %v", history, err)
 	}
-	if err := store.Reconfigure(filepath.Join(t.TempDir(), "replacement.db"), 30); err != nil {
+	if err := store.Reconfigure(filepath.Join(t.TempDir(), "replacement.db")); err != nil {
 		t.Fatal(err)
 	}
 	if err := first.append(activityEvent{Event: "dispatch", Attempt: 1}); err != nil {
@@ -139,7 +131,7 @@ func TestActivityUsageLinkAndSQLUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	store, err = openUsageStore(path, 30)
+	store, err = openUsageStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,6 +144,15 @@ func TestActivityUsageLinkAndSQLUpgrade(t *testing.T) {
 	page, err := store.Requests(usageFilter{From: now.Add(-time.Minute), To: now.Add(time.Minute)}, "time", "asc", 0, 10)
 	if err != nil || page.Total != 4 || page.Items[0].TotalTokens != 4 {
 		t.Fatalf("legacy or official rows changed: %#v, %v", page, err)
+	}
+	recoveryFixtureExec(t, store.db, "UPDATE requests SET payload='bad' WHERE sequence=2")
+	detail, err = store.activityDetail("linked", now)
+	if err != nil || detail.StorageError == "" || len(detail.Usage) != 1 || detail.Usage[0].TotalTokens != 8 {
+		t.Fatal("malformed link hid valid usage or went unreported", err)
+	}
+	page, err = store.Requests(usageFilter{Attribution: attributionRouted}, "time", "asc", 0, 10)
+	if err != nil || page.Total != 1 || page.StorageError == "" || page.Items[0].Sequence != 3 {
+		t.Fatal("routed filter counted malformed usage", err)
 	}
 }
 

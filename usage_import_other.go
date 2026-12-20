@@ -8,4 +8,3 @@ import (
 )
 
 func upgradeFileID(string, os.FileInfo) (string, error) { return "", errors.ErrUnsupported }
-func upgradeFreeBytes(string) (uint64, error)           { return 0, errors.ErrUnsupported }

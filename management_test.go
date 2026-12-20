@@ -37,6 +37,7 @@ func TestModelRouterABIAdvertisesConfigurationResource(t *testing.T) {
 		t.Fatalf("resources = %#v", management.Resources)
 	}
 	wantedRoutes := map[string]bool{
+		http.MethodGet + " /plugins/model-router/usage/status":       false,
 		http.MethodGet + " /plugins/model-router/catalog":            false,
 		http.MethodGet + " /plugins/model-router/activity":           false,
 		http.MethodGet + " /plugins/model-router/activity/detail":    false,
@@ -65,7 +66,8 @@ func TestModelRouterABIAdvertisesConfigurationResource(t *testing.T) {
 	}
 }
 
-func TestModelRouterManagementDashboardReusesCPAMCSessionAndTheme(t *testing.T) {
+func dashboardThroughABI(t *testing.T) pluginapi.ManagementResponse {
+	t.Helper()
 	request, err := json.Marshal(managementRPCRequest{ManagementRequest: pluginapi.ManagementRequest{
 		Method: http.MethodGet,
 		Path:   modelRouterDashboardPath,
@@ -85,6 +87,11 @@ func TestModelRouterManagementDashboardReusesCPAMCSessionAndTheme(t *testing.T) 
 	if err := json.Unmarshal(envelope.Result, &response); err != nil {
 		t.Fatalf("decode management response: %v", err)
 	}
+	return response
+}
+
+func TestModelRouterManagementDashboardReusesCPAMCSessionAndTheme(t *testing.T) {
+	response := dashboardThroughABI(t)
 	if response.StatusCode != http.StatusOK || !strings.Contains(response.Headers.Get("Content-Type"), "text/html") {
 		t.Fatalf("response status=%d headers=%v", response.StatusCode, response.Headers)
 	}
@@ -328,11 +335,7 @@ func TestManagementStrictJSONContracts(t *testing.T) {
 				{"one over", endpoint.valid + strings.Repeat(" ", endpoint.limit+1-len(endpoint.valid)), "", endpoint.oversize},
 			} {
 				t.Run(test.name, func(t *testing.T) {
-					store, err := openUsageStore(filepath.Join(t.TempDir(), "usage.db"), 365)
-					if err != nil {
-						t.Fatal(err)
-					}
-					defer store.Close()
+					store := openTestUsageStore(t, filepath.Join(t.TempDir(), "usage.db"))
 					plugin := &modelRouterPlugin{store: store}
 					response := handleModelRouterManagement(plugin, pluginapi.ManagementRequest{Method: endpoint.method, Path: endpoint.path, Body: []byte(test.body)})
 					var body map[string]any

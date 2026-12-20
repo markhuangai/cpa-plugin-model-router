@@ -18,16 +18,8 @@ import (
 
 func TestSQLiteSharedPoolCorruptionWarningUntilVerifiedReopen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "history.db")
-	one, err := openUsageStore(path, 7)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer one.Close()
-	two, err := openUsageStore(path, 365)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer two.Close()
+	one := openTestUsageStore(t, path)
+	two := openTestUsageStore(t, path)
 	g := one.current.Load()
 	if two.current.Load() != g || g.maintenance == nil {
 		t.Fatal("same-runtime stores did not share the verified owner and timer")
@@ -36,7 +28,7 @@ func TestSQLiteSharedPoolCorruptionWarningUntilVerifiedReopen(t *testing.T) {
 	if one.LastError() != "" || two.LastError() != "" {
 		t.Fatal("an operational-only failure incorrectly latched the live warning")
 	}
-	err = one.readSnapshot(func(connection *sql.Conn, _ int) error {
+	err := one.readSnapshot(func(connection *sql.Conn) error {
 		// Close this disposable read transaction first so the code's own
 		// deferred rollback returns a genuine SQLite operational error.
 		if _, err := connection.ExecContext(context.Background(), "ROLLBACK"); err != nil {
@@ -48,10 +40,10 @@ func TestSQLiteSharedPoolCorruptionWarningUntilVerifiedReopen(t *testing.T) {
 	if !joined || len(group.Unwrap()) != 2 || !hasSQLiteCorruptionEvidence(err) || isSQLiteCorruption(err) || retentionTransient(err) {
 		t.Fatalf("mixed error must preserve confirmed evidence but veto recovery/retry: %v", err)
 	}
-	if err := two.Record(storedUsageRecord{RequestedAt: time.Now().UTC(), Attribution: attributionDirect, ProviderModel: "synthetic"}); err != nil {
-		t.Fatal(err)
+	if err := two.Record(storedUsageRecord{RequestedAt: time.Now().UTC(), Attribution: attributionDirect, ProviderModel: "synthetic"}); !errors.Is(err, errInvalidSQLiteHistory) {
+		t.Fatal("write allowed on damaged handle", err)
 	}
-	if err := two.Reconfigure(path, 30); err != nil {
+	if err := two.Reconfigure(path); err != nil {
 		t.Fatal(err)
 	}
 	if one.LastError() != usageCorruptionWarning || two.LastError() != usageCorruptionWarning {
@@ -69,7 +61,7 @@ func TestSQLiteSharedPoolCorruptionWarningUntilVerifiedReopen(t *testing.T) {
 	if err := two.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := one.Reconfigure(path, 30); err != nil {
+	if err := one.Reconfigure(path); err != nil {
 		t.Fatal(err)
 	}
 	if one.current.Load() == g || one.LastError() != "" {
@@ -79,22 +71,18 @@ func TestSQLiteSharedPoolCorruptionWarningUntilVerifiedReopen(t *testing.T) {
 func TestSQLiteOwnerRejectsAliasedFiles(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "original.db")
-	store, err := openUsageStore(path, 30)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := openTestUsageStore(t, path)
 	alias := filepath.Join(dir, "other.db")
 	if err := os.Link(path, alias); err != nil {
 		t.Skipf("hardlinks unavailable on fixture filesystem: %v", err)
 	}
-	if s, err := openUsageStore(alias, 30); !errors.Is(err, errUsageOwnerIdentity) {
+	if s, err := openUsageStore(alias); !errors.Is(err, errUsageOwnerIdentity) {
 		if s != nil {
 			s.Close()
 		}
 		t.Fatalf("ambiguous hardlink accepted: %v", err)
 	}
-	if err := store.Reconfigure(path, 30); !errors.Is(err, errUsageOwnerIdentity) {
+	if err := store.Reconfigure(path); !errors.Is(err, errUsageOwnerIdentity) {
 		t.Fatalf("added alias went unnoticed: %v", err)
 	}
 }
@@ -140,7 +128,7 @@ func TestSQLiteAmbiguousDamagedLegacyWALIsNeverReplaced(t *testing.T) {
 	recoveryFixtureExec(t, old, "INSERT INTO requests(sequence,requested_at_ns,payload) VALUES(8,?,?)", time.Now().UnixNano(), []byte("invalid synthetic fixture"))
 	recoveryFixtureExec(t, old, "UPDATE store_state SET next_sequence=19")
 	main, wal := recoveryFixtureStat(t, path), recoveryFixtureStat(t, path+"-wal")
-	if store, err := openUsageStore(path, 30); store != nil || !errors.Is(err, errLegacyImport) {
+	if store, err := openUsageStore(path); store != nil || !errors.Is(err, errLegacyImport) {
 		if store != nil {
 			_ = store.Close()
 		}
@@ -158,11 +146,7 @@ func TestSQLiteAmbiguousDamagedLegacyWALIsNeverReplaced(t *testing.T) {
 }
 func TestSQLiteExclusiveOwner(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage.db")
-	s, err := openUsageStore(path, 30)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := openTestUsageStore(t, path)
 	if guard, err := acquireUsageFileLock(path); !errors.Is(err, errUsageOwnerBusy) {
 		t.Fatal("second owner admitted", err, guard.Close())
 	}
@@ -183,11 +167,7 @@ func TestSQLiteExclusiveOwner(t *testing.T) {
 
 func TestSQLiteDelayedOldPathDoesNotWritePhysicallyPromotedReplacement(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "delayed.sqlite")
-	s, err := openUsageStore(path, 30)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := openTestUsageStore(t, path)
 	now := time.Now().UTC()
 	a, err := s.beginActivity("same-synthetic-id", "test", false, now)
 	if err != nil {
@@ -196,7 +176,7 @@ func TestSQLiteDelayedOldPathDoesNotWritePhysicallyPromotedReplacement(t *testin
 	if err = a.finish("success", now); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Reconfigure(filepath.Join(t.TempDir(), "other.sqlite"), 30); err != nil {
+	if err = s.Reconfigure(filepath.Join(t.TempDir(), "other.sqlite")); err != nil {
 		t.Fatal(err)
 	}
 	// The live database moved normally; the old file was then separately
@@ -206,11 +186,7 @@ func TestSQLiteDelayedOldPathDoesNotWritePhysicallyPromotedReplacement(t *testin
 	if err = os.Rename(path, old); err != nil {
 		t.Fatal(err)
 	}
-	replacement, err := openUsageStore(path, 30)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer replacement.Close()
+	replacement := openTestUsageStore(t, path)
 	b, err := replacement.beginActivity(a.id, "new", false, now)
 	if err != nil {
 		t.Fatal(err)
@@ -252,11 +228,7 @@ func assertExistingPoolFull(t *testing.T, db *sql.DB, journal string) {
 func TestSQLiteVerifiedSharedAndDelayedPoolsPreservePerConnectionFull(t *testing.T) {
 	dir := t.TempDir()
 	oldPath := filepath.Join(dir, "old.sqlite")
-	s, err := openUsageStore(oldPath, 30)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := openTestUsageStore(t, oldPath)
 	original := s.current.Load().file
 	// Distinct sql.DB serving the same WAL (not the same-registry shortcut).
 	warm, err := openVerifiedUsage(oldPath, "fixture")
@@ -265,7 +237,7 @@ func TestSQLiteVerifiedSharedAndDelayedPoolsPreservePerConnectionFull(t *testing
 	}
 	assertExistingPoolFull(t, warm, "wal")
 	recoveryFixtureClose(t, warm)
-	if err = s.Reconfigure(filepath.Join(dir, "other.sqlite"), 30); err != nil {
+	if err = s.Reconfigure(filepath.Join(dir, "other.sqlite")); err != nil {
 		t.Fatal(err)
 	}
 	late, guard, err := openExistingUsageForDelivery(oldPath, original)
@@ -292,11 +264,7 @@ func TestSQLiteDelayedDeliveryAfterPathReturnUsesOriginalInodeOnly(t *testing.T)
 		t.Run(fmt.Sprint(changed), func(t *testing.T) {
 			root := t.TempDir()
 			path := filepath.Join(root, "a.sqlite")
-			s, err := openUsageStore(path, 30)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer s.Close()
+			s := openTestUsageStore(t, path)
 			now := time.Now().UTC()
 			first := s.current.Load()
 			a, err := s.beginActivity("queued", "original", false, now)
@@ -306,7 +274,7 @@ func TestSQLiteDelayedDeliveryAfterPathReturnUsesOriginalInodeOnly(t *testing.T)
 			if err = a.finish("success", now); err != nil {
 				t.Fatal(err)
 			}
-			if err = s.Reconfigure(filepath.Join(root, "b.sqlite"), 30); err != nil {
+			if err = s.Reconfigure(filepath.Join(root, "b.sqlite")); err != nil {
 				t.Fatal(err)
 			}
 			if changed {
@@ -314,7 +282,7 @@ func TestSQLiteDelayedDeliveryAfterPathReturnUsesOriginalInodeOnly(t *testing.T)
 					t.Fatal(err)
 				}
 			}
-			if err = s.Reconfigure(path, 30); err != nil {
+			if err = s.Reconfigure(path); err != nil {
 				t.Fatal(err)
 			}
 			if current := s.current.Load(); current == first || os.SameFile(current.file, first.file) == changed {
@@ -384,25 +352,21 @@ func TestSQLiteNewPoolPublishesConsistentlyWithOldRetirementError(t *testing.T) 
 
 func checkSQLiteNewPoolPublishesConsistentlyWithOldRetirementError(t *testing.T) {
 	root := t.TempDir()
-	s, err := openUsageStore(filepath.Join(root, "first.sqlite"), 30)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := openTestUsageStore(t, filepath.Join(root, "first.sqlite"))
 	old := s.current.Load()
 	// One closed descriptor makes retirement return a real typed error.
 	// The second lock descriptor is still owned and is released during Close.
-	if err = old.guard.file.Close(); err != nil {
+	if err := old.guard.file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.Reconfigure(filepath.Join(root, "second.sqlite"), 30); err != nil {
+	if err := s.Reconfigure(filepath.Join(root, "second.sqlite")); err != nil {
 		t.Fatalf("already published successor was reported as failed configuration: %v", err)
 	}
 	current := s.current.Load()
 	if current == old || current.db != s.db || filepath.Base(s.path) != "second.sqlite" || !old.poisoned {
 		t.Fatal("serving pool does not match returned registration, or old uncertainty was ignored")
 	}
-	if err = s.Record(storedUsageRecord{RequestedAt: time.Now().UTC()}); err != nil {
+	if err := s.Record(storedUsageRecord{RequestedAt: time.Now().UTC()}); err != nil {
 		t.Fatal(err)
 	}
 	if recoveryFixtureInt(t, s.db, "SELECT COUNT(*) FROM requests") != 1 {
@@ -415,11 +379,7 @@ func TestSQLiteLateDeliveryRefusesUnsafeSidecarsWithoutWriting(t *testing.T) {
 		t.Run(sidecar, func(t *testing.T) {
 			root := t.TempDir()
 			path := filepath.Join(root, "first.sqlite")
-			s, err := openUsageStore(path, 30)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer s.Close()
+			s := openTestUsageStore(t, path)
 			now := time.Now().UTC()
 			a, err := s.beginActivity("late-fixture", "synthetic", false, now)
 			if err != nil {
@@ -428,7 +388,7 @@ func TestSQLiteLateDeliveryRefusesUnsafeSidecarsWithoutWriting(t *testing.T) {
 			if err = a.finish("success", now); err != nil {
 				t.Fatal(err)
 			}
-			if err = s.Reconfigure(filepath.Join(root, "next.sqlite"), 30); err != nil {
+			if err = s.Reconfigure(filepath.Join(root, "next.sqlite")); err != nil {
 				t.Fatal(err)
 			}
 			name := path + sidecar
@@ -460,31 +420,23 @@ func TestSQLiteLateDeliveryRefusesUnsafeSidecarsWithoutWriting(t *testing.T) {
 func TestSQLiteLiveFilesystemAliasReusesPoolAndRetentionTimer(t *testing.T) {
 	parent := t.TempDir()
 	path := filepath.Join(parent, "Directory", "router.sqlite")
-	one, err := openUsageStore(path, 30)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer one.Close()
+	one := openTestUsageStore(t, path)
 	otherPath := filepath.Join(parent, "DIRECTORY", "ROUTER.SQLITE")
 	stat, statErr := os.Stat(otherPath)
 	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatal(statErr)
 	}
 	alias := statErr == nil && os.SameFile(stat, one.current.Load().file)
-	two, err := openUsageStore(otherPath, 365)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer two.Close()
+	two := openTestUsageStore(t, otherPath)
 	a, b := one.current.Load(), two.current.Load()
 	if alias {
 		if a != b || a.maintenance == nil {
 			t.Fatal("a filesystem alias opened a second pool or timer")
 		}
-		if err = one.Close(); err != nil {
+		if err := one.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if err = two.Record(storedUsageRecord{RequestedAt: time.Now().UTC()}); err != nil {
+		if err := two.Record(storedUsageRecord{RequestedAt: time.Now().UTC()}); err != nil {
 			t.Fatal("second alias lost the shared pool", err)
 		}
 	} else if a == b || os.SameFile(a.file, b.file) {

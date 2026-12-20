@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
-	"crypto/sha256"
+	"context"
+
 	"database/sql"
-	"encoding/hex"
+
 	"encoding/json"
 	"errors"
+	"math"
 	"strings"
 	"time"
 )
@@ -50,13 +52,6 @@ type recoveryState struct {
 	Revision                   uint64
 }
 
-func (s recoveryState) digest() string {
-	fields := []any{s.Sequence, s.Prune, s.Prices, s.Preferences, s.Revision}
-	data, _ := json.Marshal(fields)
-	h := sha256.Sum256(data)
-	return hex.EncodeToString(h[:])
-}
-
 type recoverySchema map[string]bool
 
 var usageIndexes = map[string]string{
@@ -67,28 +62,66 @@ var usageIndexes = map[string]string{
 	"route_activity_usage_sequence":  "route_activity_usage(sequence)",
 }
 
+type usageQuery func(string, int, func([]any) error) error
+
+func queryUsage(ctx context.Context, tx *sql.Tx) usageQuery {
+	return func(query string, n int, visit func([]any) error) error {
+		rows, err := tx.QueryContext(ctx, query)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		values, ptrs := make([]any, n), make([]any, n)
+		for i := range values {
+			ptrs[i] = &values[i]
+		}
+		for rows.Next() {
+			if err = rows.Scan(ptrs...); err != nil {
+				return err
+			}
+			if err = visit(values); err != nil {
+				return err
+			}
+		}
+		return rows.Err()
+	}
+}
+
+func (q usageQuery) singleton(sql string, n int) ([]any, error) {
+	var row []any
+	err := q(sql, n, func(v []any) error {
+		if row != nil {
+			return invalidRecoveryState("multiple singletons")
+		}
+		row = append([]any(nil), v...)
+		return nil
+	})
+	if err == nil && row == nil {
+		err = invalidRecoveryState("missing singleton")
+	}
+	return row, err
+}
+
+func readUsageSchema(tx *sql.Tx) (recoverySchema, error) {
+	return queryUsage(context.Background(), tx).schema()
+}
+
 // Match the released definitions once. A foreign key check alone cannot detect
 // an unexpected cascade that would delete settings during retention.
-func readUsageSchema(tx *sql.Tx) (recoverySchema, error) {
-	rows, err := tx.Query("SELECT type,name,sql FROM main.sqlite_schema WHERE sql IS NOT NULL")
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
+func (q usageQuery) schema() (recoverySchema, error) {
 	s := recoverySchema{}
-	for rows.Next() {
-		var kind, name, ddl string
-		if err = rows.Scan(&kind, &name, &ddl); err != nil {
-			return nil, err
-		}
+	err := q("SELECT type,name,sql FROM main.sqlite_schema WHERE sql IS NOT NULL", 3, func(v []any) error {
+		kind, _ := v[0].(string)
+		name, _ := v[1].(string)
+		ddl, _ := v[2].(string)
 		switch kind {
 		case "table":
 			if name == "sqlite_stat1" || name == "sqlite_stat4" {
-				continue
+				return nil
 			}
 			layout, ok := supportedRecoveryCreate(name, ddl)
 			if !ok {
-				return nil, invalidRecoveryState("unrecognized table definition")
+				return invalidRecoveryState("unrecognized table definition")
 			}
 			s[name] = true
 			if name == "store_state" {
@@ -98,14 +131,15 @@ func readUsageSchema(tx *sql.Tx) (recoverySchema, error) {
 		case "index":
 			target, known := usageIndexes[name]
 			if !known || normalizeRecoveryCreate("", ddl) != normalizeRecoveryCreate("", "CREATE INDEX "+name+" ON "+target) {
-				return nil, invalidRecoveryState("unrecognized index definition")
+				return invalidRecoveryState("unrecognized index definition")
 			}
 			s["index:"+name] = true
 		default:
-			return nil, invalidRecoveryState("schema object")
+			return invalidRecoveryState("schema object")
 		}
-	}
-	if err = rows.Err(); err != nil {
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
 	if !s["store_state"] || !s["requests"] || !s["index:requests_requested_at_sequence"] {
@@ -129,10 +163,11 @@ func readUsageSchema(tx *sql.Tx) (recoverySchema, error) {
 	}
 	// A prior build may have written this table. Only last_prune_day is updated now.
 	if s[retentionScheduleTable] {
-		var day string
-		if err := tx.QueryRow("SELECT completed_utc_day FROM usage_retention_schedule WHERE id=1").Scan(&day); err != nil {
+		v, err := q.singleton("SELECT completed_utc_day FROM usage_retention_schedule WHERE id=1", 1)
+		if err != nil {
 			return nil, errors.Join(err, invalidRecoveryState("missing scheduled day"))
 		}
+		day, _ := v[0].(string)
 		if _, err := time.Parse(time.DateOnly, day); err != nil {
 			return nil, invalidRecoveryState("invalid scheduled day")
 		}
@@ -149,75 +184,9 @@ func readRecoveryLayout(tx *sql.Tx) (recoverySchema, recoveryState, error) {
 }
 
 func readUsageState(tx *sql.Tx, s recoverySchema) (recoverySchema, recoveryState, error) {
-	var state recoveryState
-	policy := "0"
-	if s["policy"] {
-		policy = "retention_policy_version"
-	}
-	var rows *sql.Rows
-	var err error
-	rows, err = tx.Query("SELECT id,storage_schema_version,next_sequence,last_prune_day,prices_json,preferences_json," + policy + " FROM store_state NOT INDEXED")
+	state, err := queryUsage(context.Background(), tx).settings(s)
 	if err != nil {
 		return nil, state, err
-	}
-	defer rows.Close()
-	if !rows.Next() {
-		if err = rows.Err(); err != nil {
-			return nil, state, err
-		}
-		return nil, state, invalidRecoveryState("missing singleton")
-	}
-	var id, version, sequence, prune, price, prefs, p any
-	if err = rows.Scan(&id, &version, &sequence, &prune, &price, &prefs, &p); err != nil {
-		return nil, state, err
-	}
-	if rows.Next() {
-		return nil, state, invalidRecoveryState("multiple singletons")
-	}
-	if err = rows.Err(); err != nil {
-		return nil, state, err
-	}
-	seq, ok := sequence.(int64)
-	pv, valid := p.(int64)
-	if id != int64(1) || version != int64(usageStorageSchemaVersion) || !ok || seq < 0 || !valid || pv < 0 || pv > recoveryPolicyVersion {
-		return nil, state, invalidRecoveryState("schema, sequence or policy version")
-	}
-	state.Sequence = seq
-	state.Policy = int(pv)
-	if state.Prune, ok = recoveryValueOf(prune); !ok || (state.Prune.Kind != "text" && state.Prune.Kind != "null") {
-		return nil, state, invalidRecoveryState("prune marker")
-	}
-	if len(state.Prune.Data) > 0 {
-		if _, err = time.Parse("2006-01-02", string(state.Prune.Data)); err != nil {
-			return nil, state, invalidRecoveryState("prune date")
-		}
-	}
-	if state.Prices, ok = recoveryValueOf(price); !ok {
-		return nil, state, invalidRecoveryState("prices")
-	}
-	if state.Preferences, ok = recoveryValueOf(prefs); !ok {
-		return nil, state, invalidRecoveryState("preferences")
-	}
-	if len(state.Prices.Data) != 0 {
-		var b modelPriceBook
-		if !decodeRecoveryPriceBook(state.Prices.Data, &b) {
-			return nil, state, invalidRecoveryState("price format")
-		}
-		settings, err := normalizePriceSyncSettings(b.SyncSettings)
-		if err != nil {
-			return nil, state, invalidRecoveryState("price sync")
-		}
-		canonical, err := normalizeModelPrices(b.Prices, time.Unix(0, 0).UTC())
-		if err != nil || !sameRecoveryBillingSelectors(b.Prices, canonical, settings) {
-			return nil, state, invalidRecoveryState("price entries")
-		}
-		state.Revision = b.Revision
-	}
-	if len(state.Preferences.Data) != 0 {
-		var pref storedDashboardPreferences
-		if !decodeRecoveryPreferences(state.Preferences.Data, &pref) {
-			return nil, state, invalidRecoveryState("preference format")
-		}
 	}
 	var largest any
 	err = tx.QueryRow("SELECT sequence FROM requests NOT INDEXED ORDER BY rowid DESC LIMIT 1").Scan(&largest)
@@ -230,6 +199,62 @@ func readUsageState(tx *sql.Tx, s recoverySchema) (recoverySchema, recoveryState
 		return nil, state, err
 	}
 	return s, state, nil
+}
+
+func (q usageQuery) settings(s recoverySchema) (recoveryState, error) {
+	var state recoveryState
+	policy := "0"
+	if s["policy"] {
+		policy = "retention_policy_version"
+	}
+	v, err := q.singleton("SELECT id,storage_schema_version,next_sequence,last_prune_day,prices_json,preferences_json,"+policy+" FROM store_state NOT INDEXED", 7)
+	if err != nil {
+		return state, err
+	}
+	id, version, sequence, prune, price, prefs, p := v[0], v[1], v[2], v[3], v[4], v[5], v[6]
+	seq, ok := sequence.(int64)
+	pv, valid := p.(int64)
+	if id != int64(1) || version != int64(usageStorageSchemaVersion) || !ok || seq < 0 || seq == math.MaxInt64 || !valid || pv < 0 || pv > recoveryPolicyVersion {
+		return state, invalidRecoveryState("schema, sequence or policy version")
+	}
+	state.Sequence = seq
+	state.Policy = int(pv)
+	if state.Prune, ok = recoveryValueOf(prune); !ok || (state.Prune.Kind != "text" && state.Prune.Kind != "null") {
+		return state, invalidRecoveryState("prune marker")
+	}
+	if len(state.Prune.Data) > 0 {
+		if _, err = time.Parse("2006-01-02", string(state.Prune.Data)); err != nil {
+			return state, invalidRecoveryState("prune date")
+		}
+	}
+	if state.Prices, ok = recoveryValueOf(price); !ok {
+		return state, invalidRecoveryState("prices")
+	}
+	if state.Preferences, ok = recoveryValueOf(prefs); !ok {
+		return state, invalidRecoveryState("preferences")
+	}
+	if len(state.Prices.Data) != 0 {
+		var b modelPriceBook
+		if !decodeRecoveryPriceBook(state.Prices.Data, &b) {
+			return state, invalidRecoveryState("price format")
+		}
+		settings, err := normalizePriceSyncSettings(b.SyncSettings)
+		if err != nil {
+			return state, invalidRecoveryState("price sync")
+		}
+		canonical, err := normalizeModelPrices(b.Prices, time.Unix(0, 0).UTC())
+		if err != nil || !sameRecoveryBillingSelectors(b.Prices, canonical, settings) {
+			return state, invalidRecoveryState("price entries")
+		}
+		state.Revision = b.Revision
+	}
+	if len(state.Preferences.Data) != 0 {
+		var pref storedDashboardPreferences
+		if !decodeRecoveryPreferences(state.Preferences.Data, &pref) {
+			return state, invalidRecoveryState("preference format")
+		}
+	}
+	return state, nil
 }
 
 // Released writers save normalized preferences, with the grouping version

@@ -8,12 +8,6 @@ import (
 	"strings"
 )
 
-type recoveryFile struct {
-	Present bool
-	Size    int64
-	SHA256  string
-}
-
 func recoveryMarkerName(path string) string     { return path + ".recovery-v1.json" }
 func recoveryPrivateDir(path, id string) string { return path + ".recovery-" + id }
 func validRecoveryID(s string) bool {
@@ -62,37 +56,6 @@ func confirmedRecoveryLinks(names ...string) error {
 	return err
 }
 
-func recoveryFingerprint(path string) (recoveryFile, error) {
-	fi, err := regularRecoveryFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return recoveryFile{}, nil
-	}
-	if err != nil {
-		return recoveryFile{}, err
-	}
-	h, err := sha256File(path)
-	if err != nil {
-		return recoveryFile{}, err
-	}
-	after, err := regularRecoveryFile(path)
-	if err != nil {
-		return recoveryFile{}, err
-	}
-	if !os.SameFile(fi, after) || fi.Size() != after.Size() || !fi.ModTime().Equal(after.ModTime()) {
-		return recoveryFile{}, errRecoveryIdentity
-	}
-	return recoveryFile{true, fi.Size(), h}, nil
-}
-func matchesRecoveryFile(path string, want recoveryFile) error {
-	got, err := recoveryFingerprint(path)
-	if err != nil {
-		return err
-	}
-	if got != want {
-		return errRecoveryIdentity
-	}
-	return nil
-}
 func absentRecoveryFile(path string) error {
 	_, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {

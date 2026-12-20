@@ -12,13 +12,16 @@ import (
 	"github.com/mattn/go-sqlite3"
 )
 
-const retentionBatchSize = 128
+const (
+	usageRetentionDays = 30
+	retentionBatchSize = 128
+)
 
 var errUsageHistoryExpired = errors.New("usage predates rolling retention")
 var errRetentionInputsChanged = errors.New("expired history arrived during retention")
 
 func usageRetentionCutoff(now time.Time) time.Time {
-	return now.UTC().Add(-defaultRetentionDays * 24 * time.Hour)
+	return now.UTC().Add(-usageRetentionDays * 24 * time.Hour)
 }
 
 // A pooled *sql.DB is the lifetime identity of one verified physical store.
@@ -172,7 +175,7 @@ type retentionPass struct {
 func (p *retentionPass) log(level, outcome, next string, err error) {
 	fields := map[string]any{"operation_id": p.operation, "store_generation": p.generation, "phase": p.phase, "attempt": p.attempt,
 		"elapsed_ms": time.Since(p.started).Milliseconds(), "outcome": outcome, "next_action": next,
-		"cutoff_utc": p.cutoff.Format(time.RFC3339Nano), "utc_day": p.now.UTC().Format(time.DateOnly), "retention_days": defaultRetentionDays, "committed": p.counts}
+		"cutoff_utc": p.cutoff.Format(time.RFC3339Nano), "utc_day": p.now.UTC().Format(time.DateOnly), "retention_days": usageRetentionDays, "committed": p.counts}
 	if err != nil {
 		for k, v := range recoveryCause(err) {
 			if k != "next_action" {

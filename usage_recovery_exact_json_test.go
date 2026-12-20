@@ -18,7 +18,7 @@ func openWithSavedSetting(t *testing.T, column string, value any, valid bool) *u
 	recoveryFixtureExec(t, db, "UPDATE store_state SET "+column+"=? WHERE id=1", value)
 	recoveryFixtureClose(t, db)
 	before := snapshotRecoveryFiles(t, dir)
-	s, err := openUsageStore(path, 30)
+	s, err := openUsageStore(path)
 	if s != nil {
 		t.Cleanup(func() {
 			if err := s.Close(); err != nil {
@@ -219,11 +219,7 @@ func TestSQLiteRecoveredPriceOwnershipSurvivesStockSaveAndSync(t *testing.T) {
 				// an already open disposable store to demonstrate the
 				// unchanged live consumer accepts but misclassifies
 				// the padded label, unlike the canonical control.
-				witness, err := openUsageStore(filepath.Join(t.TempDir(), "live-witness.sqlite"), 30)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer witness.Close()
+				witness := openTestUsageStore(t, filepath.Join(t.TempDir(), "live-witness.sqlite"))
 				recoveryFixtureExec(t, witness.db, "UPDATE store_state SET prices_json=?", raw)
 				editAndSync(witness, false)
 			}

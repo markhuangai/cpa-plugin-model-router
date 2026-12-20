@@ -306,6 +306,7 @@ type usageGroup struct {
 }
 
 type usageGroupPage struct {
+	StorageError  string       `json:"storage_error,omitempty"`
 	SchemaVersion uint32       `json:"schema_version"`
 	GeneratedAt   time.Time    `json:"generated_at"`
 	Dimension     string       `json:"dimension"`
@@ -316,6 +317,7 @@ type usageGroupPage struct {
 }
 
 type usageRequestPage struct {
+	StorageError      string               `json:"storage_error,omitempty"`
 	SchemaVersion     uint32               `json:"schema_version"`
 	GeneratedAt       time.Time            `json:"generated_at"`
 	PriceBookRevision uint64               `json:"price_book_revision"`

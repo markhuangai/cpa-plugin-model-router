@@ -44,26 +44,24 @@ const authNoteEl=document.getElementById('auth-note');
 const workspaceEl=document.getElementById('workspace');
 const migrationAlert=document.getElementById('migration-alert');
 let migrationTimer;
-function lockForMigration(message){
-  if(migrationAlert.textContent!==message)migrationAlert.textContent=message;
-  if(!workspaceEl.inert){
-    workspaceEl.inert=true;
+function showStorageStatus({message,locked,pending}){
+  migrationAlert.textContent=message;
+  document.getElementById('usage-reset').disabled=locked||pending;
+  if(locked&&!workspaceEl.inert){
     document.querySelectorAll('dialog[open]').forEach(dialog=>dialog.close());
     migrationAlert.scrollIntoView({block:'nearest'});
   }
-  if(!workspaceEl.hidden&&!migrationTimer)migrationTimer=window.setTimeout(checkMigration,3000);
+  workspaceEl.inert=locked;
+  clearTimeout(migrationTimer);
+  if((locked||pending)&&!workspaceEl.hidden)migrationTimer=window.setTimeout(checkMigration,3000);
 }
 async function checkMigration(){
-  // Preferences are read-only and available only after the verified store is active.
   try{
-    await requestManagementJSON(USAGE_API+'/preferences',{cache:'no-store'});
-    migrationTimer=0;
-    workspaceEl.inert=false;
-    migrationAlert.textContent='';
-    showToast('Migration complete. Editing is available again.','success');
-  }catch(error){
-    migrationTimer=0;
-    lockForMigration(error.status===423?migrationAlert.textContent:'Unable to confirm migration status. Edits remain paused while we reconnect.');
+    const status=await requestManagementJSON(USAGE_API+'/status',{cache:'no-store'});
+    if(typeof status.locked!=='boolean'||typeof status.pending!=='boolean')throw new Error('Invalid storage status');
+    showStorageStatus(status);
+  }catch{
+    showStorageStatus({message:'Unable to confirm storage status. Reconnecting…',locked:workspaceEl.inert,pending:true});
   }
 }
 const enabledEl=document.getElementById('plugin-enabled');
@@ -256,7 +254,7 @@ const PLUGIN_ROOT='/v0/management/plugins/model-router';
 const PLUGIN_LIST='/v8/management/plugins';
 const SCOPED_ROOT='/v8/management/plugin-routes/model-router';
 const pluginMethods=new Map([
-  ['GET',new Set(['catalog','activity','activity/detail','usage/dashboard','usage/overview','usage/groups','usage/requests','usage/prices','usage/preferences'])],
+  ['GET',new Set(['catalog','activity','activity/detail','usage/status','usage/dashboard','usage/overview','usage/groups','usage/requests','usage/prices','usage/preferences'])],
   ['POST',new Set(['validate','usage/prices/sync','usage/reset'])],
   ['PUT',new Set(['usage/prices','usage/preferences'])]
 ]);
@@ -415,7 +413,9 @@ async function readManagementResponse(response){
   if(!text)return {};
   let payload;
   try{payload=JSON.parse(text)}catch(_error){return {message:text}}
-  if(response.status===423&&payload?.error==='migration_locked')lockForMigration(payload.message);
+  if(response.status===423&&['migration_locked','history_pending'].includes(payload?.error)){
+    showStorageStatus({message:payload.message,locked:payload.error==='migration_locked',pending:true});
+  }
   return payload;
 }
 async function directRequest(url,key,options,metadata){

@@ -34,22 +34,21 @@ type usageStore struct {
 	mu             sync.RWMutex
 	db             *sql.DB
 	path           string
-	retentionDays  int
 	errorMu        sync.RWMutex
 	lastError      string
 	errorHandle    *usageDatabaseHandle
 	activityOwners map[*sql.DB]*activityOwner
 }
 
-func openUsageStore(path string, retentionDays int) (*usageStore, error) {
+func openUsageStore(path string) (*usageStore, error) {
 	store := &usageStore{}
-	if err := store.Reconfigure(path, retentionDays); err != nil {
+	if err := store.Reconfigure(path); err != nil {
 		return nil, err
 	}
 	return store, nil
 }
 
-func (store *usageStore) Reconfigure(path string, _ int) error {
+func (store *usageStore) Reconfigure(path string) error {
 	store.transition.Lock()
 	defer store.transition.Unlock()
 	canonical, err := canonicalUsagePath(path)
@@ -73,7 +72,7 @@ func (store *usageStore) Reconfigure(path string, _ int) error {
 		return newStorageOpenFailure(diagnosticOperationID(), "reuse_existing_pool", err)
 	}
 	store.mu.Lock()
-	store.db, store.path, store.retentionDays = next.db, next.path, defaultRetentionDays
+	store.db, store.path = next.db, next.path
 	store.current.Store(next)
 	store.clearError()
 	store.mu.Unlock()
@@ -247,13 +246,19 @@ func (store *usageStore) recordUsageWithClock(record storedUsageRecord, operatio
 			// or advance retention when opening only to deliver a late callback.
 			var err error
 			var release func() error
-			database, release, err = deliveryPool(g.path, g.file)
+			if g.warning.Load() {
+				return errInvalidSQLiteHistory
+			}
+			database, g, release, err = deliveryPool(g)
 			if err != nil {
 				g.noteError(err)
 				return err
 			}
 			defer func() { resultErr = errors.Join(resultErr, release()) }()
 		}
+	}
+	if g != nil && g.warning.Load() {
+		return errInvalidSQLiteHistory
 	}
 	err := func() error {
 		transaction, err := database.Begin()
@@ -286,6 +291,9 @@ func (store *usageStore) recordUsageWithClock(record storedUsageRecord, operatio
 		}
 		if sequence < 1 {
 			return errors.New("usage sequence overflow")
+		}
+		if record.Attribution == "" {
+			record.Attribution = attributionUnresolved
 		}
 		record.Sequence = uint64(sequence)
 		value, err := json.Marshal(record)
@@ -320,11 +328,11 @@ func (store *usageStore) recordUsageWithClock(record storedUsageRecord, operatio
 	return err
 }
 
-func (store *usageStore) readSnapshot(read func(*sql.Conn, int) error) error {
+func (store *usageStore) readSnapshot(read func(*sql.Conn) error) error {
 	return store.readSnapshotScoped(read, false)
 }
 
-func (store *usageStore) readSnapshotScoped(read func(*sql.Conn, int) error, reportTransient bool) (err error) {
+func (store *usageStore) readSnapshotScoped(read func(*sql.Conn) error, reportTransient bool) (err error) {
 	store.mu.RLock()
 	defer store.mu.RUnlock()
 	g := store.current.Load()
@@ -358,7 +366,7 @@ func (store *usageStore) readSnapshotScoped(read func(*sql.Conn, int) error, rep
 			}
 		}
 	}()
-	if err = read(connection, store.retentionDays); err != nil {
+	if err = read(connection); err != nil {
 		return err
 	}
 	_, err = connection.ExecContext(ctx, "COMMIT")
@@ -374,29 +382,30 @@ func usageTimeWhere(bounds usageReadBounds) (string, []any) {
 	return floor, []any{bounds.fromNS}
 }
 
-func scanUsageRecords(connection *sql.Conn, bounds usageReadBounds, filter usageFilter, visit func(storedUsageRecord)) error {
+func scanUsageRecords(connection *sql.Conn, bounds usageReadBounds, filter usageFilter, visit func(storedUsageRecord)) (int, error) {
 	where, args := usageTimeWhere(bounds)
-	rows, err := connection.QueryContext(context.Background(), `SELECT payload FROM requests`+where+` ORDER BY requested_at_ns, sequence`, args...)
+	rows, err := connection.QueryContext(context.Background(), `SELECT sequence,requested_at_ns,payload FROM requests`+where+` ORDER BY requested_at_ns, sequence`, args...)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer rows.Close()
-	var value sql.RawBytes
-	var record storedUsageRecord
+	var sequence, stamp, payload any
+	skipped := 0
 	for rows.Next() {
-		if err := rows.Scan(&value); err != nil {
-			return err
+		if err := rows.Scan(&sequence, &stamp, &payload); err != nil {
+			return skipped, err
 		}
-		record = storedUsageRecord{}
-		if err := json.Unmarshal(value, &record); err != nil {
-			return invalidRetentionData("decode stored usage record")
+		record, ok := decodeStoredUsage(sequence, stamp, payload)
+		if !ok {
+			skipped++
+			continue
 		}
 		record.recoverProviderModel()
 		if filter.matches(record) {
 			visit(record)
 		}
 	}
-	return rows.Err()
+	return skipped, rows.Err()
 }
 
 func (store *usageStore) ResetUsage() error {
@@ -404,6 +413,9 @@ func (store *usageStore) ResetUsage() error {
 	defer store.mu.RUnlock()
 	if store.db == nil {
 		return errors.New("usage database is closed")
+	}
+	if store.corrupt() {
+		return errInvalidSQLiteHistory
 	}
 	transaction, err := store.db.Begin()
 	if err == nil {
@@ -464,6 +476,9 @@ func (store *usageStore) SavePriceBook(request saveModelPricesRequest, now time.
 	if store.db == nil {
 		return modelPriceBook{}, errors.New("usage database is closed")
 	}
+	if store.corrupt() {
+		return modelPriceBook{}, errInvalidSQLiteHistory
+	}
 	transaction, err := store.db.Begin()
 	if err != nil {
 		return modelPriceBook{}, err
@@ -515,6 +530,9 @@ func (store *usageStore) ApplyPriceSync(prices map[string]modelPrice, settings p
 	defer func() { g.noteError(err) }()
 	if store.db == nil {
 		return modelPriceBook{}, errors.New("usage database is closed")
+	}
+	if store.corrupt() {
+		return modelPriceBook{}, errInvalidSQLiteHistory
 	}
 	transaction, err := store.db.Begin()
 	if err != nil {
@@ -630,6 +648,9 @@ func (store *usageStore) SavePreferences(input dashboardPreferences) (_ dashboar
 	if store.db == nil {
 		return dashboardPreferences{}, errors.New("usage database is closed")
 	}
+	if store.corrupt() {
+		return dashboardPreferences{}, errInvalidSQLiteHistory
+	}
 	value, err := json.Marshal(storedDashboardPreferences{dashboardPreferences: preferences, GroupingVersion: currentGroupingVersion})
 	if err == nil {
 		_, err = store.db.Exec(`UPDATE store_state SET preferences_json = ? WHERE id = 1`, value)
@@ -637,11 +658,12 @@ func (store *usageStore) SavePreferences(input dashboardPreferences) (_ dashboar
 	return preferences, err
 }
 
-func (store *usageStore) RetainedSince(now time.Time) time.Time {
-	return usageRetentionCutoff(now)
-}
+const usageCorruptionWarning = "Usage database is damaged. Tracking and edits are paused. Preserve the files, repair the database and reload the plugin."
 
-const usageCorruptionWarning = "Usage storage failed integrity checks; reopen the store for verified recovery."
+func (store *usageStore) corrupt() bool {
+	h := store.current.Load()
+	return h != nil && h.warning.Load()
+}
 
 func (store *usageStore) LastError() string {
 	g := store.current.Load()

@@ -21,13 +21,3 @@ func upgradeFileID(path string, info os.FileInfo) (string, error) {
 	}
 	return fmt.Sprintf("%x-%x-%x", st.VolumeSerialNumber, st.FileIndexHigh, st.FileIndexLow), nil
 }
-
-func upgradeFreeBytes(dir string) (uint64, error) {
-	p, err := windows.UTF16PtrFromString(dir)
-	if err != nil {
-		return 0, err
-	}
-	var free uint64
-	err = windows.GetDiskFreeSpaceEx(p, &free, nil, nil)
-	return free, err
-}

@@ -2,9 +2,8 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"database/sql"
-	"errors"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,33 +13,6 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
-
-func detachedImportFixture(t *testing.T, f releasedUsageFixture) (*usageUpgrade, upgradeCapture) {
-	t.Helper()
-	recoveryFixtureClose(t, f.db)
-	if err := requireBareRecoveryMain(f.path); err != nil {
-		t.Fatal(err)
-	}
-	u := newUsageUpgrade(f.path)
-	root := upgradeDirectory(f.path)
-	stage := filepath.Join(root, u.id)
-	for _, dir := range []string{root, stage} {
-		if err := createRecoveryDirectory(dir); err != nil {
-			t.Fatal(err)
-		}
-	}
-	snapshot := filepath.Join(stage, "snapshot.db")
-	recoveryFixtureWriteNew(t, snapshot, recoveryFixtureFile(t, f.path))
-	id, err := privateImportID(snapshot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	file, err := recoveryFingerprint(snapshot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return u, upgradeCapture{bindUpgradeSource(t, u), u.id, id, file}
-}
 
 func TestMigrationDashboardFromRequests(t *testing.T) {
 	for _, count := range []int{1, 4097} {
@@ -91,137 +63,27 @@ func TestMigrationDetachedImport(t *testing.T) {
 		recoveryFixtureExec(t, tx, "INSERT INTO route_activity_owners VALUES('fixture-owner',?)", now.UnixNano())
 		recoveryFixtureExec(t, tx, "UPDATE store_state SET next_sequence=2000")
 	})
-	u, capture := detachedImportFixture(t, f)
+	recoveryFixtureClose(t, f.db)
 	original := recoveryFixtureFile(t, f.path)
-	m, err := u.buildImport(t.Context(), capture, now, 1, true)
-	if err != nil {
-		t.Fatal(err)
+	resetModelRouterABIState(t)
+	p := selectUpgradeFixture(t, f.path)
+	if p.store == nil {
+		t.Fatal(p.upgrade.failure)
 	}
-	if m.ID != u.id || m.Sequence != 2000 || m.Revision != 17 || m.Unfinished != 1 || m.Retained != 1501 || m.Expired != 0 ||
-		!bytes.Equal(original, recoveryFixtureFile(t, f.path)) || !bytes.Equal(original, recoveryFixtureFile(t, m.snapshot())) {
-		t.Fatal("import totals or source changed")
+	db := p.store.db
+	if p.history.copied != 1501 || !bytes.Equal(original, recoveryFixtureFile(t, f.path)) {
+		t.Fatal("wrong count or changed source")
 	}
-	if err = matchesRecoveryFile(m.Destination, m.Sealed); err != nil || !m.Sealed.Present || absentRecoveryFile(upgradeDirectory(f.path)+".selected") != nil {
-		t.Fatal("invalid seal or premature publication", err)
-	}
-	store, err := openUsageStore(m.Destination, 30)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if err := store.Close(); err != nil {
-			t.Error(err)
-		}
-	}()
-	db := store.db
 	if recoveryFixtureInt(t, db, "SELECT count(*) FROM requests WHERE sequence=7 AND payload=?", f.record) != 1 ||
-		recoveryFixtureInt(t, db, "SELECT count(*) FROM route_activity") != 1 ||
-		recoveryFixtureInt(t, db, "SELECT count(*) FROM route_activity_events WHERE operation_id=?", recoveryFixtureOperationID(7)) != 2 ||
-		recoveryFixtureInt(t, db, "SELECT count(*) FROM route_activity_usage WHERE sequence=7") != 1 ||
+		recoveryFixtureInt(t, db, "SELECT count(*) FROM route_activity") != 0 ||
+		recoveryFixtureInt(t, db, "SELECT count(*) FROM route_activity_events WHERE operation_id=?", recoveryFixtureOperationID(7)) != 0 ||
+		recoveryFixtureInt(t, db, "SELECT count(*) FROM route_activity_usage WHERE sequence=7") != 0 ||
 		recoveryFixtureInt(t, db, "SELECT count(*) FROM route_activity_owners") != 0 ||
 		recoveryFixtureInt(t, db, "SELECT count(*) FROM requests WHERE sequence=8") != 1 ||
 		recoveryFixtureInt(t, db, "SELECT count(*) FROM store_state WHERE next_sequence=2000 AND prices_json IS ? AND preferences_json IS ?", []byte(releasedUsageFixturePrices), releasedUsageFixturePrefs) != 1 {
 		t.Fatal("independent retained history mismatch")
 	}
 	recoveryFixtureIntegrity(t, db)
-	recoveryFixtureExec(t, db, "UPDATE route_activity SET route='wrong'")
-	if err = m.verify(t.Context(), legacyBoundaryTestOp(), m.Checked); err == nil {
-		t.Fatal("accepted altered activity with matching counts")
-	}
-}
-
-func TestMigrationInclusiveMinuteAndExpiryRecheck(t *testing.T) {
-	now := time.Now().UTC().Truncate(time.Minute).Add(15 * time.Second)
-	cutoff := usageRetentionCutoff(now)
-	f := seedReleasedUsageFixtureAt(t, "v0.7.1", cutoff)
-	recoveryFixtureTx(t, f.db, func(tx *sql.Tx) {
-		for _, r := range []storedUsageRecord{boundaryMatchingRequest(t, f, 8, cutoff.Add(time.Second)), boundaryMatchingRequest(t, f, 27, cutoff.Add(-time.Nanosecond))} {
-			recoveryFixturePut(t, tx, r)
-			recoveryFixtureOperation(t, tx, r)
-		}
-	})
-	u, capture := detachedImportFixture(t, f)
-	m := &usageImport{ID: u.id, CaptureID: u.id, Source: f.path, Reference: now, Destination: f.path + ".test.db"}
-	m.Snapshot, m.SourceID, m.SnapshotID = capture.File, capture.Source.Identity, capture.Identity
-	db, err := openSQLiteDatabase(m.Destination, "WAL")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	if m.DestinationID, err = privateImportID(m.Destination); err != nil {
-		t.Fatal(err)
-	}
-	op := legacyBoundaryTestOp()
-	if err = m.copy(t.Context(), db, op); err != nil {
-		t.Fatal(err)
-	}
-	if err = m.verify(t.Context(), op, now); err != nil {
-		t.Fatal(err)
-	}
-	if m.Retained != 2 || m.Expired != 1 || recoveryFixtureInt(t, db, "SELECT count(*) FROM requests WHERE sequence IN (7,8)") != 2 {
-		t.Fatal("incorrect inclusive partial minute")
-	}
-	recoveryFixtureClose(t, db)
-	if err = m.recheck(t.Context(), op, now.Add(time.Nanosecond)); err != nil {
-		t.Fatal(err)
-	}
-	if m.Retained != 1 || m.Expired != 2 || m.Sequence != 27 || m.Tables["route_activity_usage"].Count != 1 {
-		t.Fatal("recheck lost watermark or failed to expire boundary")
-	}
-	check, err := openExistingUsagePool(m.Destination)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer recoveryFixtureClose(t, check)
-	if recoveryFixtureInt(t, check, "SELECT sequence FROM requests") != 8 {
-		t.Fatal("wrong surviving request")
-	}
-}
-
-func TestMigrationRejectsUnsafeImport(t *testing.T) {
-	for _, kind := range []string{"settings", "prices", "sequence", "truncated", "collision", "cancel", "source"} {
-		t.Run(kind, func(t *testing.T) {
-			f := seedReleasedUsageFixture(t, "v0.7.1")
-			switch kind {
-			case "settings":
-				recoveryFixtureExec(t, f.db, "UPDATE store_state SET preferences_json='bad'")
-			case "sequence":
-				recoveryFixtureExec(t, f.db, "UPDATE store_state SET next_sequence=6")
-			case "prices":
-				recoveryFixtureExec(t, f.db, "UPDATE store_state SET prices_json='bad'")
-			}
-			u, capture := detachedImportFixture(t, f)
-			snapshot := filepath.Join(upgradeDirectory(f.path), capture.Attempt, "snapshot.db")
-			now := time.Now().UTC()
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			collision := f.path + "." + now.Format("20060102") + "." + u.id + ".db-wal"
-			switch kind {
-			case "truncated":
-				if err := os.Truncate(snapshot, 512); err != nil {
-					t.Fatal(err)
-				}
-			case "collision":
-				recoveryFixtureWriteNew(t, collision, []byte("reserved"))
-			case "cancel":
-				cancel()
-			case "source":
-				if err := os.Rename(f.path, f.path+".preserved"); err != nil {
-					t.Fatal(err)
-				}
-				recoveryFixtureWriteNew(t, f.path, recoveryFixtureFile(t, snapshot))
-			}
-			if result, err := u.buildImport(ctx, capture, now, 1, true); err == nil || result != nil || kind == "cancel" && !errors.Is(err, context.Canceled) {
-				t.Fatal("unsafe import admitted", err)
-			}
-			if absentRecoveryFile(upgradeDirectory(f.path)+".selected") != nil {
-				t.Fatal("verified interrupted destination")
-			}
-			if kind == "collision" && string(recoveryFixtureFile(t, collision)) != "reserved" {
-				t.Fatal("collision changed")
-			}
-		})
-	}
 }
 
 func TestMigrationRecoversReadableHistory(t *testing.T) {
@@ -258,75 +120,234 @@ func TestMigrationRecoversReadableHistory(t *testing.T) {
 					recoveryFixtureExec(t, tx, "UPDATE route_activity_events SET payload='bad' WHERE ordinal=1 AND operation_id=?", recoveryFixtureOperationID(7))
 				})
 			}
-			u, capture := detachedImportFixture(t, f)
+			recoveryFixtureClose(t, f.db)
 			original := recoveryFixtureFile(t, f.path)
-			m, err := u.buildImport(t.Context(), capture, time.Now().UTC(), 1, true)
-			if err != nil {
-				t.Fatal(err)
+			resetModelRouterABIState(t)
+			plugin := selectUpgradeFixture(t, f.path)
+			if plugin.store == nil {
+				t.Fatal(plugin.upgrade.failure)
 			}
-			if !bytes.Equal(original, recoveryFixtureFile(t, f.path)) || !bytes.Equal(original, recoveryFixtureFile(t, m.snapshot())) {
-				t.Fatal("source changed")
+			store := plugin.store
+			if !bytes.Equal(original, recoveryFixtureFile(t, f.path)) {
+				t.Fatal("changed source")
 			}
-			store, err := openUsageStore(m.Destination, 30)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer store.Close()
-			plugin := &modelRouterPlugin{store: store, generation: m}
 			for _, endpoint := range []string{"/dashboard", "/overview"} {
 				resp := handleModelRouterManagement(plugin, pluginapi.ManagementRequest{Method: "GET", Path: modelRouterUsageBasePath + endpoint})
-				if resp.StatusCode != 200 || bytes.Contains(resp.Body, []byte("History import skipped")) != (len(m.Skipped) > 0) ||
-					kind == "rows" && !bytes.Contains(resp.Body, []byte("4 malformed records and 5 dependent records")) {
+				if resp.StatusCode != 200 || bytes.Contains(resp.Body, []byte("History import skipped")) != (plugin.history.skipped > 0) ||
+					kind == "rows" && !bytes.Contains(resp.Body, []byte("2 malformed requests")) {
 					t.Fatal("incorrect migration warning", endpoint, resp.StatusCode)
 				}
 			}
 			db := store.db
 			recoveryFixtureIntegrity(t, db)
-			if m.Retained != want || recoveryFixtureInt(t, db, "SELECT count(*) FROM requests WHERE sequence IN (7,9)") != want ||
+			if plugin.history.copied != want || recoveryFixtureInt(t, db, "SELECT count(*) FROM requests WHERE sequence IN (7,9)") != want ||
 				recoveryFixtureInt(t, db, "SELECT count(*) FROM store_state WHERE next_sequence=27 AND prices_json IS ? AND preferences_json IS ?", []byte(releasedUsageFixturePrices), releasedUsageFixturePrefs) != 1 {
 				t.Fatal("wrong survivors, settings or derived totals")
 			}
-			if kind == "clock" && recoveryFixtureInt(t, db, "SELECT count(*) FROM route_activity WHERE finish_ns < start_ns") != 1 {
-				t.Fatal("dropped activity during wall clock rollback")
-			}
-			if kind == "alias" && m.Skipped["requests"] != 1 {
-				t.Fatal("conflicting request field accepted")
-			}
-			if kind == "orphan" && recoveryFixtureInt(t, db, "SELECT count(*) FROM route_activity_usage") != 0 {
-				t.Fatal("orphan copied")
-			}
-			if kind == "orphan" && m.Skipped["orphan_route_activity_usage"] != 1 {
-				t.Fatal(m.Skipped)
-			}
-			if kind == "rows" {
-				if m.Skipped["requests"] != 2 || m.Skipped["route_activity"] != 1 || m.Skipped["route_activity_events"] != 1 || m.Skipped["orphan_route_activity_events"] != 2 || m.Skipped["orphan_route_activity_usage"] != 3 {
-					t.Fatal(m.Skipped)
-				}
-				if recoveryFixtureInt(t, db, "SELECT count(*) FROM route_activity_usage") != 1 || recoveryFixtureInt(t, db, "SELECT count(*) FROM route_activity_events") != 5 {
-					t.Fatal("wrong dependent rows")
-				}
-				if err := store.Record(recoveryFixtureRecord(0, time.Now())); err != nil {
-					t.Fatal(err)
-				}
-				if recoveryFixtureInt(t, db, "SELECT max(sequence) FROM requests") != 28 {
-					t.Fatal("reused skipped sequence")
-				}
+
+			if recoveryFixtureInt(t, db, "SELECT count(*) FROM route_activity") != 0 {
+				t.Fatal("imported historical routing activity")
 			}
 		})
 	}
 }
 
-func TestMigrationWriteFailureIsFatal(t *testing.T) {
+func TestLegacySettingsBeforeHistory(t *testing.T) {
 	f := seedReleasedUsageFixture(t, "v0.7.1")
-	u, _ := detachedImportFixture(t, f)
-	m := usageImport{ID: u.id, CaptureID: u.id, Source: f.path, Reference: time.Now().UTC()}
-	db, err := openSQLiteDatabase(filepath.Join(t.TempDir(), "blocked.db"), "WAL")
+	recoveryFixtureClose(t, f.db)
+	err := readLegacyFile(t.Context(), f.path, true, func(q usageQuery) error {
+		s, err := q.schema()
+		if err != nil {
+			return err
+		}
+		state, err := q.settings(s)
+		if err != nil {
+			return err
+		}
+		if state.Sequence != 27 || !s["released_state_before_policy"] {
+			t.Fatal("invalid legacy state")
+		}
+		return nil
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-	recoveryFixtureExec(t, db, "CREATE TRIGGER refuse BEFORE INSERT ON requests BEGIN SELECT RAISE(ABORT,'write refused'); END")
-	if err = m.copy(t.Context(), db, legacyBoundaryTestOp()); err == nil || !strings.Contains(err.Error(), "write refused") || len(m.Skipped) != 0 {
-		t.Fatal("write failure classified as invalid history", err)
+}
+
+func TestMigrationLiveWritesBeforeHistoryAndReplay(t *testing.T) {
+	resetModelRouterABIState(t)
+	f := seedReleasedUsageFixture(t, "v0.7.1")
+	recoveryFixtureTx(t, f.db, func(tx *sql.Tx) {
+		for seq := 8; seq <= 160; seq++ {
+			recoveryFixturePut(t, tx, recoveryFixtureRecord(seq, f.stamp))
+		}
+		recoveryFixtureExec(t, tx, "UPDATE store_state SET next_sequence=200")
+	})
+	recoveryFixtureClose(t, f.db)
+	paused := registerUpgradeFixture(t, f.path)
+	u := paused.upgrade
+	ctx := t.Context()
+	err := u.withLegacy(ctx, f.path, func(q usageQuery, id string) error {
+		schema, e := q.schema()
+		if e != nil {
+			return e
+		}
+		state, e := q.settings(schema)
+		if e != nil {
+			return e
+		}
+		m := &usageImport{ID: u.id, Source: f.path, SourceID: id, Sequence: state.Sequence, Status: "pending", Destination: filepath.Join(upgradeDirectory(f.path), "usage.db")}
+		if e = u.publish(ctx, m, state); e != nil {
+			return e
+		}
+		store, e := openUsageStore(m.Destination)
+		if e != nil {
+			return e
+		}
+		if e = u.activate(ctx, m, store); e != nil {
+			return e
+		}
+		p := modelRouterABIState.plugin
+		p.HandleUsage(ctx, pluginapi.UsageRecord{Provider: "fixture", Model: "live", RequestedAt: time.Now().UTC(), Generate: true})
+		activity, e := store.beginActivity("new", "new", false, time.Now())
+		if e != nil {
+			return e
+		}
+		if e = activity.finish("ok", time.Now()); e != nil {
+			return e
+		}
+		prefs := defaultDashboardPreferences()
+		prefs.RequestPageSize = 33
+		if r := handleModelRouterManagement(p, pluginapi.ManagementRequest{Method: "PUT", Path: modelRouterUsageBasePath + "/preferences", Body: recoveryFixtureJSON(t, prefs)}); r.StatusCode != 200 {
+			t.Fatal("edit blocked", r.StatusCode)
+		}
+		if r := handleModelRouterManagement(p, pluginapi.ManagementRequest{Method: "POST", Path: modelRouterUsageBasePath + "/reset", Body: []byte(`{"confirm":"reset"}`)}); r.StatusCode != 423 {
+			t.Fatal("reset admitted")
+		}
+		if recoveryFixtureInt(t, store.db, "SELECT min(sequence) FROM requests") != 201 {
+			t.Fatal("live insert used reserved sequence")
+		}
+		recoveryFixtureExec(t, store.db, "CREATE TRIGGER refuse BEFORE INSERT ON requests WHEN NEW.sequence=140 BEGIN SELECT RAISE(ABORT,'write refused'); END")
+		result := *m
+		e = u.importRequests(ctx, store, q, &result)
+		if e == nil || !strings.Contains(e.Error(), "write refused") || result.Status != "pending" || u.copied != 128 {
+			t.Fatal("target error lost or misclassified", e, u.copied)
+		}
+		recoveryFixtureExec(t, store.db, "DROP TRIGGER refuse")
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resetModelRouterABIState(t)
+	if err := os.Rename(f.path, f.path+".original"); err != nil {
+		t.Fatal(err)
+	}
+	recoveryFixtureWriteNew(t, f.path, recoveryFixtureFile(t, f.path+".original"))
+	p := selectUpgradeFixture(t, f.path)
+	if p.store == nil || !p.storageStatus().Pending || p.storageStatus().Locked || p.history.phase != "failed" || recoveryFixtureInt(t, p.store.db, "SELECT count(*) FROM requests") != 129 {
+		t.Fatal("replayed a replaced source or blocked live storage")
+	}
+	resetModelRouterABIState(t)
+	if err := os.Rename(f.path, f.path+".copy"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(f.path+".original", f.path); err != nil {
+		t.Fatal(err)
+	}
+	p = selectUpgradeFixture(t, f.path)
+	if p.store == nil || p.history.phase != "complete" {
+		t.Fatal("did not finish on reload")
+	}
+	db := p.store.db
+	prefs, err := p.store.QueryPreferences()
+	if err != nil || prefs.RequestPageSize != 33 || recoveryFixtureInt(t, db, "SELECT count(*) FROM requests") != 155 || recoveryFixtureInt(t, db, "SELECT next_sequence FROM store_state") != 201 || recoveryFixtureInt(t, db, "SELECT count(*) FROM route_activity") != 1 {
+		t.Fatal("lost settings, live data or duplicate history", err)
+	}
+	if err = p.store.ResetUsage(); err != nil {
+		t.Fatal(err)
+	}
+	resetModelRouterABIState(t)
+	p = selectUpgradeFixture(t, f.path)
+	if recoveryFixtureInt(t, p.store.db, "SELECT count(*) FROM requests") != 0 {
+		t.Fatal("reset replayed")
+	}
+}
+
+func TestMigrationDamagedHistoryKeepsCommittedRequests(t *testing.T) {
+	resetModelRouterABIState(t)
+	f := seedReleasedUsageFixture(t, "v0.7.1")
+	recoveryFixtureTx(t, f.db, func(tx *sql.Tx) {
+		for seq := 8; seq <= 600; seq++ {
+			recoveryFixturePut(t, tx, recoveryFixtureRecord(seq, f.stamp))
+		}
+		recoveryFixtureExec(t, tx, "UPDATE store_state SET next_sequence=600")
+	})
+	size := recoveryFixtureInt(t, f.db, "PRAGMA page_size")
+	page := recoveryFixtureInt(t, f.db, "SELECT rootpage FROM sqlite_schema WHERE name='requests'")
+	recoveryFixtureClose(t, f.db)
+	// Follow the rightmost table b-tree pointer to damage only the last request leaf.
+	data := recoveryFixtureFile(t, f.path)
+	for data[(page-1)*size] == 5 {
+		page = int64(binary.BigEndian.Uint32(data[(page-1)*size+8:]))
+	}
+	if data[(page-1)*size] != 13 {
+		t.Fatal("expected request leaf")
+	}
+	data[(page-1)*size] = 0
+	if err := os.WriteFile(f.path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	p := selectUpgradeFixture(t, f.path)
+	if p.history == nil || p.history.phase != "partial" || p.history.copied < 128 || p.history.copied >= 594 {
+		t.Fatal("damaged history should keep committed batches")
+	}
+	p.HandleUsage(t.Context(), pluginapi.UsageRecord{Provider: "fixture", Model: "live", RequestedAt: time.Now().UTC(), Generate: true})
+	if recoveryFixtureInt(t, p.store.db, "SELECT max(sequence) FROM requests") != 601 {
+		t.Fatal("tracking stopped")
+	}
+	resetModelRouterABIState(t)
+	if err := os.Rename(f.path, f.path+".offline"); err != nil {
+		t.Fatal(err)
+	}
+	p = selectUpgradeFixture(t, f.path)
+	if p.history == nil || p.history.phase != "partial" || p.history.copied != 0 {
+		t.Fatal("partial outcome lost on reload")
+	}
+	if r := handleModelRouterManagement(p, pluginapi.ManagementRequest{Method: "POST", Path: modelRouterUsageBasePath + "/reset", Body: []byte(`{"confirm":"reset"}`)}); r.StatusCode != 200 {
+		t.Fatal("reset blocked", r.StatusCode)
+	}
+}
+
+func TestMigrationDamagedActiveStoreKeepsRouting(t *testing.T) {
+	resetModelRouterABIState(t)
+	source := closedLegacyFixture(t)
+	active := selectUpgradeFixture(t, source)
+	path := active.store.path
+	active.store.db.SetMaxIdleConns(0)
+	if active.store.db.Stats().OpenConnections != 0 {
+		t.Fatal("expected an idle fixture")
+	}
+	data := recoveryFixtureFile(t, path)
+	data[0] = 0
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := active.store.Overview(usageFilter{}, "day"); err == nil || !active.storageStatus().Locked {
+		t.Fatal("live damage went undetected", err)
+	}
+	if err := active.store.ResetUsage(); err == nil {
+		t.Fatal("allowed reset of a damaged store")
+	}
+	resetModelRouterABIState(t)
+	p := selectUpgradeFixture(t, source)
+	status := p.storageStatus()
+	route, err := p.RouteModel(t.Context(), pluginapi.ModelRouteRequest{RequestedModel: "available"})
+	if err != nil || !route.Handled || p.store != nil || !status.Locked || status.Message != usageCorruptionWarning {
+		t.Fatalf("damaged destination: route=%v status=%+v err=%v", route.Handled, status, err)
+	}
+	p.HandleUsage(t.Context(), pluginapi.UsageRecord{Provider: "fixture", Model: "ignored", RequestedAt: time.Now().UTC(), Generate: true})
+	if !bytes.Equal(data, recoveryFixtureFile(t, path)) {
+		t.Fatal("rewrote damaged store")
 	}
 }

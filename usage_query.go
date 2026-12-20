@@ -122,7 +122,7 @@ func (store *usageStore) queryUsageAt(filter usageFilter, granularity string, gr
 	if granularity != "" && nativeDiagnosticsAvailable() {
 		diagnostics = &usageAccountingDiagnostics{operation: diagnosticOperationID(), started: time.Now(), filter: filter, groups: make(map[accountingDiagnosticKey]accountingDiagnosticTotals)}
 	}
-	err = store.readSnapshotScoped(func(connection *sql.Conn, _ int) error {
+	err = store.readSnapshotScoped(func(connection *sql.Conn) error {
 		book, err := priceBookFromSQLite(connection)
 		if err != nil {
 			return err
@@ -137,10 +137,9 @@ func (store *usageStore) queryUsageAt(filter usageFilter, granularity string, gr
 		if groups != nil {
 			grouped = &usageGroupsAccumulator{dimension: groups.Dimension, groups: make(map[usageGroupKey]*groupAccumulator)}
 		}
-		indexed := requests != nil && requests.Sort == "time" && !filter.hasDimensions()
 		withCosts := overview != nil || grouped != nil || requests != nil && requests.Sort == "cost"
 		var selection *usageRequestSelection
-		if requests != nil && !indexed {
+		if requests != nil {
 			selection = newUsageRequestSelection(*requests, withCosts)
 			if requests.Offset > 0 {
 				total, err := countUsageRecords(connection, bounds)
@@ -152,28 +151,26 @@ func (store *usageStore) queryUsageAt(filter usageFilter, granularity string, gr
 				}
 			}
 		}
-		if overview != nil || grouped != nil || selection != nil {
-			err := scanUsageRecords(connection, bounds, filter, func(record storedUsageRecord) {
-				var cost estimatedCost
-				if withCosts {
-					cost = estimateUsageCost(record, resolver)
-				}
-				if diagnostics != nil {
-					diagnostics.add(record, cost)
-				}
-				if overview != nil {
-					overview.add(record, cost)
-				}
-				if grouped != nil {
-					grouped.add(record, cost)
-				}
-				if selection != nil {
-					selection.add(record, cost)
-				}
-			})
-			if err != nil {
-				return err
+		skipped, err := scanUsageRecords(connection, bounds, filter, func(record storedUsageRecord) {
+			var cost estimatedCost
+			if withCosts {
+				cost = estimateUsageCost(record, resolver)
 			}
+			if diagnostics != nil {
+				diagnostics.add(record, cost)
+			}
+			if overview != nil {
+				overview.add(record, cost)
+			}
+			if grouped != nil {
+				grouped.add(record, cost)
+			}
+			if selection != nil {
+				selection.add(record, cost)
+			}
+		})
+		if err != nil {
+			return err
 		}
 		if overview != nil {
 			result.Overview = overview.finish()
@@ -181,18 +178,13 @@ func (store *usageStore) queryUsageAt(filter usageFilter, granularity string, gr
 		if grouped != nil {
 			result.Groups = grouped.finish(*groups, now)
 		}
-		if indexed {
-			total, err := countUsageRecords(connection, bounds)
-			if err != nil {
-				return err
-			}
-			items, err := indexedUsageRequestPage(connection, bounds, *requests, resolver)
-			if err != nil {
-				return err
-			}
-			result.Requests = usageRequestPage{SchemaVersion: usageSchemaVersion, GeneratedAt: now, PriceBookRevision: book.Revision, Total: total, Offset: requests.Offset, Limit: requests.Limit, Items: items}
-		} else if selection != nil {
+		if selection != nil {
 			result.Requests = selection.finish(resolver, book.Revision, now)
+		}
+		if skipped > 0 {
+			warning := fmt.Sprintf("Skipped %d malformed usage records.", skipped)
+			result.Overview.StorageError = strings.TrimSpace(result.Overview.StorageError + " " + warning)
+			result.Groups.StorageError, result.Requests.StorageError = warning, warning
 		}
 		return nil
 	}, true)
@@ -214,33 +206,6 @@ func countUsageRecords(connection *sql.Conn, bounds usageReadBounds) (int, error
 	var count int
 	err := connection.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM requests`+where, args...).Scan(&count)
 	return count, err
-}
-
-func indexedUsageRequestPage(connection *sql.Conn, bounds usageReadBounds, options usagePageOptions, resolver modelPriceResolver) ([]usageRequestDetail, error) {
-	where, args := usageTimeWhere(bounds)
-	order := " DESC"
-	if options.Order == "asc" {
-		order = " ASC"
-	}
-	rows, err := connection.QueryContext(context.Background(), `SELECT payload FROM requests`+where+` ORDER BY requested_at_ns`+order+`, sequence`+order+` LIMIT ? OFFSET ?`, append(args, options.Limit, options.Offset)...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := make([]usageRequestDetail, 0)
-	var value sql.RawBytes
-	for rows.Next() {
-		if err := rows.Scan(&value); err != nil {
-			return nil, err
-		}
-		var record storedUsageRecord
-		if err := json.Unmarshal(value, &record); err != nil {
-			return nil, invalidRetentionData("decode stored usage record")
-		}
-		record.recoverProviderModel()
-		items = append(items, requestDetail(record, resolver))
-	}
-	return items, rows.Err()
 }
 
 type usageOverviewAccumulator struct {

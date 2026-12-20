@@ -8,7 +8,7 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"sync"
+
 	"time"
 
 	"github.com/mattn/go-sqlite3"
@@ -67,49 +67,9 @@ func hasSQLiteCorruptionEvidence(err error) bool {
 	if cause := errors.Unwrap(err); cause != nil {
 		return hasSQLiteCorruptionEvidence(cause)
 	}
-	return isSQLiteCorruption(err)
+	return isSQLiteCorruption(err) || sqliteNotDatabase(err)
 }
 
-type recoverOp struct {
-	id, generation             string
-	start                      time.Time
-	mu                         sync.Mutex
-	phase, durablePhase, table string
-	progress                   time.Time
-	attempt                    int
-	batches                    uint64
-}
-
-func (op *recoverOp) set(phase, table string) {
-	op.mu.Lock()
-	op.phase = phase
-	op.table = table
-	op.progress = time.Now()
-	op.mu.Unlock()
-}
-func (op *recoverOp) durable(phase string) {
-	op.mu.Lock()
-	op.phase, op.durablePhase, op.table, op.progress = phase, phase, "", time.Now()
-	op.mu.Unlock()
-}
-func (op *recoverOp) batchDone() {
-	op.mu.Lock()
-	op.progress = time.Now()
-	op.batches++
-	op.mu.Unlock()
-}
-func (op *recoverOp) log(level, event, outcome string, extra map[string]any) {
-	op.mu.Lock()
-	f := map[string]any{"operation_id": op.id, "store_generation": op.generation, "phase": op.phase, "durable_phase": op.durablePhase, "attempt": op.attempt, "elapsed_ms": time.Since(op.start).Milliseconds(), "outcome": outcome, "policy_version": recoveryPolicyVersion, "completed_batches": op.batches}
-	if op.table != "" {
-		f["table"] = op.table
-	}
-	op.mu.Unlock()
-	for k, v := range extra {
-		f[k] = v
-	}
-	logModelRouterEvent("", level, "model_router."+event, f)
-}
 func recoveryCause(err error) map[string]any {
 	f := diagnosticErrorFields(err)
 	if _, ok := f["cause"]; !ok {
@@ -151,46 +111,25 @@ func recoveryCause(err error) map[string]any {
 	}
 	return f
 }
-func (op *recoverOp) watch() func() { return op.watchEvent("storage.recovery") }
-
-func (op *recoverOp) watchEvent(event string) func() {
-	stop := make(chan struct{})
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		t := time.NewTicker(30 * time.Second)
-		defer t.Stop()
-		for {
-			select {
-			case <-stop:
-				return
-			case <-t.C:
-				op.mu.Lock()
-				stalled := time.Since(op.progress) >= 30*time.Second
-				op.mu.Unlock()
-				if stalled {
-					op.log("warn", event, "stalled", map[string]any{"next_action": "check_storage_capacity_and_io"})
-				}
-			}
-		}
-	}()
-	return func() { close(stop); <-done }
-}
 
 var errLegacyImport = errors.New("legacy SQLite import required")
 var errRecoveryOfflineRequired = errors.New("usage database cannot be safely opened")
 
 func openVerifiedUsage(path, operation string) (db *sql.DB, resultErr error) {
-	op := &recoverOp{id: operation, generation: operation, start: time.Now(), attempt: 1}
-	op.durable("none")
-	op.set("inspect", "")
-	stop := op.watch()
-	defer stop()
-	op.log("info", "storage.open", "started", nil)
+	start := time.Now()
+	logOpen := func(level, outcome string, fields map[string]any) {
+		fields["operation_id"], fields["store_generation"] = operation, operation
+		fields["phase"], fields["durable_phase"], fields["attempt"] = "inspect", "none", 1
+		fields["elapsed_ms"], fields["outcome"], fields["policy_version"] = time.Since(start).Milliseconds(), outcome, recoveryPolicyVersion
+		logModelRouterEvent("", level, "model_router.storage.open", fields)
+	}
+	logOpen("info", "started", map[string]any{})
+	timer := time.AfterFunc(30*time.Second, func() { logOpen("warn", "stalled", map[string]any{"next_action": "check_storage_capacity_and_io"}) })
+	defer timer.Stop()
 	defer func() {
 		if resultErr != nil && !needsLegacyImport(resultErr) {
-			op.log("error", "storage.open", "blocked", recoveryCause(resultErr))
-			resultErr = &reportedStorageOpen{id: op.id, err: resultErr}
+			logOpen("error", "blocked", recoveryCause(resultErr))
+			resultErr = &reportedStorageOpen{id: operation, err: resultErr}
 		}
 	}()
 	if _, err := usageFileIdentity(path); err != nil {
@@ -223,11 +162,11 @@ func openVerifiedUsage(path, operation string) (db *sql.DB, resultErr error) {
 			return err
 		}
 		pending = state.Policy < recoveryPolicyVersion
-		bad, err := checkSQLite(context.Background(), tx, "PRAGMA quick_check")
-		if err != nil {
+		var result string
+		if err := tx.QueryRow("PRAGMA quick_check(1)").Scan(&result); err != nil {
 			return err
 		}
-		if bad {
+		if result != "ok" {
 			return errors.Join(errInvalidSQLiteHistory, errRecoveryOfflineRequired)
 		}
 		return nil
@@ -255,7 +194,7 @@ func openVerifiedUsage(path, operation string) (db *sql.DB, resultErr error) {
 			return nil, errors.Join(err, closeRecoveryDB(db))
 		}
 	}
-	op.log("info", "storage.open", "ready", map[string]any{"source_integrity": "ok", "current_policy": !pending, "next_action": "none"})
+	logOpen("info", "ready", map[string]any{"source_integrity": "ok", "current_policy": !pending, "next_action": "none"})
 	return db, nil
 }
 
@@ -342,56 +281,6 @@ func withRecoverySnapshotDSN(dsn string, fn func(*sql.Tx) error) (ret error) {
 
 // PRAGMA results can span multiple rows and may end with an error. A
 // corruption result in one check must not hide an operational error in the other.
-func recoveryChecksContext(ctx context.Context, tx *sql.Tx) (bool, error) {
-	return checkSQLite(ctx, tx, "PRAGMA integrity_check", "PRAGMA foreign_key_check")
-}
-func checkSQLite(ctx context.Context, tx *sql.Tx, checks ...string) (bool, error) {
-	bad := false
-	for _, q := range checks {
-		rows, err := tx.QueryContext(ctx, q)
-		if err != nil {
-			if isSQLiteCorruption(err) {
-				bad = true
-				continue
-			}
-			return false, err
-		}
-		count := 0
-		for rows.Next() {
-			count++
-			if q != "PRAGMA foreign_key_check" {
-				var msg string
-				if err = rows.Scan(&msg); err != nil {
-					break
-				}
-				if !strings.EqualFold(msg, "ok") {
-					bad = true
-				}
-			} else {
-				bad = true
-				var t, p string
-				var row any
-				var n int
-				if err = rows.Scan(&t, &row, &p, &n); err != nil {
-					break
-				}
-			}
-		}
-		if count == 0 && q != "PRAGMA foreign_key_check" {
-			bad = true
-		}
-		err = errors.Join(err, rows.Err(), rows.Close())
-		if err != nil {
-			if isSQLiteCorruption(err) {
-				bad = true
-				continue
-			}
-			return false, err
-		}
-	}
-	return bad, nil
-}
-
 func invalidRecoveryState(part string) error {
 	return fmt.Errorf("%w: %s", errCriticalSQLiteState, part)
 }

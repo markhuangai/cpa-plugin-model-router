@@ -311,7 +311,10 @@ async function loadConfiguration(){
     updateModelStatus();
     renderRoutes();
     workspaceEl.hidden=false;
-    if(migrationAlert.textContent)lockForMigration(migrationAlert.textContent);
+    if(migrationAlert.textContent){
+      workspaceEl.inert=true;
+      await checkMigration();
+    }
     captureConfigurationBaseline();
     hideFallbackKeyInput();
     setAuthNote(context.mode==='bridge'?'Connected with the CPAMP Manager session.':'Connected with the CPAMC session.');

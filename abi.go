@@ -223,8 +223,9 @@ func ModelRouterPluginShutdown() {
 	modelRouterABIState.Unlock()
 	started := time.Now()
 	operation := diagnosticOperationID()
-	if plugin != nil && plugin.gap != nil {
-		operation = plugin.gap.id
+	if plugin != nil && plugin.history != nil {
+		operation = plugin.history.id
+		plugin.history.stop()
 	}
 	if plugin != nil && plugin.upgrade != nil {
 		operation = plugin.upgrade.id
@@ -259,19 +260,6 @@ wait:
 			logModelRouterEvent("", "warn", "model_router.shutdown.stalled", map[string]any{"operation_id": operation, "remaining_calls": remaining, "streams": active, "elapsed_ms": time.Since(started).Milliseconds()})
 		}
 	}
-	if plugin != nil && plugin.gap != nil {
-		fields := plugin.gap.counts()
-		fields["operation_id"], fields["store_generation"] = plugin.gap.id, plugin.gap.id
-		if plugin.generation != nil {
-			fields["store_generation"] = plugin.generation.ID
-		}
-		fields["phase"], fields["outcome"] = "tracking_gap", "shutdown"
-		fields["tracking"], fields["editable"] = false, false
-		if !plugin.trackingSince.IsZero() {
-			fields["resumed_at"] = plugin.trackingSince
-		}
-		logModelRouterEvent("", "info", "model_router.storage.migration", fields)
-	}
 	closed := true
 	if plugin != nil && plugin.store != nil {
 		if err := plugin.store.Close(); err != nil {
@@ -304,7 +292,10 @@ func handleModelRouterABIMethod(ctx context.Context, method string, request []by
 		}
 		path := strings.TrimRight(strings.TrimSpace(rpcRequest.Path), "/")
 		if path == modelRouterDashboardPath {
-			return okEnvelope(handleModelRouterManagement(nil, rpcRequest.ManagementRequest))
+			modelRouterABIState.Lock()
+			plugin := modelRouterABIState.plugin
+			modelRouterABIState.Unlock()
+			return okEnvelope(handleModelRouterManagement(plugin, rpcRequest.ManagementRequest))
 		}
 	}
 	plugin, metadata, done, err := beginModelRouterCall()

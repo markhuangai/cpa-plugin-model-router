@@ -165,7 +165,7 @@ func TestLegacyMarkerBoundsAndRejectsNonRegularEntries(t *testing.T) {
 					t.Skipf("symlinks unavailable: %v", err)
 				}
 			}
-			store, err := openUsageStore(path, 30)
+			store, err := openUsageStore(path)
 			if store != nil {
 				_ = store.Close()
 				t.Fatal("store accepted an unowned v1 marker")

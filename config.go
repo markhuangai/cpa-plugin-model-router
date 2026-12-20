@@ -18,7 +18,6 @@ const (
 	routeStrategyPriority   = "priority"
 	routeStrategyRoundRobin = "round-robin"
 	defaultCooldownSeconds  = 60
-	defaultRetentionDays    = 30
 	defaultTargetWeight     = 1
 	maxTargetWeight         = 1_000_000
 )
@@ -67,7 +66,6 @@ type modelRouteYAML struct {
 type routerConfig struct {
 	Enabled            bool
 	DataPath           string
-	RetentionDays      int
 	Routes             []modelRoute
 	FallbackOnStatus   []int
 	NoFallbackOnStatus []int
@@ -207,7 +205,6 @@ func decodeRouterConfig(raw []byte) (routerConfig, error) {
 	return routerConfig{
 		Enabled:            enabled,
 		DataPath:           absoluteDataPath,
-		RetentionDays:      defaultRetentionDays,
 		Routes:             routes,
 		FallbackOnStatus:   fallbackOnStatus,
 		NoFallbackOnStatus: noFallbackOnStatus,

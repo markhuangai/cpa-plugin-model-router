@@ -46,10 +46,11 @@ func TestSQLiteVerifiedRecoveryNeverInfersAccountingZeros(t *testing.T) {
 			recoveryFixtureExec(t, tx, "UPDATE requests SET payload=? WHERE sequence=?", raw, id)
 		}
 	})
-	u, capture := detachedImportFixture(t, f)
+	recoveryFixtureClose(t, f.db)
+	resetModelRouterABIState(t)
 	original := recoveryFixtureFile(t, path)
 	identity := recoveryFixtureStat(t, path)
-	s, err := openUsageStore(path, 365)
+	s, err := openUsageStore(path)
 	if s != nil {
 		_ = s.Close()
 		t.Fatal("ordinary read verification inferred accounting or a timestamp")
@@ -58,23 +59,20 @@ func TestSQLiteVerifiedRecoveryNeverInfersAccountingZeros(t *testing.T) {
 		!bytes.Equal(original, recoveryFixtureFile(t, path)) || len(recoveryFixtureArchives(t, path)) != 0 {
 		t.Fatalf("ordinary verification did not preserve the malformed history: %v", err)
 	}
-	m, err := u.buildImport(t.Context(), capture, time.Now().UTC(), 1, true)
-	if err != nil {
-		t.Fatal(err)
+	plugin := selectUpgradeFixture(t, f.path)
+	if plugin.store == nil {
+		t.Fatal(plugin.upgrade.failure)
 	}
-	s, err = openUsageStore(m.Destination, 30)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+
+	s = plugin.store
 	if recoveryFixtureInt(t, s.db, "SELECT count(*) FROM requests") != 2 ||
 		recoveryFixtureInt(t, s.db, "SELECT count(*) FROM requests WHERE sequence=1 AND payload=?", recoveryFixtureJSON(t, row(1))) != 1 ||
 		recoveryFixtureInt(t, s.db, "SELECT count(*) FROM requests WHERE sequence=7 AND payload=?", opaque) != 1 ||
 		recoveryFixtureInt(t, s.db, "SELECT next_sequence FROM store_state") != 31 {
 		t.Fatal("valid explicit zero, raw extension or sequence was changed, or invalid rows were counted as success")
 	}
-	if m.Skipped["requests"] != 5 {
-		t.Fatal("incorrect invalid accounting count", m.Skipped)
+	if plugin.history.skipped != 5 {
+		t.Fatal("incorrect invalid accounting count", plugin.history.skipped)
 	}
 	recoveryFixtureIntegrity(t, s.db)
 }

@@ -90,6 +90,7 @@ type activityUsage struct {
 }
 
 type activityDetail struct {
+	StorageError string `json:"storage_error,omitempty"`
 	activitySummary
 	Events []activityEvent `json:"events"`
 	Usage  []activityUsage `json:"usage"`
@@ -106,6 +107,9 @@ func (store *usageStore) beginActivity(id, route string, stream bool, started ti
 	defer func() { g.noteError(err) }()
 	if store.db == nil {
 		return nil, errors.New("usage database is closed")
+	}
+	if store.corrupt() {
+		return nil, errInvalidSQLiteHistory
 	}
 	owner := store.activityOwners[store.db]
 	newOwner := owner == nil
@@ -164,6 +168,9 @@ func (owner *activityOwner) heartbeat() {
 		case <-owner.stop:
 			return
 		case <-ticker.C:
+			if owner.storage.warning.Load() {
+				return
+			}
 			if _, err := owner.db.Exec(`UPDATE route_activity_owners SET heartbeat_ns = ? WHERE id = ?`, time.Now().UnixNano(), owner.id); err != nil {
 				owner.storage.noteError(err)
 				fields := diagnosticErrorFields(err)
@@ -182,6 +189,9 @@ func (activity *routeActivity) append(event activityEvent) error {
 		return nil
 	}
 	defer activity.store.admissions.RUnlock()
+	if activity.owner.storage.warning.Load() {
+		return errInvalidSQLiteHistory
+	}
 	activity.ordinal++
 	payload, err := json.Marshal(event)
 	if err != nil {
@@ -202,6 +212,9 @@ func (activity *routeActivity) finish(outcome string, now time.Time) error {
 	}
 	defer activity.store.admissions.RUnlock()
 	defer activity.release()
+	if activity.owner.storage.warning.Load() {
+		return errInvalidSQLiteHistory
+	}
 	_, err := activity.owner.db.Exec(`UPDATE route_activity SET finish_ns = ?, outcome = ? WHERE id = ?`, now.UnixNano(), outcome, activity.id)
 	activity.owner.storage.noteError(err)
 	return err
@@ -229,8 +242,11 @@ func (owner *activityOwner) releaseStorage() error {
 	// Its own storage reference stays held after reconfiguration or store.Close.
 	// Do not hold store.mu while waiting for a heartbeat or emitting callbacks.
 	<-owner.done
-	_, err := owner.db.Exec(`DELETE FROM route_activity_owners WHERE id = ?`, owner.id)
-	owner.storage.noteError(err)
+	var err error
+	if !owner.storage.warning.Load() {
+		_, err = owner.db.Exec(`DELETE FROM route_activity_owners WHERE id = ?`, owner.id)
+		owner.storage.noteError(err)
+	}
 	unregisterRetainedActivityOwner(owner)
 	return errors.Join(err, owner.storage.release())
 }
@@ -265,7 +281,7 @@ type activityPage struct {
 func (store *usageStore) listActivity(live bool, offset, limit int, now time.Time) (activityPage, error) {
 	page := activityPage{Items: make([]activitySummary, 0)}
 	ctx := context.Background()
-	err := store.readSnapshot(func(conn *sql.Conn, _ int) error {
+	err := store.readSnapshot(func(conn *sql.Conn) error {
 		lease, owners := now.Add(-activityLease).UnixNano(), retainedActivityOwnerJSON(store.db)
 		filter := ` WHERE NOT ` + liveActivityPredicate + ` AND a.start_ns >= ?`
 		args := []any{lease, owners, usageRetentionCutoff(now).UnixNano()}
@@ -296,7 +312,7 @@ func (store *usageStore) listActivity(live bool, offset, limit int, now time.Tim
 func (store *usageStore) activityDetail(id string, now time.Time) (activityDetail, error) {
 	detail := activityDetail{Events: make([]activityEvent, 0), Usage: make([]activityUsage, 0)}
 	ctx := context.Background()
-	err := store.readSnapshot(func(conn *sql.Conn, _ int) error {
+	err := store.readSnapshot(func(conn *sql.Conn) error {
 		var err error
 		lease, owners, cutoff := now.Add(-activityLease).UnixNano(), retainedActivityOwnerJSON(store.db), usageRetentionCutoff(now).UnixNano()
 		detail.activitySummary, err = scanActivitySummary(conn.QueryRowContext(ctx, activitySummaryQuery+
@@ -329,21 +345,22 @@ func (store *usageStore) activityDetail(id string, now time.Time) (activityDetai
 		if err := events.Err(); err != nil {
 			return err
 		}
-		rows, err := conn.QueryContext(ctx, `SELECT u.attempt, r.payload FROM route_activity_usage u
+		rows, err := conn.QueryContext(ctx, `SELECT u.attempt,r.sequence,r.requested_at_ns,r.payload FROM route_activity_usage u
 			JOIN requests r ON r.sequence = u.sequence WHERE u.operation_id = ? AND r.requested_at_ns >= ? ORDER BY u.attempt, u.sequence`, id, cutoff)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
-			var raw []byte
+			var seq, stamp, payload any
 			var row activityUsage
-			if err := rows.Scan(&row.Attempt, &raw); err != nil {
+			if err := rows.Scan(&row.Attempt, &seq, &stamp, &payload); err != nil {
 				return err
 			}
-			var record storedUsageRecord
-			if err := json.Unmarshal(raw, &record); err != nil {
-				return invalidRetentionData("decode stored linked usage record")
+			record, ok := decodeStoredUsage(seq, stamp, payload)
+			if !ok {
+				detail.StorageError = "Skipped malformed linked usage."
+				continue
 			}
 			row.Provider = diagnosticModelName(record.Provider, "")
 			row.ExecutorType = diagnosticModelName(record.ExecutorType, "")

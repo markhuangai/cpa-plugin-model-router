@@ -18,35 +18,13 @@ import (
 
 func newRetentionFixture(t *testing.T) (*usageStore, time.Time) {
 	t.Helper()
-	s, err := openUsageStore(filepath.Join(t.TempDir(), "synthetic.db"), 365)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := s.Close(); err != nil {
-			t.Error(err)
-		}
-	})
+	s := openTestUsageStore(t, filepath.Join(t.TempDir(), "synthetic.db"))
 	// Keep the synthetic clock ahead of the actual lifecycle-owned midnight.
 	return s, time.Now().UTC().Add(60 * 24 * time.Hour).Truncate(time.Hour).Add(32*time.Second + 123*time.Nanosecond)
-}
-func retentionInt(t *testing.T, db *sql.DB, q string, args ...any) int {
-	t.Helper()
-	var n int
-	if err := db.QueryRow(q, args...).Scan(&n); err != nil {
-		t.Fatal(err)
-	}
-	return n
 }
 func insertRetentionRecord(t *testing.T, s *usageStore, r storedUsageRecord, asOf time.Time) {
 	t.Helper()
 	if err := s.recordUsageAt(r, "", 0, nil, asOf); err != nil {
-		t.Fatal(err)
-	}
-}
-func execRetention(t *testing.T, db *sql.DB, q string, args ...any) {
-	t.Helper()
-	if _, err := db.Exec(q, args...); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -56,14 +34,14 @@ func retentionFixtureRoute(t *testing.T, db *sql.DB, id, owner string, at time.T
 	if finished {
 		end = at.Add(time.Nanosecond).UnixNano()
 	}
-	execRetention(t, db, `INSERT INTO route_activity(id,owner_id,start_ns,finish_ns,route,stream,outcome) VALUES(?,?,?,?,'test-route',0,'success')`, id, owner, at.UnixNano(), end)
+	recoveryFixtureExec(t, db, `INSERT INTO route_activity(id,owner_id,start_ns,finish_ns,route,stream,outcome) VALUES(?,?,?,?,'test-route',0,'success')`, id, owner, at.UnixNano(), end)
 }
 
 func TestSQLiteRollingHistoryDuringCleanupLag(t *testing.T) {
 	s, now := newRetentionFixture(t)
 	offset := time.FixedZone("west", -5*60*60)
 	cut := usageRetentionCutoff(now.In(offset))
-	if cut.Location() != time.UTC || now.Sub(cut) != 30*24*time.Hour || !s.RetainedSince(now).Equal(cut) {
+	if cut.Location() != time.UTC || now.Sub(cut) != 30*24*time.Hour {
 		t.Fatalf("cutoff %s", cut)
 	}
 	old := cut.Add(-time.Nanosecond)
@@ -73,7 +51,7 @@ func TestSQLiteRollingHistoryDuringCleanupLag(t *testing.T) {
 	if err := s.recordUsageAt(storedUsageRecord{RequestedAt: old}, "", 0, nil, now); !errors.Is(err, errUsageHistoryExpired) {
 		t.Fatalf("late callback: %v", err)
 	}
-	if retentionInt(t, s.db, `SELECT next_sequence FROM store_state`) != 3 || retentionInt(t, s.db, `SELECT count(*) FROM requests`) != 3 {
+	if recoveryFixtureInt(t, s.db, `SELECT next_sequence FROM store_state`) != 3 || recoveryFixtureInt(t, s.db, `SELECT count(*) FROM requests`) != 3 {
 		t.Fatal("expired callback allocated a sequence or duplicated stored usage")
 	}
 	opts := usagePageOptions{Sort: "time", Order: "asc", Offset: 1, Limit: 1}
@@ -102,7 +80,7 @@ func TestSQLiteRollingHistoryDuringCleanupLag(t *testing.T) {
 	}
 	defer active.finish("success", now)
 	for i := 1; i <= 3; i++ {
-		execRetention(t, s.db, `INSERT INTO route_activity_usage VALUES('current',1,?)`, i)
+		recoveryFixtureExec(t, s.db, `INSERT INTO route_activity_usage VALUES('current',1,?)`, i)
 	}
 	hist, err := s.listActivity(false, 0, 1, now)
 	if err != nil || hist.Total != 1 || len(hist.Items) != 1 || hist.Items[0].ID != "current" {
@@ -141,7 +119,7 @@ func TestSQLiteBoundedLinkedPruningAndPartialMinute(t *testing.T) {
 	old := cut.Add(-time.Nanosecond)
 	retentionFixtureRoute(t, db, "old", "stale", old, true)
 	retentionFixtureRoute(t, db, "alive-parent", "none", cut, true)
-	execRetention(t, db, `INSERT INTO route_activity_owners VALUES('stale',?)`, old.UnixNano())
+	recoveryFixtureExec(t, db, `INSERT INTO route_activity_owners VALUES('stale',?)`, old.UnixNano())
 	held, err := s.beginActivity("late-heartbeat", "route", false, old)
 	if err != nil {
 		t.Fatal(err)
@@ -194,7 +172,7 @@ func TestSQLiteBoundedLinkedPruningAndPartialMinute(t *testing.T) {
 	// fixture, before pruning. Use one physical connection so the FK
 	// setting and SQLite's real cascade plan cannot refer to different
 	// connections in the pool.
-	if links := retentionInt(t, db, "SELECT count(*) FROM route_activity_usage WHERE sequence=1"); links != n+1 {
+	if links := recoveryFixtureInt(t, db, "SELECT count(*) FROM route_activity_usage WHERE sequence=1"); links != n+1 {
 		t.Fatalf("missing linked fan-out before EXPLAIN: %d", links)
 	}
 	func() {
@@ -229,7 +207,7 @@ func TestSQLiteBoundedLinkedPruningAndPartialMinute(t *testing.T) {
 			t.Fatalf("unindexed populated delete plan: %s", joined)
 		}
 	}()
-	initialPages := retentionInt(t, db, "PRAGMA page_count")
+	initialPages := recoveryFixtureInt(t, db, "PRAGMA page_count")
 	halt := errors.New("synthetic interruption")
 	p := &retentionPass{db: db, now: now, cutoff: cut, afterCommit: func(phase string) error {
 		if phase == "requests" {
@@ -243,7 +221,7 @@ func TestSQLiteBoundedLinkedPruningAndPartialMinute(t *testing.T) {
 	if p.counts.Links != retentionBatchSize || p.counts.Requests != 0 {
 		t.Fatalf("unbounded child cascade: %+v", p.counts)
 	}
-	if retentionInt(t, db, `SELECT last_prune_day='2000-01-01' FROM store_state`) != 1 {
+	if recoveryFixtureInt(t, db, `SELECT last_prune_day='2000-01-01' FROM store_state`) != 1 {
 		t.Fatal("failed pass advanced the day")
 	}
 	var observedLinks int64 = p.counts.Links
@@ -262,7 +240,7 @@ func TestSQLiteBoundedLinkedPruningAndPartialMinute(t *testing.T) {
 	if p.counts.Requests != n || p.counts.Links != 2*n || p.counts.Events != n+2 || p.counts.Owners != 0 || p.counts.Operations != 1 {
 		t.Fatalf("wrong committed totals %+v", p.counts)
 	}
-	if retentionInt(t, db, `SELECT count(*) FROM route_activity_usage`) != 2 || retentionInt(t, db, `SELECT count(*) FROM route_activity WHERE id='late-heartbeat'`) != 1 || retentionInt(t, db, `SELECT next_sequence FROM store_state`) != n+2 || retentionInt(t, db, `SELECT last_prune_day=? FROM store_state`, now.Format(time.DateOnly)) != 1 || retentionInt(t, db, `SELECT count(*) FROM pragma_foreign_key_check`) != 0 {
+	if recoveryFixtureInt(t, db, `SELECT count(*) FROM route_activity_usage`) != 2 || recoveryFixtureInt(t, db, `SELECT count(*) FROM route_activity WHERE id='late-heartbeat'`) != 1 || recoveryFixtureInt(t, db, `SELECT next_sequence FROM store_state`) != n+2 || recoveryFixtureInt(t, db, `SELECT last_prune_day=? FROM store_state`, now.Format(time.DateOnly)) != 1 || recoveryFixtureInt(t, db, `SELECT count(*) FROM pragma_foreign_key_check`) != 0 {
 		t.Fatal("lost a retained relation, active route, marker or sequence")
 	}
 	view, err := s.queryUsageAt(usageFilter{}, "minute", nil, nil, now)
@@ -273,7 +251,7 @@ func TestSQLiteBoundedLinkedPruningAndPartialMinute(t *testing.T) {
 	if a.Requests != 2 || a.TotalTokens != 10 || a.FailedRequests != 2 || a.InputTokens != 4 || a.OutputTokens != 6 || a.EffectiveCacheReadTokens != 4 || a.AverageLatencyNS != 27 || a.AverageTTFTNS != 3 {
 		t.Fatalf("partial minute %#v", a)
 	}
-	before := retentionInt(t, db, "PRAGMA freelist_count")
+	before := recoveryFixtureInt(t, db, "PRAGMA freelist_count")
 	// SQLite reuses free pages for real retained history without a repeated
 	// rebuild/VACUUM. No platform-specific absolute byte reduction is assumed.
 	if before < 3 {
@@ -282,7 +260,7 @@ func TestSQLiteBoundedLinkedPruningAndPartialMinute(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		insertRetentionRecord(t, s, storedUsageRecord{RequestedAt: now, ProviderModel: "reuse", Source: strings.Repeat("synthetic", 90), TotalTokens: 5}, now)
 	}
-	if after := retentionInt(t, db, "PRAGMA freelist_count"); after >= before || retentionInt(t, db, "PRAGMA page_count") > initialPages {
+	if after := recoveryFixtureInt(t, db, "PRAGMA freelist_count"); after >= before || recoveryFixtureInt(t, db, "PRAGMA page_count") > initialPages {
 		t.Fatalf("free pages not reused: before=%d after=%d", before, after)
 	}
 }
@@ -331,7 +309,7 @@ func TestSQLiteRetentionRunsIdleAtUTCMidnightAndStops(t *testing.T) {
 	if delay := <-waits; delay != 24*time.Hour || entered.Load() != 1 {
 		t.Fatalf("unexpected subsequent run: delay=%s count=%d", delay, entered.Load())
 	}
-	if retentionInt(t, s.db, `SELECT count(*) FROM requests`) != 0 || retentionInt(t, s.db, `SELECT last_prune_day=? FROM store_state`, due.Format(time.DateOnly)) != 1 {
+	if recoveryFixtureInt(t, s.db, `SELECT count(*) FROM requests`) != 0 || recoveryFixtureInt(t, s.db, `SELECT last_prune_day=? FROM store_state`, due.Format(time.DateOnly)) != 1 {
 		t.Fatal("idle rollover did not remove expired history and advance the UTC day")
 	}
 }
@@ -377,7 +355,7 @@ func TestSQLiteRetentionAllowsConcurrentResetAndWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, q := range []string{`SELECT count(*) FROM requests`, `SELECT next_sequence FROM store_state`} {
-		if retentionInt(t, s.db, q) != 0 {
+		if recoveryFixtureInt(t, s.db, q) != 0 {
 			t.Fatalf("reset was partially undone: %s", q)
 		}
 	}
@@ -481,7 +459,7 @@ func TestSQLiteRetentionIndependentBoundaryWritesResetAndNewerPrune(t *testing.T
 			if sbatches != 1 {
 				t.Fatal("writer interleaving not exercised")
 			}
-			if retentionInt(t, s.db, "SELECT count(*) FROM requests") != tc.requests {
+			if recoveryFixtureInt(t, s.db, "SELECT count(*) FROM requests") != int64(tc.requests) {
 				t.Fatal("lost a committed writer or resurrected historical data")
 			}
 			view, err := s.queryUsageAt(usageFilter{}, "hour", nil, nil, now)
@@ -492,7 +470,7 @@ func TestSQLiteRetentionIndependentBoundaryWritesResetAndNewerPrune(t *testing.T
 			if tc.name == "foreign-newer-prune" {
 				wantDay = now.Add(24 * time.Hour)
 			}
-			if retentionInt(t, s.db, `SELECT last_prune_day=? FROM store_state`, wantDay.Format(time.DateOnly)) != 1 {
+			if recoveryFixtureInt(t, s.db, `SELECT last_prune_day=? FROM store_state`, wantDay.Format(time.DateOnly)) != 1 {
 				t.Fatal("older overlapping retention rolled back the day marker")
 			}
 		})
@@ -505,15 +483,15 @@ func TestSQLiteRetentionForeignStalledOwnerAndPendingLinks(t *testing.T) {
 	old := cut.Add(-time.Hour)
 	foreign := foreignRetentionPool(t, s)
 	for _, id := range []string{"foreign-serving", "foreign-before-use"} {
-		execRetention(t, foreign, `INSERT INTO route_activity_owners VALUES(?,?)`, id, old.UnixNano())
+		recoveryFixtureExec(t, foreign, `INSERT INTO route_activity_owners VALUES(?,?)`, id, old.UnixNano())
 	}
 	retentionFixtureRoute(t, foreign, "foreign-operation", "foreign-serving", old, false)
 	retentionFixtureRoute(t, foreign, "orphan-operation", "missing", old, false)
-	execRetention(t, foreign, `INSERT INTO route_activity_events VALUES('foreign-operation',1,'{"event":"dispatch"}')`)
+	recoveryFixtureExec(t, foreign, `INSERT INTO route_activity_events VALUES('foreign-operation',1,'{"event":"dispatch"}')`)
 	if err := foreignRetentionAppend(foreign, storedUsageRecord{RequestedAt: cut, TotalTokens: 17}); err != nil {
 		t.Fatal(err)
 	}
-	execRetention(t, foreign, `INSERT INTO route_activity_usage VALUES('foreign-operation',1,1)`)
+	recoveryFixtureExec(t, foreign, `INSERT INTO route_activity_usage VALUES('foreign-operation',1,1)`)
 	if err := pruneUsageRetention(t.Context(), s.db, now, "local"); err != nil {
 		t.Fatal(err)
 	}
@@ -524,19 +502,19 @@ func TestSQLiteRetentionForeignStalledOwnerAndPendingLinks(t *testing.T) {
 		`SELECT count(*)=1 FROM route_activity_usage WHERE operation_id='foreign-operation'`,
 		`SELECT count(*)=0 FROM route_activity WHERE id='orphan-operation'`,
 	} {
-		if retentionInt(t, s.db, q) != 1 {
+		if recoveryFixtureInt(t, s.db, q) != 1 {
 			t.Fatalf("unsafe foreign owner retention: %s", q)
 		}
 	}
 	// Once the other participant actually retires its owner, no heartbeat or
 	// local registry is needed to recognize abandoned history.
-	execRetention(t, foreign, `DELETE FROM route_activity_owners WHERE id='foreign-serving'`)
+	recoveryFixtureExec(t, foreign, `DELETE FROM route_activity_owners WHERE id='foreign-serving'`)
 	if err := pruneUsageRetention(t.Context(), s.db, now, "local"); err != nil {
 		t.Fatal(err)
 	}
-	if retentionInt(t, s.db, `SELECT count(*) FROM route_activity WHERE id='foreign-operation'`) != 0 ||
-		retentionInt(t, s.db, `SELECT count(*) FROM route_activity_events`) != 0 ||
-		retentionInt(t, s.db, `SELECT count(*) FROM route_activity_usage`) != 0 {
+	if recoveryFixtureInt(t, s.db, `SELECT count(*) FROM route_activity WHERE id='foreign-operation'`) != 0 ||
+		recoveryFixtureInt(t, s.db, `SELECT count(*) FROM route_activity_events`) != 0 ||
+		recoveryFixtureInt(t, s.db, `SELECT count(*) FROM route_activity_usage`) != 0 {
 		t.Fatal("unowned expired history survived graph pruning")
 	}
 }
@@ -544,26 +522,22 @@ func TestSQLiteRetentionForeignStalledOwnerAndPendingLinks(t *testing.T) {
 func TestSQLiteExistingMinuteTableExpiresAndResets(t *testing.T) {
 	s, now := newRetentionFixture(t)
 	path := s.path
-	if retentionInt(t, s.db, "SELECT count(*) FROM sqlite_schema WHERE name='minute_aggregates'") != 0 {
+	if recoveryFixtureInt(t, s.db, "SELECT count(*) FROM sqlite_schema WHERE name='minute_aggregates'") != 0 {
 		t.Fatal("fresh store has a minute table")
 	}
-	execRetention(t, s.db, releasedMinuteDDL)
-	execRetention(t, s.db, "INSERT INTO minute_aggregates VALUES('old',1,'{}'),('recent',?,'{}')", now.UnixNano())
+	recoveryFixtureExec(t, s.db, releasedMinuteDDL)
+	recoveryFixtureExec(t, s.db, "INSERT INTO minute_aggregates VALUES('old',1,'{}'),('recent',?,'{}')", now.UnixNano())
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	reopened, err := openUsageStore(path, 30)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reopened.Close()
+	reopened := openTestUsageStore(t, path)
 	if err := reopened.Record(recoveryFixtureRecord(0, now)); err != nil {
 		t.Fatal(err)
 	}
-	if retentionInt(t, reopened.db, "SELECT count(*) FROM minute_aggregates") != 1 || retentionInt(t, reopened.db, "SELECT count(*) FROM minute_aggregates WHERE key='recent'") != 1 {
+	if recoveryFixtureInt(t, reopened.db, "SELECT count(*) FROM minute_aggregates") != 1 || recoveryFixtureInt(t, reopened.db, "SELECT count(*) FROM minute_aggregates WHERE key='recent'") != 1 {
 		t.Fatal("legacy minute cleanup or write isolation failed")
 	}
-	if err := reopened.ResetUsage(); err != nil || retentionInt(t, reopened.db, "SELECT count(*) FROM minute_aggregates") != 0 {
+	if err := reopened.ResetUsage(); err != nil || recoveryFixtureInt(t, reopened.db, "SELECT count(*) FROM minute_aggregates") != 0 {
 		t.Fatal("legacy minute reset failed", err)
 	}
 }
@@ -595,8 +569,8 @@ func TestSQLiteRetentionLateForeignExpiredDetailRetries(t *testing.T) {
 			if err := p.retry(t.Context(), p.run, func(context.Context, time.Duration) bool { return true }); err != nil {
 				t.Fatal(err)
 			}
-			if p.attempt != 2 || !injected || retentionInt(t, s.db, `SELECT count(*) FROM requests`) != 1 ||
-				retentionInt(t, s.db, `SELECT last_prune_day=? FROM store_state`, now.Format(time.DateOnly)) != 1 {
+			if p.attempt != 2 || !injected || recoveryFixtureInt(t, s.db, `SELECT count(*) FROM requests`) != 1 ||
+				recoveryFixtureInt(t, s.db, `SELECT last_prune_day=? FROM store_state`, now.Format(time.DateOnly)) != 1 {
 				t.Fatal("expired interleaved detail or invalid day")
 			}
 		})
@@ -608,20 +582,20 @@ func TestSQLitePruneSQLFailureDoesNotAdvanceDayOrReplayCorruption(t *testing.T) 
 	cut := usageRetentionCutoff(now)
 	old := cut.Add(-time.Nanosecond)
 	insertRetentionRecord(t, s, storedUsageRecord{RequestedAt: old, TotalTokens: 3}, old)
-	execRetention(t, s.db, `UPDATE store_state SET last_prune_day='2000-01-01'`)
+	recoveryFixtureExec(t, s.db, `UPDATE store_state SET last_prune_day='2000-01-01'`)
 	// A test-only constraint is an ordinary SQL failure: this live pass must
 	// neither retry it silently nor start recovery.
-	execRetention(t, s.db, `CREATE TRIGGER synthetic_busy_message BEFORE DELETE ON requests BEGIN SELECT RAISE(ABORT,'busy'); END`)
+	recoveryFixtureExec(t, s.db, `CREATE TRIGGER synthetic_busy_message BEFORE DELETE ON requests BEGIN SELECT RAISE(ABORT,'busy'); END`)
 	err := pruneUsageRetention(context.Background(), s.db, now, "synthetic")
 	if err == nil || retentionTransient(err) || isSQLiteCorruption(err) {
 		t.Fatalf("incorrectly classified operational failure: %v", err)
 	}
-	if retentionInt(t, s.db, `SELECT last_prune_day='2000-01-01' FROM store_state`) != 1 || retentionInt(t, s.db, `SELECT count(*) FROM requests`) != 1 {
+	if recoveryFixtureInt(t, s.db, `SELECT last_prune_day='2000-01-01' FROM store_state`) != 1 || recoveryFixtureInt(t, s.db, `SELECT count(*) FROM requests`) != 1 {
 		t.Fatal("failure partially committed request or marker")
 	}
-	execRetention(t, s.db, `DROP TRIGGER synthetic_busy_message`)
+	recoveryFixtureExec(t, s.db, `DROP TRIGGER synthetic_busy_message`)
 	err = pruneUsageRetention(context.Background(), s.db, now, "synthetic")
-	if err != nil || retentionInt(t, s.db, `SELECT count(*) FROM requests`) != 0 {
+	if err != nil || recoveryFixtureInt(t, s.db, `SELECT count(*) FROM requests`) != 0 {
 		t.Fatalf("expired detail survived: %v", err)
 	}
 }

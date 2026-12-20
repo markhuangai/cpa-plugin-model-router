@@ -268,10 +268,22 @@ func exerciseRejectedUpgrade(t *testing.T, release []byte, days int, stage strin
 	if err := plugin.quiesce(); err != nil {
 		t.Fatal(err)
 	}
-	imported := readRollbackSnapshot(t, dest, first, protected, fresh, late)
-	drained.checkSurvivors(t, "cold import", imported)
-	if imported.high != drained.high || len(imported.records) != len(drained.records) {
-		t.Fatal("cold import changed sequence or record count")
+	if err := withRecoverySnapshot(dest, func(tx *sql.Tx) error {
+		settings := readHotSwapSettings(t, tx)
+		if !bytes.Equal(settings.prices, drained.settings.prices) || !bytes.Equal(settings.preferences, drained.settings.preferences) ||
+			recoveryFixtureInt(t, tx, "SELECT next_sequence FROM store_state") != int64(drained.high) ||
+			recoveryFixtureInt(t, tx, "SELECT count(*) FROM requests") != int64(len(drained.records)) ||
+			recoveryFixtureInt(t, tx, "SELECT count(*) FROM route_activity") != 0 {
+			t.Fatal("cold import changed settings, sequence, request count or copied activity")
+		}
+		for seq, row := range drained.records {
+			if recoveryFixtureInt(t, tx, "SELECT count(*) FROM requests WHERE sequence=? AND payload=?", seq, []byte(row.raw)) != 1 {
+				t.Fatalf("cold import changed request %d", seq)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 	drained.checkSurvivors(t, "original after cold import", check("original after cold import"))
 }

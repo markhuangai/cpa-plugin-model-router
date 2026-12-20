@@ -17,11 +17,7 @@ func TestLegacyBboltMigrationPreservesUsageAndSettings(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage.db")
 	wantBytes, wantRecords, wantBook, wantPreferences := writeLegacyUsageDatabase(t, path)
 
-	store, err := openUsageStore(path, 3650)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
+	store := openTestUsageStore(t, path)
 
 	if kind, err := usageDatabaseKind(path); err != nil || kind != usageDatabaseSQLite {
 		t.Fatalf("migrated database kind = %s, %v", kind, err)
@@ -97,11 +93,7 @@ func TestLegacyMigrationRecoversAfterPrimaryRename(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	store, err := openUsageStore(path, 3650)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
+	store := openTestUsageStore(t, path)
 	page, err := store.Requests(usageFilter{From: wantRecords[0].RequestedAt.Add(-time.Minute), To: wantRecords[1].RequestedAt.Add(time.Minute)}, "time", "asc", 0, 10)
 	if err != nil || page.Total != len(wantRecords) {
 		t.Fatalf("recovered requests = %#v, %v", page, err)
@@ -140,7 +132,7 @@ func TestLegacyMigrationRejectsChangedSource(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := openUsageStore(path, 3650); err == nil {
+	if _, err := openUsageStore(path); err == nil {
 		t.Fatal("changed legacy source was accepted")
 	}
 	if _, err := os.Stat(path + ".migration-v1.json"); err != nil {
@@ -150,11 +142,11 @@ func TestLegacyMigrationRejectsChangedSource(t *testing.T) {
 
 func TestSQLiteUsageStoresAllowOverlappingGenerations(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage.db")
-	first, err := openUsageStore(path, 3650)
+	first, err := openUsageStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := openUsageStore(path, 3650)
+	second, err := openUsageStore(path)
 	if err != nil {
 		_ = first.Close()
 		t.Fatal(err)

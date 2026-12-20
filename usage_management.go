@@ -14,19 +14,42 @@ import (
 
 const maxPriceRequestBytes = 2 << 20
 
-func (m *usageImport) historyWarning(existing string) string {
-	if m == nil || len(m.Skipped) == 0 {
-		return existing
+type storageStatus struct {
+	Message string `json:"message"`
+	Locked  bool   `json:"locked"`
+	Pending bool   `json:"pending"`
+}
+
+func (p *modelRouterPlugin) storageStatus() storageStatus {
+	if p == nil {
+		return storageStatus{}
 	}
-	var malformed, dependent int64
-	for kind, count := range m.Skipped {
-		if strings.HasPrefix(kind, "orphan_") {
-			dependent += count
-		} else {
-			malformed += count
-		}
+	if p.store != nil && p.store.corrupt() {
+		return storageStatus{Message: usageCorruptionWarning, Locked: true}
 	}
-	return strings.TrimSpace(fmt.Sprintf("%s History import skipped %d malformed records and %d dependent records.", existing, malformed, dependent))
+	if p.upgrade != nil || p.quiesced.Load() {
+		return storageStatus{Message: p.upgrade.lockMessage(), Locked: true}
+	}
+	u := p.history
+	if u == nil {
+		return storageStatus{}
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	var status storageStatus
+	switch u.phase {
+	case "complete":
+	case "partial":
+		status.Message = "Legacy history is incomplete. The old database is damaged. New usage is being recorded."
+	case "failed":
+		return storageStatus{Message: "History import stopped. Fix the storage issue and reload the plugin to retry. Usage reset is paused.", Pending: true}
+	default:
+		return storageStatus{Message: fmt.Sprintf("Importing history. %d requests copied. Tracking and editing are available. Usage reset is paused.", u.copied), Pending: true}
+	}
+	if u.skipped > 0 {
+		status.Message = strings.TrimSpace(fmt.Sprintf("%s History import skipped %d malformed requests.", status.Message, u.skipped))
+	}
+	return status
 }
 
 func handleUsageManagement(plugin *modelRouterPlugin, path string, request pluginapi.ManagementRequest) pluginapi.ManagementResponse {
@@ -58,7 +81,7 @@ func handleUsageManagement(plugin *modelRouterPlugin, path string, request plugi
 		if err != nil {
 			return usageStorageError(err)
 		}
-		result.Overview.StorageError = plugin.generation.historyWarning(result.Overview.StorageError)
+		result.Overview.StorageError = strings.TrimSpace(result.Overview.StorageError + " " + plugin.storageStatus().Message)
 		return modelRouterJSONResponse(http.StatusOK, result)
 	case modelRouterUsageBasePath + "/overview":
 		if !strings.EqualFold(request.Method, http.MethodGet) {
@@ -76,7 +99,7 @@ func handleUsageManagement(plugin *modelRouterPlugin, path string, request plugi
 		if err != nil {
 			return usageStorageError(err)
 		}
-		overview.StorageError = plugin.generation.historyWarning(overview.StorageError)
+		overview.StorageError = strings.TrimSpace(overview.StorageError + " " + plugin.storageStatus().Message)
 		return modelRouterJSONResponse(http.StatusOK, overview)
 	case modelRouterUsageBasePath + "/groups":
 		if !strings.EqualFold(request.Method, http.MethodGet) {

@@ -237,16 +237,11 @@ func (e nativeStorageDiagnostic) number(name string) float64 {
 	return n
 }
 
-// Only require an opaque safe correlation token, not an owner/lock identity.
-func validNativeStorageGeneration(token string) bool {
-	return validRecoveryID(token)
-}
-
 func nativeStorageAssertSafe(t *testing.T, e nativeStorageDiagnostic) {
 	t.Helper()
 	generation, _ := e.fields["store_generation"].(string)
 	phase, _ := e.fields["phase"].(string)
-	if !validRecoveryID(e.op()) || !validNativeStorageGeneration(generation) || phase == "" ||
+	if !validRecoveryID(e.op()) || !validRecoveryID(generation) || phase == "" ||
 		e.fields["plugin_version"] != storageDiagVersion || e.number("attempt") < 1 || e.number("elapsed_ms") < 0 {
 		t.Fatalf("unsafe or incomplete %s/%v correlation fields", e.name, e.fields["outcome"])
 	}
@@ -259,44 +254,6 @@ func nativeStorageSameOperation(t *testing.T, before, after nativeStorageDiagnos
 	if before.op() != after.op() || before.fields["store_generation"] != after.fields["store_generation"] ||
 		before.number("elapsed_ms") > after.number("elapsed_ms") {
 		t.Fatalf("operation is not correlated across %v and %v", before.fields["outcome"], after.fields["outcome"])
-	}
-}
-
-func (f nativeStorageFixture) effective(t *testing.T, expected bool) {
-	t.Helper()
-	type pluginStatus struct {
-		Plugins []struct {
-			ID               string `json:"id"`
-			Registered       bool   `json:"registered"`
-			EffectiveEnabled bool   `json:"effective_enabled"`
-			Metadata         struct {
-				Version string `json:"version"`
-			} `json:"metadata"`
-		} `json:"plugins"`
-	}
-	for deadline := time.Now().Add(4 * time.Second); ; {
-		var snap pluginStatus
-		if err := requestSmokeManagementJSON(f.base, "/v8/management/plugins", &snap); err == nil {
-			registered := false
-			for _, p := range snap.Plugins {
-				if p.ID != pluginID {
-					continue
-				}
-				if !expected && (p.Registered || p.EffectiveEnabled) {
-					t.Fatal("blocked store remained registered or effective")
-				}
-				if p.Registered && p.EffectiveEnabled && p.Metadata.Version == storageDiagVersion {
-					registered = true
-				}
-			}
-			if expected == registered {
-				return
-			}
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("native effective registration did not reach %t", expected)
-		}
-		time.Sleep(25 * time.Millisecond)
 	}
 }
 
@@ -323,10 +280,13 @@ func nativeStorageBlockedCritical(t *testing.T, f nativeStorageFixture, library 
 		t.Fatal("unreadable critical settings fabricated a SQLite driver code")
 	}
 	nativeStorageWaitDiscovery(t, discovery)
-	f.effective(t, false)
+	waitForStockRouterVersion(t, f.base, storageDiagVersion)
+	if status := getSmokeManagementJSON[storageStatus](t, f.base, modelRouterUsageBasePath+"/status"); !status.Locked || status.Message == "" {
+		t.Fatal("damaged settings did not lock editing")
+	}
 	f.process.Stop()
 	if !bytes.Equal(recoveryFixtureFile(t, f.path), before) || !os.SameFile(info, recoveryFixtureStat(t, f.path)) || len(recoveryFixtureArchives(t, f.path)) != 0 {
-		t.Fatal("refused native registration changed the original")
+		t.Fatal("routing-only registration changed the original")
 	}
 	for _, e := range f.readEvents(t) {
 		if e.op() == block.op() && (e.name == "model_router.storage.recovery" || e.fields["outcome"] == "verified") {
@@ -346,7 +306,7 @@ func nativeStorageBlockedNonDirectory(t *testing.T, dir, stock, library string, 
 	})
 	nativeStorageAssertSafe(t, block)
 	nativeStorageWaitDiscovery(t, discovery)
-	f.effective(t, false)
+	waitForStockRouterVersion(t, f.base, "")
 	f.process.Stop()
 	_ = f.readEvents(t) // All captured logs, including CPA's own lifecycle WARN, must omit the sentinel.
 	raw := f.process.logs.String()
@@ -389,7 +349,7 @@ func nativeStorageBlockedBySQLiteLock(t *testing.T, f nativeStorageFixture, libr
 		t.Fatal("native SQLite lock refusal did not contain typed codes, retry action and unchanged durable phase")
 	}
 	nativeStorageWaitDiscovery(t, discovery)
-	f.effective(t, false)
+	waitForStockRouterVersion(t, f.base, "")
 	f.process.Stop()
 	recoveryFixtureExec(t, held, "ROLLBACK")
 	recoveryFixtureClose(t, held)
@@ -435,7 +395,7 @@ func nativeStoragePrune(t *testing.T, f nativeStorageFixture, library string) {
 		t.Fatal("native prune completion omitted the UTC cutoff, committed deletion or successful day")
 	}
 	nativeStorageWaitDiscovery(t, discovery)
-	f.effective(t, true)
+	waitForStockRouterVersion(t, f.base, storageDiagVersion)
 	f.process.Stop()
 	active, err := sql.Open("sqlite3", sqliteReadOnlyDSN(f.path))
 	if err != nil {

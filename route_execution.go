@@ -59,15 +59,9 @@ func (p *modelRouterPlugin) runRoute(ctx context.Context, request pluginapi.Exec
 	}
 	credential := clientCredential(request.Headers)
 	safeRoot := diagnosticModelName(route.Alias, credential)
-	if !p.quiesced.Load() {
-		paused := p.upgrade != nil
-		known := p.gapOperation(executorMetadata(request, executor.RequestIDMetadataKey), run.traceID)
-		if paused || known {
-			p.gap.activities.Add(1)
-		} else {
-			run.attribution = p.attribution
-			run.activity, err = p.store.beginActivity(operation, safeRoot, stream, run.started)
-		}
+	if !p.quiesced.Load() && p.upgrade == nil {
+		run.attribution = p.attribution
+		run.activity, err = p.store.beginActivity(operation, safeRoot, stream, run.started)
 	}
 	run.logStorageError("start", err)
 	logFields := map[string]any{

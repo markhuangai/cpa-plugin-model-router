@@ -342,9 +342,12 @@ func exerciseSQLiteHotSwap(t *testing.T, source, oldVersion string, legacy, prun
 	checks := map[string]string{"PRAGMA journal_mode": "wal", "PRAGMA integrity_check": "ok"}
 	checks["SELECT COUNT(*) FROM requests"] = "2"
 	if legacy {
-		migrated := readRollbackSnapshot(t, selected, old, fresh)
-		originalRows.checkSurvivors(t, "migrated", migrated)
-		if migrated.records[fresh.Sequence].operation == "" || migrated.activeID != "" || migrated.high != fresh.Sequence || recoveryFixtureInt(t, db, "SELECT count(*) FROM route_activity WHERE id=?", heldID) != 0 {
+		if recoveryFixtureInt(t, db, "SELECT count(*) FROM requests WHERE sequence=? AND payload=?", old.Sequence, []byte(originalRows.records[old.Sequence].raw)) != 1 || recoveryFixtureInt(t, db, "SELECT count(*) FROM route_activity_usage WHERE sequence=?", old.Sequence) != 0 {
+			t.Fatal("legacy payload changed or legacy activity imported")
+		}
+		if recoveryFixtureInt(t, db, "SELECT count(*) FROM route_activity") != 1 ||
+			recoveryFixtureInt(t, db, "SELECT count(*) FROM route_activity_usage u JOIN route_activity a ON a.id=u.operation_id WHERE u.sequence=? AND u.attempt=1 AND a.route=? AND a.finish_ns IS NOT NULL AND a.outcome='success'", fresh.Sequence, fresh.RouterModel) != 1 ||
+			recoveryFixtureInt(t, db, "SELECT next_sequence FROM store_state") != int64(fresh.Sequence) || recoveryFixtureInt(t, db, "SELECT count(*) FROM route_activity WHERE id=?", heldID) != 0 {
 			t.Fatal("missing fresh activity or stale legacy activity on destination")
 		}
 		assertLegacyHotExpiryRemoved(t, db, expired)
@@ -507,21 +510,9 @@ func waitForVerifiedDestination(t *testing.T, f *routingFixture, path, version s
 	if err != nil {
 		t.Fatal(err)
 	}
-	var choice upgradeSelection
-	root := upgradeDirectory(path)
-	if err := readUpgradeReceipt(root+".selected", &choice); err != nil || !validRecoveryID(choice.Import.ID) {
-		t.Fatal("missing durable selection", err)
-	}
-	m := choice.Import
-	if m.Source != path || matchesRecoveryFile(m.snapshot(), m.Snapshot) != nil {
-		t.Fatal("invalid source or snapshot")
-	}
-	if err = m.checkFiles(); err != nil {
+	m, err := selectedUsage(path)
+	if err != nil {
 		t.Fatal(err)
-	}
-	matches, err := filepath.Glob(path + ".*.db")
-	if err != nil || len(matches) != 1 || matches[0] != m.Destination {
-		t.Fatal("expected one selected dated destination", err)
 	}
 	for _, line := range strings.Split(upgradeLogs(t, f), "\n") {
 		prefix, raw, ok := strings.Cut(line, "model_router.storage.migration ")
@@ -570,13 +561,14 @@ func patchRouterForUpgrade(t *testing.T, f *routingFixture, patch string) {
 	}
 }
 
-func waitForStockRouterVersion(t *testing.T, base, want string) {
+func waitForStockRouterVersion(t *testing.T, base, want string, priority ...int) {
 	t.Helper()
 	var last string
 	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); {
 		var snap struct {
 			Plugins []struct {
 				ID               string `json:"id"`
+				Priority         int    `json:"priority"`
 				Registered       bool   `json:"registered"`
 				EffectiveEnabled bool   `json:"effective_enabled"`
 				Metadata         struct {
@@ -589,9 +581,15 @@ func waitForStockRouterVersion(t *testing.T, base, want string) {
 		} else {
 			last = fmt.Sprint(snap.Plugins)
 			for _, p := range snap.Plugins {
-				if p.ID == pluginID && p.Registered && p.EffectiveEnabled && p.Metadata.Version == want {
+				if want == "" && p.ID == pluginID && (p.Registered || p.EffectiveEnabled) {
+					t.Fatal("blocked store remained registered or effective")
+				}
+				if p.ID == pluginID && p.Registered && p.EffectiveEnabled && p.Metadata.Version == want && (len(priority) == 0 || p.Priority == priority[0]) {
 					return
 				}
+			}
+			if want == "" {
+				return
 			}
 		}
 		time.Sleep(50 * time.Millisecond)

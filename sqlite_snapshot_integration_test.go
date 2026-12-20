@@ -3,19 +3,15 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"testing"
 	"time"
 
@@ -52,16 +48,13 @@ func exerciseNativeSnapshots(t *testing.T, release []byte) {
 			root = filepath.Join(root, "run")
 			// Independent inspection after the released library has shut down.
 			checkSnapshotRecords(t, filepath.Join(root, "usage.db"), 2)
-			stage := filepath.Join(root, "capture")
 			if layout == "lifecycle" {
-				base := upgradeDirectory(filepath.Join(root, "usage.db"))
-				entries, err := filepath.Glob(filepath.Join(base, "*", "snapshot.db"))
-				if err != nil || len(entries) != 1 {
-					t.Fatal("missing private lifecycle snapshot")
+				m, e := selectedUsage(filepath.Join(root, "usage.db"))
+				if e != nil {
+					t.Fatal(e)
 				}
-				stage = filepath.Dir(entries[0])
+				checkSnapshotRecords(t, m.Destination, 1)
 			}
-			checkSnapshotRecords(t, filepath.Join(stage, "snapshot.db"), 1)
 		})
 	}
 }
@@ -122,44 +115,9 @@ func TestSQLiteLegacySnapshotChild(t *testing.T) {
 	}
 	recoveryFixtureWriteNew(t, library, data)
 	source := filepath.Join(root, "usage.db")
-	dir := filepath.Join(root, "capture")
-	if err := createRecoveryDirectory(dir); err != nil {
-		t.Fatal(err)
+	if _, err := residentLegacyImage(); !errors.Is(err, errLegacyOwner) {
+		t.Fatal("unexpected owner")
 	}
-	// With no CPA callback in this isolated process the real logger uses its local fallback.
-	var logs bytes.Buffer
-	old := log.Writer()
-	log.SetOutput(&logs)
-	defer log.SetOutput(old)
-	modelRouterABIState.Lock()
-	modelRouterABIState.hostAttached = true
-	modelRouterABIState.Unlock()
-	capture := func(input, stage, cause string, peers int) string {
-		t.Helper()
-		id := diagnosticOperationID()
-		snapshot, err := captureLegacySnapshot(t.Context(), input, stage, id)
-		snapshotLog(t, &logs, id, "started")
-		outcome := "completed"
-		if cause != "" {
-			outcome = "failed"
-		}
-		event := snapshotLog(t, &logs, id, outcome)
-		if event["peer_count"] != float64(peers) {
-			t.Fatal("wrong native peer count")
-		}
-		if cause != "" {
-			if !errors.Is(err, errLegacyOwner) || snapshot != "" || event["cause"] != cause || event["compatibility_decision"] != "rejected" || event["next_action"] == nil {
-				t.Fatalf("expected %s, observed %v", cause, event["cause"])
-			}
-			if cause == "unsupported_journal" && (event["observed_journal_mode"] != "delete" || event["cleanup"] != "complete") {
-				t.Fatal("missing journal refusal evidence")
-			}
-		} else if err != nil || snapshot == "" || event["cleanup"] != "complete" || event["observed_vfs"] != event["expected_vfs"] || event["observed_journal_mode"] != "wal" || event["compatibility_decision"] != "accepted" {
-			t.Fatalf("snapshot failed or incomplete evidence: %v", err)
-		}
-		return snapshot
-	}
-	capture(source, dir, "owner_unavailable", 0)
 	owner, err := loadLegacyFixture(library)
 	if err != nil {
 		t.Fatal(err)
@@ -170,7 +128,6 @@ func TestSQLiteLegacySnapshotChild(t *testing.T) {
 		}
 	}()
 	if layout == "wrong-digest" {
-		capture(source, dir, "digest_mismatch", 1)
 		image, err := residentLegacyImage()
 		if err != nil || !image.mappedFile(recoveryFixtureStat(t, library)) || !errors.Is(image.verify(), errLegacyOwner) {
 			t.Fatal("incorrect image digest was not rejected")
@@ -186,11 +143,13 @@ func TestSQLiteLegacySnapshotChild(t *testing.T) {
 	recoveryFixtureExec(t, db, "CREATE TABLE store_state(id INTEGER PRIMARY KEY,next_sequence INTEGER)")
 	recoveryFixtureExec(t, db, "INSERT INTO store_state VALUES(1,0)")
 	recoveryFixtureClose(t, db)
-	stage := filepath.Join(root, "nonwal")
-	if err = createRecoveryDirectory(stage); err != nil {
+	image, err := legacyReader()
+	if err != nil {
 		t.Fatal(err)
 	}
-	capture(detached, stage, "unsupported_journal", 1)
+	if err = image.read(t.Context(), detached, func(usageQuery) error { return nil }); !errors.Is(err, errLegacyJournal) {
+		t.Fatal("accepted rollback journal", err)
+	}
 	cfg := lifecycleRequest{ConfigYAML: []byte(fmt.Sprintf("data_path: %q\nretention_days: 365\n", source)), SchemaVersion: registrationSchemaVersion}
 	if err = owner.call(pluginabi.MethodPluginRegister, cfg); err != nil {
 		t.Fatal(err)
@@ -205,7 +164,7 @@ func TestSQLiteLegacySnapshotChild(t *testing.T) {
 	if wal, err := os.Lstat(source + "-wal"); err != nil || wal.Size() == 0 {
 		t.Fatal("expected an active WAL")
 	}
-	image, err := residentLegacyImage()
+	image, err = residentLegacyImage()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,15 +183,30 @@ func TestSQLiteLegacySnapshotChild(t *testing.T) {
 		if err != nil || again.handle != owner.handle {
 			t.Fatal("reloading the same artifact changed the owner")
 		}
-		exerciseSnapshotLocks(t, root, source, dir, image, write, &logs)
+		exerciseSnapshotLocks(t, root, source, image, write)
 		return
 	}
-	checkLegacyRuntime(t, image, source, detached, &logs)
-	snapshot := capture(source, dir, "", 1)
-	write("snapshot-late")
-	checkSnapshotRecords(t, snapshot, 1)
-	if _, err := captureLegacySnapshot(t.Context(), source, dir, diagnosticOperationID()); err == nil {
-		t.Fatal("reused a completed snapshot")
+	checkLegacyRuntime(t, image, detached)
+	if err := image.read(t.Context(), source, func(q usageQuery) error {
+		schema, err := q.schema()
+		if err != nil {
+			return err
+		}
+		state, err := q.settings(schema)
+		if err != nil || state.Sequence != 1 {
+			t.Fatalf("state: %v %d", err, state.Sequence)
+		}
+		write("snapshot-late")
+		v, err := q.singleton("SELECT sequence,requested_at_ns,payload FROM requests", 3)
+		if err != nil {
+			return err
+		}
+		if r, ok := decodeStoredUsage(v[0], v[1], v[2]); !ok || r.Sequence != 1 {
+			t.Fatal("invalid pinned request")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 	duplicate := filepath.Join(root, "cliproxy-plugin-model-router-reload-177-3-"+publishedLegacyDigest()[:32]+sharedLibraryExtension())
 	recoveryFixtureWriteNew(t, duplicate, data)
@@ -244,60 +218,9 @@ func TestSQLiteLegacySnapshotChild(t *testing.T) {
 	if _, err = loadLegacyFixture(duplicate); err != nil {
 		t.Fatal(err)
 	}
-	capture(source, dir, "ambiguous_owner", 2)
 	if _, err = residentLegacyImage(); !errors.Is(err, errLegacyOwner) {
 		t.Fatal("accepted ambiguous resident owners")
 	}
-}
-
-func snapshotLog(t *testing.T, logs *bytes.Buffer, id, outcome string) map[string]any {
-	t.Helper()
-	var match map[string]any
-	for _, line := range strings.Split(logs.String(), "\n") {
-		prefix, raw, ok := strings.Cut(line, "model_router.storage.migration ")
-		if !ok {
-			continue
-		}
-		var event map[string]any
-		if len(line) > 32768 || strings.Contains(raw, "usage.db") || strings.Contains(raw, "release.bin") || json.Unmarshal([]byte(raw), &event) != nil {
-			t.Fatal("invalid snapshot diagnostic")
-		}
-		if event["operation_id"] != id || event["outcome"] != outcome {
-			continue
-		}
-		level := "info"
-		if outcome == "waiting" {
-			level = "warn"
-		}
-		if outcome == "failed" {
-			level = "error"
-			if event["cause"] == "cancelled" {
-				level = "info"
-			}
-			if event["cause"] == "contention" || event["cause"] == "deadline_exceeded" {
-				level = "warn"
-			}
-		}
-		if !strings.HasSuffix(prefix, "["+level+"] ") {
-			t.Fatalf("expected %s severity for %s snapshot", level, outcome)
-		}
-		if match != nil {
-			t.Fatal("duplicate snapshot diagnostic")
-		}
-		match = event
-	}
-	if match == nil {
-		t.Fatalf("no %s snapshot diagnostic", outcome)
-	}
-	for _, key := range []string{"plugin_version", "sqlite_version", "sqlite_build", "platform", "expected_vfs", "observed_vfs", "expected_journal_mode", "observed_journal_mode", "compatibility_decision", "cleanup", "deadline", "elapsed_ms", "attempt", "peer_count"} {
-		if match[key] == nil || match[key] == "" {
-			t.Fatalf("missing %s", key)
-		}
-	}
-	if match["phase"] != "snapshot" || match["store_generation"] != id || match["expected_journal_mode"] != "wal" {
-		t.Fatal("incorrect snapshot metadata")
-	}
-	return match
 }
 
 func exerciseUnreleasedPeer(t *testing.T) {
@@ -321,7 +244,7 @@ func exerciseUnreleasedPeer(t *testing.T) {
 		t.Fatalf("peer child: %v: %s", err, out)
 	}
 	path := filepath.Join(root, "current.db")
-	store, err := openUsageStore(path, defaultRetentionDays)
+	store, err := openUsageStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}

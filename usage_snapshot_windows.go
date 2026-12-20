@@ -53,7 +53,7 @@ func (image legacyImage) mappedFile(info os.FileInfo) bool {
 	return err == nil && os.SameFile(mapped, info)
 }
 
-func (image legacyImage) backup(ctx context.Context, source, target string, o *snapshotObservation) (err error) {
+func (image legacyImage) read(ctx context.Context, source string, visit func(usageQuery) error) (err error) {
 	name, err := windows.UTF16PtrFromString(image.path)
 	if err != nil {
 		return err
@@ -62,9 +62,9 @@ func (image legacyImage) backup(ctx context.Context, source, target string, o *s
 	if err = windows.GetModuleHandleEx(0, name, &owner); err != nil {
 		return err
 	}
-	defer func() { err = snapshotCleanup(err, windows.FreeLibrary(owner)); o.cleanup = "complete" }()
+	defer func() { err = snapshotCleanup(err, windows.FreeLibrary(owner)) }()
 	if uintptr(owner) != image.base {
 		return errLegacyOwner
 	}
-	return backupSQLite(ctx, source, target, o)
+	return readLegacyFile(ctx, source, false, visit)
 }

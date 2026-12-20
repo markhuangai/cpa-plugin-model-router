@@ -45,7 +45,7 @@ func TestSQLiteUsageCallbackRefusesUnrepresentableTimestampWithoutChangingStore(
 	record := pluginapi.UsageRecord{Provider: "synthetic-provider", Model: "synthetic-model", RequestedAt: now}
 	record.Detail.InputTokens, record.Detail.TotalTokens = 3, 3
 	plugin.HandleUsage(t.Context(), record)
-	if retentionInt(t, store.db, `SELECT count(*) FROM requests`) != 1 {
+	if recoveryFixtureInt(t, store.db, `SELECT count(*) FROM requests`) != 1 {
 		t.Fatal("valid native callback did not seed history")
 	}
 	original, originalDay := snapshotUsageCallbackStorage(t, store.db)
@@ -71,7 +71,7 @@ func TestSQLiteUsageCallbackRefusesUnrepresentableTimestampWithoutChangingStore(
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	reopened, err := openUsageStore(path, defaultRetentionDays)
+	reopened, err := openUsageStore(path)
 	if err != nil {
 		t.Fatalf("ordinary verified reopen failed: %v", err)
 	}
@@ -90,8 +90,8 @@ func TestSQLiteUsageCallbackRefusesUnrepresentableTimestampWithoutChangingStore(
 	plugin.store = reopened
 	record.RequestedAt = time.Time{}
 	plugin.HandleUsage(t.Context(), record)
-	if retentionInt(t, reopened.db, `SELECT count(*) FROM requests`) != 2 ||
-		retentionInt(t, reopened.db, `SELECT next_sequence FROM store_state WHERE id=1`) != 2 {
+	if recoveryFixtureInt(t, reopened.db, `SELECT count(*) FROM requests`) != 2 ||
+		recoveryFixtureInt(t, reopened.db, `SELECT next_sequence FROM store_state WHERE id=1`) != 2 {
 		t.Fatal("existing missing-timestamp callback behavior changed")
 	}
 }

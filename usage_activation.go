@@ -3,30 +3,68 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"time"
 )
 
 var errStaleActivation = errors.New("migration selection is no longer current")
 
-type upgradeSource struct {
-	Path, Identity, LockID string
+type usageImport struct {
+	ID, Source, Destination, SourceID, DestinationID string
+	Sequence                                         int64
+	Status                                           string
+	Skipped                                          int64
 }
 
-type upgradeCapture struct {
-	Source            upgradeSource
-	Attempt, Identity string
-	File              recoveryFile
+func privateImportID(path string) (string, error) {
+	info, err := usageFileIdentity(path)
+	if err != nil {
+		return "", err
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
+		return "", errRecoveryPrivacy
+	}
+	if err = verifyRecoveryPrivateAccess(path, false); err != nil {
+		return "", err
+	}
+	return upgradeFileID(path, info)
 }
 
-type upgradeSelection struct {
-	Import    usageImport
-	Published time.Time
+func writeUpgradeReceipt(path string, value usageImport) (result error) {
+	f, err := os.CreateTemp(filepath.Dir(path), ".pending-*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer func() {
+		if tmp != "" {
+			result = errors.Join(result, os.Remove(tmp))
+		}
+	}()
+	if err = restrictNewRecoveryMarker(tmp); err == nil {
+		err = json.NewEncoder(f).Encode(value)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	if _, err = privateImportID(tmp); err != nil {
+		return err
+	}
+	if err = os.Rename(tmp, path); err != nil {
+		return err
+	}
+	tmp = ""
+	return syncParentDirectory(path)
 }
 
 func readUpgradeReceipt(path string, value any) error {
@@ -67,157 +105,114 @@ func readUpgradeReceipt(path string, value any) error {
 	return nil
 }
 
-func checkFailedCaptures(root string) error {
-	entries, err := os.ReadDir(root)
+func selectedUsage(source string) (*usageImport, error) {
+	root := upgradeDirectory(source)
+	if err := privateRecoveryDir(root); err != nil {
+		return nil, err
+	}
+	m := new(usageImport)
+	if absentRecoveryFile(root+".selected") != nil {
+		if absentRecoveryFile(filepath.Join(root, "selection.json")) != nil {
+			return nil, errRecoveryJournal
+		}
+		// Earlier builds published a dated store and two identical activation records.
+		var old struct {
+			Import struct {
+				ID, Source, Destination, DestinationID string
+				Reference                              time.Time
+			}
+		}
+		var raw, committed json.RawMessage
+		if readUpgradeReceipt(root+".selected", &raw) != nil || readUpgradeReceipt(filepath.Join(root, "activated.json"), &committed) != nil || !bytes.Equal(raw, committed) || json.Unmarshal(raw, &old) != nil {
+			return nil, errRecoveryJournal
+		}
+		prev := old.Import
+		if prev.Destination != source+"."+prev.Reference.UTC().Format("20060102")+"."+prev.ID+".db" {
+			return nil, errRecoveryIdentity
+		}
+		m.ID, m.Source, m.Destination, m.DestinationID, m.Status = prev.ID, prev.Source, prev.Destination, prev.DestinationID, "complete"
+	} else {
+		if err := readUpgradeReceipt(filepath.Join(root, "selection.json"), m); err != nil {
+			return nil, err
+		}
+		if m.Destination != filepath.Join(root, "usage.db") || m.SourceID == "" || m.SourceID == m.DestinationID || m.Sequence < 0 || m.Skipped < 0 || m.Status != "pending" && m.Status != "partial" && m.Status != "complete" {
+			return nil, errRecoveryJournal
+		}
+	}
+	if !validRecoveryID(m.ID) || m.Source != source {
+		return nil, errRecoveryIdentity
+	}
+	if id, err := privateImportID(m.Destination); err != nil || id != m.DestinationID {
+		return nil, errors.Join(errUsageOwnerIdentity, err)
+	}
+	return m, nil
+}
+
+// Publish the directory and its binding together, before the first live write.
+func (u *usageUpgrade) publish(ctx context.Context, m *usageImport, state recoveryState) error {
+	root := upgradeDirectory(m.Source)
+	stage := root + ".pending-" + u.id
+	if err := createRecoveryDirectory(stage); err != nil {
+		return err
+	}
+	path := filepath.Join(stage, "usage.db")
+	db, err := openSQLiteDatabase(path, "WAL")
 	if err != nil {
 		return err
 	}
-	for _, entry := range entries {
-		if entry.Name() == "source.json" {
-			continue
+	if err = state.write(db); err == nil {
+		err = checkImportWriter(ctx, db)
+	}
+	if err = errors.Join(err, closeRecoveryDB(db)); err != nil {
+		return err
+	}
+	if err = restrictNewRecoveryMarker(path); err != nil {
+		return err
+	}
+	if m.DestinationID, err = privateImportID(path); err != nil {
+		return err
+	}
+	if err = withRecoverySnapshot(path, func(tx *sql.Tx) error {
+		_, got, e := readRecoveryLayout(tx)
+		if e != nil {
+			return e
 		}
-		if !validRecoveryID(entry.Name()) || !entry.IsDir() {
-			return errRecoveryIdentity
+		state.Policy = recoveryPolicyVersion
+		if !reflect.DeepEqual(got, state) {
+			return errCriticalSQLiteState
 		}
-		dir := filepath.Join(root, entry.Name())
-		if err = privateRecoveryDir(dir); err != nil {
-			return err
-		}
-		files, err := os.ReadDir(dir)
-		if err != nil {
-			return err
-		}
-		for _, file := range files {
-			switch file.Name() {
-			case "snapshot.db", "snapshot.db-journal", "snapshot.db-wal", "snapshot.db-shm":
-				if _, err = privateImportID(filepath.Join(dir, file.Name())); err != nil {
-					return err
-				}
-			default:
-				return errRecoveryIdentity
-			}
-		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err = writeUpgradeReceipt(filepath.Join(stage, "selection.json"), *m); err != nil {
+		return err
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if err = verifySnapshotIdentity(m.Source, u.original); err != nil {
+		return err
+	}
+	if err = renameLegacyNoReplace(stage, root); err != nil {
+		return err
+	}
+	return syncParentDirectory(root)
+}
+
+func checkImportWriter(ctx context.Context, db *sql.DB) error {
+	var mode string
+	var synchronous, keys int
+	if err := db.QueryRowContext(ctx, "SELECT journal_mode,synchronous,foreign_keys FROM pragma_journal_mode,pragma_synchronous,pragma_foreign_keys").Scan(&mode, &synchronous, &keys); err != nil {
+		return err
+	}
+	if mode != "wal" || synchronous != 2 || keys != 1 {
+		return errRecoveryIdentity
 	}
 	return nil
 }
 
-func (u *usageUpgrade) prepare(ctx context.Context, source upgradeSource, attempt int) (*usageImport, bool, error) {
-	root := upgradeDirectory(source.Path)
-	binding := filepath.Join(root, "source.json")
-	if err := privateRecoveryDir(root); errors.Is(err, os.ErrNotExist) {
-		if err = absentRecoveryFile(root + ".selected"); err != nil {
-			return nil, false, err
-		}
-		if err = createRecoveryDirectory(root); err != nil {
-			return nil, false, err
-		}
-		if err = syncParentDirectory(root); err != nil {
-			return nil, false, err
-		}
-		if err = writeUpgradeReceipt(binding, source); err != nil {
-			return nil, false, err
-		}
-	} else if err != nil {
-		return nil, false, err
-	}
-	var bound upgradeSource
-	if err := readUpgradeReceipt(binding, &bound); err != nil || bound != source {
-		return nil, false, errors.Join(errUsageOwnerIdentity, err)
-	}
-	var capture upgradeCapture
-	captured := filepath.Join(root, "captured.json")
-	selected := root + ".selected"
-	committed := filepath.Join(root, "activated.json")
-	fresh := absentRecoveryFile(captured) == nil
-	if fresh {
-		if err := absentRecoveryFile(selected); err != nil {
-			return nil, false, err
-		}
-		if err := absentRecoveryFile(committed); err != nil {
-			return nil, false, err
-		}
-		if err := checkFailedCaptures(root); err != nil {
-			return nil, false, err
-		}
-		stageID := u.id
-		if attempt > 1 {
-			stageID = diagnosticOperationID()
-		}
-		snapshot, err := u.capture(ctx, stageID, attempt)
-		if err != nil {
-			return nil, false, err
-		}
-		capture = upgradeCapture{Source: source, Attempt: stageID}
-		if capture.Identity, err = privateImportID(snapshot); err != nil {
-			return nil, false, err
-		}
-		if capture.File, err = recoveryFingerprint(snapshot); err != nil || !capture.File.Present {
-			return nil, false, errors.Join(errRecoveryIdentity, err)
-		}
-		if err = writeUpgradeReceipt(captured, capture); err != nil {
-			return nil, false, err
-		}
-	}
-	var receipt upgradeCapture
-	if err := readUpgradeReceipt(captured, &receipt); err != nil || fresh && receipt != capture {
-		return nil, false, errors.Join(errRecoveryIdentity, err)
-	}
-	capture = receipt
-	if capture.Source != source || !validRecoveryID(capture.Attempt) || !capture.File.Present {
-		return nil, false, errRecoveryIdentity
-	}
-	if absentRecoveryFile(selected) != nil {
-		var selection upgradeSelection
-		if err := readUpgradeReceipt(selected, &selection); err != nil || !validRecoveryID(selection.Import.ID) || selection.Published.IsZero() {
-			return nil, false, errors.Join(errRecoveryJournal, err)
-		}
-		m := selection.Import
-		if m.Source != source.Path || m.SourceID != source.Identity || m.CaptureID != capture.Attempt ||
-			m.SnapshotID != capture.Identity || m.Snapshot != capture.File || m.Destination != source.Path+"."+m.Reference.UTC().Format("20060102")+"."+m.ID+".db" ||
-			m.Checked.Before(m.Reference) || m.Checked.After(selection.Published) || !m.Sealed.Present || m.DestinationID == m.SourceID || m.DestinationID == m.SnapshotID {
-			return nil, false, errRecoveryIdentity
-		}
-		if err := m.checkDestination(); err != nil {
-			return nil, false, err
-		}
-		if absentRecoveryFile(committed) == nil {
-			if err := matchesRecoveryFile(m.Destination, m.Sealed); err != nil {
-				return nil, false, err
-			}
-			if err := syncParentDirectory(selected); err != nil {
-				return nil, false, err
-			}
-			if err := writeUpgradeReceipt(committed, selection); err != nil {
-				return nil, false, err
-			}
-		}
-		var active upgradeSelection
-		if err := readUpgradeReceipt(committed, &active); err != nil || !reflect.DeepEqual(active, selection) {
-			return nil, false, errors.Join(errRecoveryJournal, err)
-		}
-		u.mu.Lock()
-		u.generation = m.ID
-		u.mu.Unlock()
-		return &m, true, nil
-	}
-	if err := absentRecoveryFile(committed); err != nil {
-		return nil, false, err
-	}
-	u.mu.Lock()
-	if !u.stopped {
-		u.phase = "copy"
-	}
-	u.mu.Unlock()
-	u.log("captured", "captured", nil)
-	m, err := u.buildImport(ctx, capture, time.Now().UTC(), attempt, fresh)
-	return m, false, err
-}
-
-// Every updated image takes this exclusive lock before touching B and keeps it through the last SQLite close.
-func (u *usageUpgrade) resume(ctx context.Context, attempt int) (result error) {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+func (u *usageUpgrade) resume(ctx context.Context) (result error) {
 	if u.admissionErr != nil {
 		return u.admissionErr
 	}
@@ -225,140 +220,122 @@ func (u *usageUpgrade) resume(ctx context.Context, attempt int) (result error) {
 	if err != nil {
 		return err
 	}
-	if err = verifySnapshotIdentity(source, u.original); err != nil {
-		return err
-	}
-	id, err := upgradeFileID(source, u.original)
-	if err != nil {
-		return err
-	}
 	root := upgradeDirectory(source)
-	// An unreleased updated peer is not evidence of legacy storage.
-	if !u.cold && absentRecoveryFile(filepath.Join(root, "captured.json")) == nil && privateRecoveryDir(root) == nil {
-		image, ownerErr := residentLegacyImage()
-		u.cold = (ownerErr == errLegacyOwner && image.peers == 0) || allStorageReleased(image)
+	fresh := absentRecoveryFile(root) == nil
+	if fresh {
+		if err = absentRecoveryFile(root + ".selected"); err != nil {
+			return err
+		}
+		if err = absentRecoveryFile(root + ".lock"); err != nil {
+			return err
+		}
 	}
-	if u.cold {
-		guard, err := acquireUsageFileLock(source)
+	var guard *usageFileLock
+	defer func() { result = errors.Join(result, guard.Close()) }()
+	var store *usageStore
+	var m *usageImport
+	activate := func() error {
+		guard, err = acquireStorageSidecar(root + ".lock")
 		if err != nil {
 			return err
 		}
-		defer func() { result = errors.Join(result, guard.Close()) }()
-		if err = verifySnapshotIdentity(source, u.original); err != nil {
+		m, err = selectedUsage(source)
+		if err != nil {
 			return err
 		}
-	} else if _, statErr := os.Lstat(root); errors.Is(statErr, os.ErrNotExist) {
-		image, ownerErr := residentLegacyImage()
-		if ownerErr != nil {
-			return ownerErr
+		if fresh && (m.ID != u.id || m.Status != "pending") {
+			return errStaleActivation
 		}
-		if ownerErr = image.verify(); ownerErr != nil {
-			return ownerErr
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-	} else if statErr != nil {
-		return statErr
-	} else if err = privateRecoveryDir(root); err != nil {
-		return err
-	}
-	guard, err := acquireStorageSidecar(root + ".lock")
-	if err != nil {
-		if errors.Is(err, errUsageOwnerBusy) && !errors.Is(err, errUsageOwnerClose) {
-			return errUsageOwnerBusy
+		if err := syncParentDirectory(root); err != nil {
+			return err
 		}
-		return err
-	}
-	defer func() {
-		if guard != nil && !errors.Is(result, errUsageOwnerClose) && !errors.Is(result, errLegacyCleanup) {
-			if closeErr := guard.Close(); closeErr != nil {
-				result = errors.Join(result, errUsageOwnerClose, closeErr)
+		if err := syncParentDirectory(filepath.Join(root, "selection.json")); err != nil {
+			return err
+		}
+		if err := rejectOfflineArtifacts(m.Destination); err != nil {
+			return err
+		}
+		store, err = openUsageStore(m.Destination)
+		if err != nil {
+			return err
+		}
+		h := store.current.Load()
+		h.upgradeGuard = guard
+		guard = nil
+		id, e := privateImportID(m.Destination)
+		if e != nil || id != m.DestinationID || h.path != m.Destination {
+			return errors.Join(errUsageOwnerIdentity, e, store.Close())
+		}
+		if m.Status == "pending" {
+			var high int64
+			if e = h.db.QueryRowContext(ctx, "SELECT next_sequence FROM store_state").Scan(&high); e != nil || high < m.Sequence {
+				return errors.Join(errCriticalSQLiteState, e, store.Close())
 			}
 		}
-	}()
-	lockInfo, err := guard.file.Stat()
-	if err != nil {
-		return err
+		if e = u.activate(ctx, m, store); e != nil {
+			return errors.Join(e, store.Close())
+		}
+		u.log("ready", "resumed", nil)
+		return nil
 	}
-	lockID, err := upgradeFileID(root+".lock", lockInfo)
-	if err != nil {
-		return err
-	}
-	m, selected, err := u.prepare(ctx, upgradeSource{source, id, lockID}, attempt)
-	if err != nil {
-		return err
-	}
-	if err = m.checkDestination(); err != nil {
-		return err
-	}
-	if err = rejectSQLiteMigrationArtifacts(m.Destination); err != nil {
-		return err
-	}
-	for _, name := range []string{recoveryMarkerName(m.Destination), m.Destination + offlineRecoverySuffix} {
-		if err = absentRecoveryFile(name); err != nil {
+	if !fresh {
+		if err = activate(); err != nil || m.Status != "pending" {
 			return err
 		}
 	}
-	if current, e := privateImportID(root + ".lock"); e != nil || current != lockID {
-		return errors.Join(errUsageOwnerIdentity, e)
-	}
-	if !selected {
-		if err = matchesRecoveryFile(m.Destination, m.Sealed); err != nil {
-			return err
-		}
-		if err = ctx.Err(); err != nil {
-			return err
-		}
-		u.mu.Lock()
-		if u.stopped {
-			u.mu.Unlock()
-			return context.Canceled
-		}
-		u.phase = "activation"
-		selection := upgradeSelection{*m, time.Now().UTC()}
-		if selection.Published.Before(m.Checked) {
-			err = errRecoveryIdentity
+	var outcome usageImport
+	err = u.withLegacy(ctx, source, func(q usageQuery, id string) error {
+		if fresh {
+			schema, e := q.schema()
+			if e != nil {
+				return e
+			}
+			if !schema["released_state_before_policy"] {
+				return errCriticalSQLiteState
+			}
+			state, e := q.settings(schema)
+			if e != nil {
+				return e
+			}
+			m = &usageImport{ID: u.id, Source: source, SourceID: id, Sequence: state.Sequence, Status: "pending", Destination: filepath.Join(root, "usage.db")}
+			if e = u.publish(ctx, m, state); e != nil {
+				return e
+			}
+			if e = activate(); e != nil {
+				return e
+			}
 		} else {
-			err = writeUpgradeReceipt(root+".selected", selection)
+			v, e := q.singleton("SELECT next_sequence FROM store_state", 1)
+			if e != nil {
+				return e
+			}
+			if high, ok := v[0].(int64); !ok || high < m.Sequence {
+				return errUsageOwnerIdentity
+			}
 		}
-		u.mu.Unlock()
-		if err != nil {
-			return err
-		}
-		u.log("activation", "published", nil)
-		if err = writeUpgradeReceipt(filepath.Join(root, "activated.json"), selection); err != nil {
-			return err
-		}
+		outcome = *m
+		return u.importRequests(ctx, store, q, &outcome)
+	})
+	if !fresh && outcome.ID == "" && (isSQLiteCorruption(err) || sqliteNotDatabase(err)) {
+		outcome = *m
+		outcome.Status = "partial"
+	} else if err != nil {
+		return err
 	}
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	if err = m.checkDestination(); err != nil {
+	if err = writeUpgradeReceipt(filepath.Join(root, "selection.json"), outcome); err != nil {
 		return err
 	}
-	if err = syncParentDirectory(filepath.Join(root, "activated.json")); err != nil {
-		return err
-	}
-	store, err := openUsageStore(m.Destination, defaultRetentionDays)
-	if err != nil {
-		return err
-	}
-	h := store.current.Load()
-	h.upgradeGuard = guard
-	guard = nil
-	defer func() {
-		if result != nil {
-			result = errors.Join(result, store.Close())
-		}
-	}()
-	if h.path != m.Destination {
-		return errRecoveryIdentity
-	}
-	if err = h.verifyIdentity(); err != nil {
-		return err
-	}
-	if err = m.checkDestination(); err != nil {
-		return err
-	}
-	return u.activate(ctx, m, store)
+	u.mu.Lock()
+	u.phase, u.skipped = outcome.Status, outcome.Skipped
+	u.mu.Unlock()
+	u.log("history", outcome.Status, nil)
+	return nil
 }
 
 func (u *usageUpgrade) activate(ctx context.Context, m *usageImport, store *usageStore) error {
@@ -383,8 +360,14 @@ func (u *usageUpgrade) activate(ctx context.Context, m *usageImport, store *usag
 		return errStaleActivation
 	}
 	fresh := p.withResumedTracking(store, time.Now().UTC())
-	fresh.generation = m
-	u.phase, u.snapshot, u.verified = "ready", m.snapshot(), m
+	u.phase, u.verified, u.skipped = m.Status, m, m.Skipped
 	modelRouterABIState.plugin = fresh
 	return nil
+}
+
+// A fresh plugin value keeps in-flight requests bound to their original storage and attribution state.
+func (p *modelRouterPlugin) withResumedTracking(store *usageStore, since time.Time) *modelRouterPlugin {
+	return &modelRouterPlugin{config: p.config, catalog: p.catalog, runtime: p.runtime, store: store,
+		attribution: newAttributionTracker(nil), modelsDevFetcher: p.modelsDevFetcher, priceSync: p.priceSync,
+		history: p.upgrade, trackingSince: since.UTC()}
 }

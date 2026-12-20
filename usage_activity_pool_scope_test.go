@@ -14,7 +14,7 @@ func TestSQLiteLocalActivityOwnerIsScopedToItsRetainedPool(t *testing.T) {
 	pathA, pathB := filepath.Join(root, "a.db"), filepath.Join(root, "b.db")
 	open := func(path string) *usageStore {
 		t.Helper()
-		store, err := openUsageStore(path, 30)
+		store, err := openUsageStore(path)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -92,7 +92,7 @@ func TestSQLiteLocalActivityOwnerIsScopedToItsRetainedPool(t *testing.T) {
 		WHERE id=? AND heartbeat_ns>0 AND heartbeat_ns<?`, ownerID, now.Add(-activityLease).UnixNano()); got != 1 {
 		t.Fatal("B must inherit a stale persisted heartbeat independent of A's live registration")
 	}
-	if err := writer.Reconfigure(pathB, 30); err != nil {
+	if err := writer.Reconfigure(pathB); err != nil {
 		t.Fatal(err)
 	}
 	if writer.db != other.db {

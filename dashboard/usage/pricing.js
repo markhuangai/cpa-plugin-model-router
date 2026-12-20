@@ -172,7 +172,7 @@ function openResetDialog(){
 }
 async function resetUsage(){
   const confirmation=document.getElementById('reset-confirmation').value;
-  if(confirmation!=='reset')return;
+  if(confirmation!=='reset'||document.getElementById('usage-reset').disabled)return;
   const button=document.getElementById('reset-confirm');button.disabled=true;document.getElementById('reset-error').textContent='';
   try{
     await requestManagementJSON(USAGE_API+'/reset',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirm:'reset'})});

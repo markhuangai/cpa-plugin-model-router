@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"os"
 	"syscall"
-
-	"golang.org/x/sys/unix"
 )
 
 func upgradeFileID(_ string, info os.FileInfo) (string, error) {
@@ -16,12 +14,4 @@ func upgradeFileID(_ string, info os.FileInfo) (string, error) {
 		return "", errUsageOwnerIdentity
 	}
 	return fmt.Sprintf("%x-%x", st.Dev, st.Ino), nil
-}
-
-func upgradeFreeBytes(dir string) (uint64, error) {
-	var fs unix.Statfs_t
-	if err := unix.Statfs(dir, &fs); err != nil {
-		return 0, err
-	}
-	return uint64(fs.Bavail) * uint64(fs.Bsize), nil
 }

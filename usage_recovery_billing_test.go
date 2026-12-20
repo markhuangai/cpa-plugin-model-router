@@ -112,7 +112,7 @@ func TestSQLiteSavedPriceLookupDecisionsMustSurviveRecovery(t *testing.T) {
 			recoveryFixtureClose(t, db)
 
 			before := snapshotRecoveryFiles(t, dir)
-			s, err := openUsageStore(path, 30)
+			s, err := openUsageStore(path)
 			if tc.valid {
 				if err != nil {
 					t.Fatal(err)

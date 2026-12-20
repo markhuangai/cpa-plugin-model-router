@@ -106,9 +106,9 @@ func legacyBindingError(rc int) error {
 	}
 }
 
-func legacyCloseError(finish, src, dst, unload int) error {
+func legacyCloseError(src, dst, unload int) error {
 	var err error
-	for _, rc := range []int{finish, src, dst} {
+	for _, rc := range []int{src, dst} {
 		if rc != 0 {
 			err = errors.Join(err, legacySQLiteError(C.int(rc)))
 		}
@@ -117,41 +117,22 @@ func legacyCloseError(finish, src, dst, unload int) error {
 		err = errors.Join(err, errors.New("legacy unload failed"))
 	}
 	if err != nil {
-		return fmt.Errorf("legacy cleanup finish=%d source=%d destination=%d unload=%d: %w", finish, src, dst, unload, err)
+		return fmt.Errorf("legacy cleanup source=%d destination=%d unload=%d: %w", src, dst, unload, err)
 	}
 	return nil
 }
 
-func (o *snapshotObservation) closeLegacyBackup(b *C.legacy_backup, err *error) {
-	switch b.vfs {
-	case 1:
-		o.vfs = "unix"
-	case -1:
-		o.vfs = "unsupported"
-	}
-	switch b.journal {
-	case 1:
-		o.journal = "wal"
-	case 2:
-		o.journal = "delete"
-	case 3:
-		o.journal = "other"
-	}
-	step := int(b.step_rc)
+func closeLegacyReader(b *C.legacy_reader, err *error) {
 	rc := C.legacyClose(b)
-	if repeatedBackupFailure(step, int(rc.finish)) {
-		rc.finish = 0
-	}
-	o.cleanup = "complete"
-	*err = snapshotCleanup(*err, legacyCloseError(int(rc.finish), int(rc.src), int(rc.dst), int(rc.unload)))
+	*err = snapshotCleanup(*err, legacyCloseError(int(rc.src), int(rc.dst), int(rc.unload)))
 }
 
-func (image legacyImage) backup(ctx context.Context, source, target string, o *snapshotObservation) (err error) {
-	b := (*C.legacy_backup)(C.calloc(1, C.sizeof_legacy_backup))
+func (image legacyImage) read(ctx context.Context, source string, visit func(usageQuery) error) (err error) {
+	b := (*C.legacy_reader)(C.calloc(1, C.sizeof_legacy_reader))
 	if b == nil {
 		return errLegacyOwner
 	}
-	defer o.closeLegacyBackup(b, &err)
+	defer closeLegacyReader(b, &err)
 	_, _, id := sqlite3.Version()
 	path, version := C.CString(image.path), C.CString(id)
 	defer C.free(unsafe.Pointer(path))
@@ -159,36 +140,54 @@ func (image legacyImage) backup(ctx context.Context, source, target string, o *s
 	if err = legacyBindingError(int(C.bindLegacy(b, path, C.uintptr_t(image.base), version, 1))); err != nil {
 		return err
 	}
-	src, dst := C.CString(source), C.CString(target)
+	src := C.CString(source)
 	defer C.free(unsafe.Pointer(src))
-	defer C.free(unsafe.Pointer(dst))
+
 	vfs := C.CString("unix")
 	defer C.free(unsafe.Pointer(vfs))
 	if rc := C.legacyOpen(b, src, 1, vfs); rc != 0 {
 		return fmt.Errorf("open legacy source: %w", legacySQLiteError(rc))
 	}
-	if rc := C.legacyOpen(b, dst, 0, vfs); rc != 0 {
-		return fmt.Errorf("open private snapshot: %w", legacySQLiteError(rc))
-	}
-	if o.pageLimit > 0 {
-		limit := C.CString(fmt.Sprintf("PRAGMA max_page_count=%d", o.pageLimit))
-		defer C.free(unsafe.Pointer(limit))
-		if rc := C.legacyLimit(b, limit); rc != 0 {
+	return visit(func(sql string, n int, row func([]any) error) (err error) {
+		query := C.CString(sql)
+		defer C.free(unsafe.Pointer(query))
+		var stmt *C.sqlite3_stmt
+		if rc := C.legacyPrepare(b, query, &stmt); rc != 0 {
 			return legacySQLiteError(rc)
 		}
-	}
-	o.decision = "accepted"
-	if rc := C.legacyBegin(b); rc != 0 || b.copy == nil {
-		return fmt.Errorf("begin snapshot: %w", legacySQLiteError(rc))
-	}
-	return o.stepLegacyBackup(ctx, func() (bool, error) {
-		switch rc := C.legacyStep(b); rc {
-		case 101:
-			return true, nil
-		case 0:
-			return false, nil
-		default:
-			return false, fmt.Errorf("backup step: %w", legacySQLiteError(rc))
+		defer func() {
+			if rc := C.legacyFinalize(b, stmt); rc != 0 && err == nil {
+				err = legacySQLiteError(rc)
+			}
+		}()
+		values := make([]C.legacy_value, n)
+		fields := make([]any, n)
+		for ctx.Err() == nil {
+			switch rc := C.legacyRow(b, stmt, &values[0], C.int(n)); rc {
+			case 101:
+				return nil
+			case 100:
+			default:
+				return legacySQLiteError(rc)
+			}
+			for i, v := range values {
+				switch v.kind {
+				case 1:
+					fields[i] = int64(v.number)
+				case 3:
+					fields[i] = C.GoStringN((*C.char)(v.bytes), v.size)
+				case 4:
+					fields[i] = C.GoBytes(v.bytes, v.size)
+				case 5:
+					fields[i] = nil
+				default:
+					fields[i] = float64(0)
+				}
+			}
+			if err = row(fields); err != nil {
+				return err
+			}
 		}
+		return ctx.Err()
 	})
 }

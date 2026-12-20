@@ -8,18 +8,18 @@ package main
 
 typedef struct sqlite3_stmt sqlite3_stmt;
 
-static int fixtureExec(legacy_backup *b,const char *sql) {
+static int fixtureExec(legacy_reader *b,const char *sql) {
     return b->exec(b->dst,sql,NULL,NULL,NULL);
 }
 
-static int fixtureCheckpoint(legacy_backup *b,uintptr_t base,int *frames,int *written) {
+static int fixtureCheckpoint(legacy_reader *b,uintptr_t base,int *frames,int *written) {
     int (*checkpoint)(sqlite3*,const char*,int,int*,int*) = legacySymbol(b->lib,base,"sqlite3_wal_checkpoint_v2");
     if (!checkpoint) return -1;
     return checkpoint(b->dst,"main",0,frames,written);
 }
 
 // Hold a real unfinished statement across close, then release it before dropping the loader reference.
-static int fixtureBusyClose(legacy_backup *b, uintptr_t base) {
+static int fixtureBusyClose(legacy_reader *b, uintptr_t base) {
     int (*prepare)(sqlite3*,const char*,int,sqlite3_stmt**,const char**) = legacySymbol(b->lib,base,"sqlite3_prepare_v2");
     int (*finalize)(sqlite3_stmt*) = legacySymbol(b->lib,base,"sqlite3_finalize");
     sqlite3_stmt *stmt = NULL;
@@ -30,17 +30,13 @@ static int fixtureBusyClose(legacy_backup *b, uintptr_t base) {
     return rc;
 }
 
-static int fixtureReadOnlyDestination(legacy_backup *b, const char *path) {
-    return b->open_v2(path, &b->dst, 0x2000000 | 0x10000 | 0x1000000 | 1, "unix");
-}
-
-static int fixtureContention(legacy_backup *b, const char *path) {
+static int fixtureContention(legacy_reader *b, const char *path) {
     int rc = b->open_v2(path, &b->src, 0x2000000 | 0x10000 | 0x1000000 | 2, "unix");
     if (rc || b->exec(b->src,"BEGIN IMMEDIATE",NULL,NULL,NULL)) return -1;
     return b->exec(b->dst,"BEGIN IMMEDIATE",NULL,NULL,NULL);
 }
 
-static int fixtureUniqueViolation(legacy_backup *b) {
+static int fixtureUniqueViolation(legacy_reader *b) {
     return b->exec(b->dst,"CREATE TEMP TABLE ids(id INTEGER PRIMARY KEY); INSERT INTO ids VALUES(1),(1)",NULL,NULL,NULL);
 }
 */
@@ -53,7 +49,7 @@ import (
 	"github.com/mattn/go-sqlite3"
 )
 
-func probeLegacyRuntime(image legacyImage, live, db, probe string, o *snapshotObservation) (err error) {
+func probeLegacyRuntime(image legacyImage, db, probe string) (err error) {
 	if err = image.verify(); err != nil {
 		return err
 	}
@@ -67,11 +63,11 @@ func probeLegacyRuntime(image legacyImage, live, db, probe string, o *snapshotOb
 	case "incompatible_thread_mode":
 		threads = 2
 	}
-	b := (*C.legacy_backup)(C.calloc(1, C.sizeof_legacy_backup))
+	b := (*C.legacy_reader)(C.calloc(1, C.sizeof_legacy_reader))
 	if b == nil {
 		return errors.New("cannot allocate runtime probe")
 	}
-	defer o.closeLegacyBackup(b, &err)
+	defer closeLegacyReader(b, &err)
 	library, id := C.CString(image.path), C.CString(source)
 	defer C.free(unsafe.Pointer(library))
 	defer C.free(unsafe.Pointer(id))
@@ -85,25 +81,6 @@ func probeLegacyRuntime(image legacyImage, live, db, probe string, o *snapshotOb
 	path, name := C.CString(db), C.CString(vfs)
 	defer C.free(unsafe.Pointer(path))
 	defer C.free(unsafe.Pointer(name))
-	if probe == "readonly_step" {
-		src := C.CString(live)
-		defer C.free(unsafe.Pointer(src))
-		if rc := C.legacyOpen(b, src, 1, name); rc != 0 {
-			return errors.New("cannot open fixture WAL source")
-		}
-		if rc := C.fixtureReadOnlyDestination(b, path); rc != 0 {
-			return errors.New("cannot open read-only destination")
-		}
-		if rc := C.legacyBegin(b); rc != 0 {
-			return errors.New("cannot start read-only backup")
-		}
-		o.decision = "accepted"
-		rc := C.legacyStep(b)
-		if rc&255 != 8 {
-			return errors.New("expected SQLITE_READONLY from backup step")
-		}
-		return legacySQLiteError(rc)
-	}
 	if rc := C.legacyOpen(b, path, 0, name); rc != 0 {
 		return legacySQLiteError(rc)
 	}
@@ -113,7 +90,7 @@ func probeLegacyRuntime(image legacyImage, live, db, probe string, o *snapshotOb
 		if rc != 5 {
 			return errors.New("expected SQLITE_BUSY on unfinished statement")
 		}
-		return snapshotCleanup(nil, legacyCloseError(0, 0, int(rc), 0))
+		return snapshotCleanup(nil, legacyCloseError(0, int(rc), 0))
 	case "contention":
 		rc := C.fixtureContention(b, path)
 		if rc != 5 {
@@ -127,7 +104,7 @@ func probeLegacyRuntime(image legacyImage, live, db, probe string, o *snapshotOb
 }
 
 type snapshotWriter struct {
-	b    *C.legacy_backup
+	b    *C.legacy_reader
 	base uintptr
 }
 
@@ -135,7 +112,7 @@ func openSnapshotWriter(image legacyImage, path string) (w *snapshotWriter, err 
 	if err = image.verify(); err != nil {
 		return nil, err
 	}
-	b := (*C.legacy_backup)(C.calloc(1, C.sizeof_legacy_backup))
+	b := (*C.legacy_reader)(C.calloc(1, C.sizeof_legacy_reader))
 	if b == nil {
 		return nil, errors.New("cannot allocate writer")
 	}
@@ -175,5 +152,5 @@ func (w *snapshotWriter) checkpoint() (int, int, error) {
 
 func (w *snapshotWriter) close() error {
 	rc := C.legacyClose(w.b)
-	return legacyCloseError(int(rc.finish), int(rc.src), int(rc.dst), int(rc.unload))
+	return legacyCloseError(int(rc.src), int(rc.dst), int(rc.unload))
 }

@@ -83,7 +83,7 @@ func TestSQLiteWindowsRejectsKnownHeaderWithBroadFileACL(t *testing.T) {
 	if !errors.Is(verifyRecoveryPrivateDescriptor(desc, true), errRecoveryPrivacy) {
 		t.Fatal("fixture has no broad file ACL")
 	}
-	store, err := openUsageStore(path, defaultRetentionDays)
+	store, err := openUsageStore(path)
 	if store != nil {
 		_ = store.Close()
 		t.Fatal("valid lock with a broad ACL was used to open SQLite")

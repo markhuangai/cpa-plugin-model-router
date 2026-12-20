@@ -28,9 +28,6 @@ func (p *modelRouterPlugin) RegisterModels(_ context.Context, _ pluginapi.ModelR
 	}
 	if !p.quiesced.Load() {
 		p.upgrade.start()
-		if p.generation != nil && p.gap.refreshReported.CompareAndSwap(false, true) {
-			logModelRouterEvent("", "info", "model_router.storage.migration", map[string]any{"phase": "selection", "outcome": "already_started", "operation_id": p.gap.id, "store_generation": p.generation.ID, "tracking": true, "editable": true})
-		}
 	}
 	if !p.config.Enabled {
 		return response, nil
