@@ -98,11 +98,39 @@ func (u *usageUpgrade) log(phase, outcome string, err error) {
 			fields["cause"] = "unsupported_legacy_journal"
 		} else if errors.Is(err, errLegacyOwner) {
 			fields["cause"] = "unverified_legacy_owner"
+			fields["owner_check"] = legacyOwnerCheck(err)
 		}
 	} else if outcome == "partial" {
 		level = "warn"
 	}
 	logModelRouterEvent("", level, "model_router.storage.migration", fields)
+}
+
+// Report the failed check without disclosing library paths or hashes.
+func legacyOwnerCheck(err error) string {
+	switch {
+	case errors.Is(err, errLegacyPeer):
+		return "peer_not_released"
+	case errors.Is(err, errLegacyPath):
+		if errors.Is(err, os.ErrNotExist) {
+			return "shadow_missing"
+		}
+		return "shadow_unavailable"
+	case errors.Is(err, errLegacyMapping):
+		return "mapping_mismatch"
+	case errors.Is(err, errLegacyDigest):
+		return "digest_mismatch"
+	case errors.Is(err, errLegacySymbols):
+		return "symbol_origin"
+	case errors.Is(err, errLegacyBuild):
+		return "sqlite_build"
+	case errors.Is(err, errLegacyThread):
+		return "sqlite_thread_mode"
+	case errors.Is(err, errLegacyVFS):
+		return "sqlite_vfs"
+	default:
+		return "owner_unverified"
+	}
 }
 
 func (u *usageUpgrade) start() {

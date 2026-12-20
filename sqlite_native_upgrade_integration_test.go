@@ -88,7 +88,11 @@ func TestSQLiteNativeWriterExclusion(t *testing.T) {
 			})
 		}
 	})
-	t.Run("published", func(t *testing.T) { exerciseSQLiteHotSwap(t, router, "0.7.1", true, release, nil) })
+	publishedSwap := func(t *testing.T, rc1 []byte) {
+		t.Run("absolute", func(t *testing.T) { exerciseSQLiteHotSwap(t, router, "0.7.1", true, release, rc1, false) })
+		t.Run("relative", func(t *testing.T) { exerciseSQLiteHotSwap(t, router, "0.7.1", true, release, rc1, true) })
+	}
+	t.Run("published", func(t *testing.T) { publishedSwap(t, nil) })
 	t.Run("repeated_legacy", func(t *testing.T) {
 		if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
 			t.Skip("published RC.1 Linux amd64 regression")
@@ -109,8 +113,8 @@ func TestSQLiteNativeWriterExclusion(t *testing.T) {
 		if closeErr := r.Close(); err != nil || closeErr != nil {
 			t.Fatal(err, closeErr)
 		}
-		t.Run("direct", func(t *testing.T) { exerciseSQLiteHotSwap(t, router, "0.7.1", true, release, []byte{}) })
-		t.Run("rollback", func(t *testing.T) { exerciseSQLiteHotSwap(t, router, "0.7.1", true, release, rc1) })
+		t.Run("direct", func(t *testing.T) { publishedSwap(t, []byte{}) })
+		t.Run("rollback", func(t *testing.T) { publishedSwap(t, rc1) })
 	})
 }
 

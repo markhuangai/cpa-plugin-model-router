@@ -31,7 +31,7 @@ func TestSQLiteHotSwapPreservesHealthyDatabaseWithCLIProxyAPI(t *testing.T) {
 	t.Setenv("GOENV", "off")
 	t.Setenv("GOFLAGS", "")
 	t.Run("candidate_to_candidate", func(t *testing.T) {
-		exerciseSQLiteHotSwap(t, ".", pluginVersion, false, nil, nil)
+		exerciseSQLiteHotSwap(t, ".", pluginVersion, false, nil, nil, false)
 	})
 	t.Run("v071_to_candidate_with_ordinary_request_held", func(t *testing.T) {
 		source := os.Getenv("MODEL_ROUTER_V071_SOURCE")
@@ -39,7 +39,7 @@ func TestSQLiteHotSwapPreservesHealthyDatabaseWithCLIProxyAPI(t *testing.T) {
 			t.Skip("set MODEL_ROUTER_V071_SOURCE to the clean exact v0.7.1 checkout")
 		}
 		root := verifiedV071FixtureSource(t, source)
-		exerciseSQLiteHotSwap(t, root, "0.7.1", true, nil, nil)
+		exerciseSQLiteHotSwap(t, root, "0.7.1", true, nil, nil, false)
 		verifiedV071FixtureSource(t, root)
 	})
 }
@@ -76,11 +76,11 @@ func verifiedUpgradeSource(t *testing.T, source, commit string) string {
 	return root
 }
 
-func exerciseSQLiteHotSwap(t *testing.T, source, oldVersion string, legacy bool, published, rc1 []byte) {
+func exerciseSQLiteHotSwap(t *testing.T, source, oldVersion string, legacy bool, published, rc1 []byte, relative bool) {
 	t.Helper()
 	nextVersion, buildTag, storeVersion := "9.90.2", "", "9.90.2"
 	if rc1 != nil {
-		nextVersion, buildTag, storeVersion = "0.8.0", "v0.8.0-rc.2", "0.8.0-rc.2"
+		nextVersion, buildTag, storeVersion = "0.8.0", "v0.8.0-rc.3", "0.8.0-rc.3"
 	}
 	if oldVersion == nextVersion {
 		t.Fatal("the two fixture versions must be distinct")
@@ -90,7 +90,7 @@ func exerciseSQLiteHotSwap(t *testing.T, source, oldVersion string, legacy bool,
 	if legacy {
 		releaseVersion = oldVersion
 	}
-	f := launchRoutingFixture(t, source, releaseVersion, fmt.Sprintf(`
+	f := launchRoutingFixtureWithDir(t, source, releaseVersion, fmt.Sprintf(`
       data_path: %q
       retention_days: 365
       routes:
@@ -100,7 +100,7 @@ func exerciseSQLiteHotSwap(t *testing.T, source, oldVersion string, legacy bool,
           targets: [{provider: openai-compatible-west, model: held}]
         - alias: after-update
           targets: [{provider: openai-compatible-west, model: sibling}]
-`, path), published)
+`, path), published, relative)
 	dir := filepath.Dir(f.config)
 	staged := filepath.Join(dir, "next"+sharedLibraryExtension())
 	args := []string{"build", "-buildmode=c-shared"}

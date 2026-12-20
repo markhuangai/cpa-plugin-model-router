@@ -492,6 +492,11 @@ func newRoutingFixtureFrom(t *testing.T, routerSource, releaseVersion, routes st
 
 func launchRoutingFixture(t *testing.T, routerSource, releaseVersion, routes string, published []byte) *routingFixture {
 	t.Helper()
+	return launchRoutingFixtureWithDir(t, routerSource, releaseVersion, routes, published, false)
+}
+
+func launchRoutingFixtureWithDir(t *testing.T, routerSource, releaseVersion, routes string, published []byte, relative bool) *routingFixture {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("native fixtures use Unix")
 	}
@@ -618,6 +623,9 @@ data: [DONE]
 	t.Cleanup(provider.Close)
 	port := reserveLocalPort(t)
 	config := filepath.Join(dir, "config.yaml")
+	if relative {
+		pluginDir = "plugins" // CPA runs with the fixture directory as its working directory.
+	}
 	raw := fmt.Sprintf(`config-version: 8
 server:
   host: "127.0.0.1"
