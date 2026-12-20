@@ -23,15 +23,16 @@ var errUsageOwnerClose = errors.New("usage database did not close cleanly")
 // This pool registry belongs only to SQLite. It never gates plugin loading,
 // route admission, configuration changes, queued usage, or SDK unload.
 type usageDatabaseHandle struct {
-	path, id    string
-	db          *sql.DB
-	file        os.FileInfo
-	guard       *usageFileLock
-	maintenance *retentionMaintenance
-	warning     atomic.Bool
-	refs        int
-	transition  chan struct{}
-	poisoned    bool
+	path, id     string
+	db           *sql.DB
+	file         os.FileInfo
+	guard        *usageFileLock
+	upgradeGuard *usageFileLock
+	maintenance  *retentionMaintenance
+	warning      atomic.Bool
+	refs         int
+	transition   chan struct{}
+	poisoned     bool
 }
 
 var usageHandles = struct {
@@ -440,7 +441,10 @@ func (h *usageDatabaseHandle) close() error {
 	if h.maintenance != nil {
 		h.maintenance.stopAndWait()
 	}
-	return closeUsageWithGuard(h.db, h.guard)
+	if err := closeUsageWithGuard(h.db, h.guard); err != nil {
+		return err
+	}
+	return h.upgradeGuard.Close()
 }
 func closeUsageWithGuard(db *sql.DB, guard *usageFileLock) error {
 	if db != nil {

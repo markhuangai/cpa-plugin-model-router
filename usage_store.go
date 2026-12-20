@@ -27,6 +27,8 @@ var errPriceRevisionConflict = errors.New("model price revision conflict")
 var errUsageHistoryCleared = errors.New("routing history was cleared before usage arrived")
 
 type usageStore struct {
+	admissions     sync.RWMutex
+	drained        atomic.Bool
 	transition     sync.Mutex
 	current        atomic.Pointer[usageDatabaseHandle]
 	mu             sync.RWMutex

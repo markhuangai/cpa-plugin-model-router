@@ -475,6 +475,11 @@ func newRoutingFixture(t *testing.T, routes string) *routingFixture {
 }
 func newRoutingFixtureFrom(t *testing.T, routerSource, releaseVersion, routes string) *routingFixture {
 	t.Helper()
+	return launchRoutingFixture(t, routerSource, releaseVersion, routes, nil)
+}
+
+func launchRoutingFixture(t *testing.T, routerSource, releaseVersion, routes string, published []byte) *routingFixture {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("native fixtures use Unix")
 	}
@@ -497,7 +502,11 @@ func newRoutingFixtureFrom(t *testing.T, routerSource, releaseVersion, routes st
 	if releaseVersion != "" {
 		args = append(args, "-trimpath", "-ldflags", "-s -w -X main.pluginVersion="+releaseVersion)
 	}
-	runSmokeCommand(t, routerSource, "go", append(args, "-o", artifact, ".")...)
+	if published != nil {
+		recoveryFixtureWriteNew(t, artifact, published)
+	} else {
+		runSmokeCommand(t, routerSource, "go", append(args, "-o", artifact, ".")...)
+	}
 	runSmokeCommand(t, source, "go", "build", "-o", binary, "./cmd/server")
 	var lock sync.Mutex
 	var calls []string
@@ -578,6 +587,14 @@ func newRoutingFixtureFrom(t *testing.T, routerSource, releaseVersion, routes st
 			if body.Model == "detach" {
 				<-r.Context().Done()
 				close(cancelled)
+			} else if body.Model == "sibling" {
+				_, _ = fmt.Fprintf(w, `data: {"id":"fixture","object":"chat.completion.chunk","model":%q,"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: {"id":"fixture","object":"chat.completion.chunk","model":%q,"choices":[],"usage":%s}
+
+data: [DONE]
+
+`, body.Model, body.Model, usage)
 			} else if body.Model == "stream-check" || strings.HasPrefix(body.Model, "cache-litellm") {
 				_, _ = fmt.Fprintf(w, "data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"model\":%q,\"choices\":[],\"usage\":%s}\n\ndata: [DONE]\n\n", body.Model, usage)
 			}

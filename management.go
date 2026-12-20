@@ -78,6 +78,14 @@ func modelRouterManagementRegistration() managementRegistrationResponse {
 
 func handleModelRouterManagement(plugin *modelRouterPlugin, request pluginapi.ManagementRequest) pluginapi.ManagementResponse {
 	path := strings.TrimRight(strings.TrimSpace(request.Path), "/")
+	if plugin != nil && path != modelRouterDashboardPath && path != modelRouterManagementPath+"/catalog" {
+		if plugin.upgrade != nil || plugin.quiesced.Load() || plugin.store != nil && !plugin.store.admit() {
+			return modelRouterJSONResponse(http.StatusLocked, map[string]string{"error": "migration_locked", "message": "Tracking and editing are paused. Requests are still routing."})
+		}
+		if plugin.store != nil {
+			defer plugin.store.admissions.RUnlock()
+		}
+	}
 	if strings.HasPrefix(path, modelRouterUsageBasePath+"/") {
 		return handleUsageManagement(plugin, path, request)
 	}

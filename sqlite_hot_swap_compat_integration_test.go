@@ -30,7 +30,7 @@ func TestSQLiteHotSwapPreservesHealthyDatabaseWithCLIProxyAPI(t *testing.T) {
 	t.Setenv("GOENV", "off")
 	t.Setenv("GOFLAGS", "")
 	t.Run("candidate_to_candidate", func(t *testing.T) {
-		exerciseSQLiteHotSwap(t, ".", pluginVersion, false, false)
+		exerciseSQLiteHotSwap(t, ".", pluginVersion, false, false, nil)
 	})
 	for _, tc := range []struct {
 		name      string
@@ -45,7 +45,7 @@ func TestSQLiteHotSwapPreservesHealthyDatabaseWithCLIProxyAPI(t *testing.T) {
 				t.Skip("set MODEL_ROUTER_V071_SOURCE to the clean exact v0.7.1 checkout")
 			}
 			root := verifiedV071FixtureSource(t, source)
-			exerciseSQLiteHotSwap(t, root, "0.7.1", true, tc.prunedGap)
+			exerciseSQLiteHotSwap(t, root, "0.7.1", true, tc.prunedGap, nil)
 			_ = verifiedV071FixtureSource(t, root)
 		})
 	}
@@ -53,11 +53,15 @@ func TestSQLiteHotSwapPreservesHealthyDatabaseWithCLIProxyAPI(t *testing.T) {
 
 func verifiedV071FixtureSource(t *testing.T, source string) string {
 	t.Helper()
-	abs, err := filepath.Abs(source)
-	if err != nil {
-		t.Fatal(err)
+	return verifiedUpgradeSource(t, source, "5fc1bdc70047df08950ac3855b1af2fb69ea1357")
+}
+
+func verifiedUpgradeSource(t *testing.T, source, commit string) string {
+	t.Helper()
+	if !filepath.IsAbs(source) {
+		t.Fatalf("upgrade fixture requires an absolute checkout path for %s", commit)
 	}
-	root, err := filepath.EvalSymlinks(abs)
+	root, err := filepath.EvalSymlinks(source)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,19 +71,19 @@ func verifiedV071FixtureSource(t *testing.T, source string) string {
 		command.Env = []string{"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull, "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0"}
 		out, err := command.Output()
 		if err != nil {
-			t.Fatalf("could not verify the separate old Router checkout: %v", err)
+			t.Fatalf("could not verify upgrade source: %v", err)
 		}
 		return strings.TrimSpace(string(out))
 	}
-	const v071 = "5fc1bdc70047df08950ac3855b1af2fb69ea1357"
-	if git("rev-parse", "--show-toplevel") != root || git("rev-parse", "HEAD") != v071 ||
+	top := filepath.Clean(filepath.FromSlash(git("rev-parse", "--show-toplevel")))
+	if top != root || git("rev-parse", "HEAD") != commit ||
 		git("status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching") != "" {
-		t.Fatal("MODEL_ROUTER_V071_SOURCE must be a clean checkout of the exact v0.7.1 commit")
+		t.Fatalf("upgrade fixture requires a clean checkout of %s", commit)
 	}
 	return root
 }
 
-func exerciseSQLiteHotSwap(t *testing.T, source, oldVersion string, legacy, prunedGap bool) {
+func exerciseSQLiteHotSwap(t *testing.T, source, oldVersion string, legacy, prunedGap bool, published []byte) {
 	t.Helper()
 	const nextVersion = "9.90.2"
 	if oldVersion == nextVersion {
@@ -94,7 +98,7 @@ func exerciseSQLiteHotSwap(t *testing.T, source, oldVersion string, legacy, prun
 		// Build the stock pruner before starting the live synthetic route.
 		legacyPruner = buildPinnedV071BoundaryPruner(t, source)
 	}
-	f := newRoutingFixtureFrom(t, source, releaseVersion, fmt.Sprintf(`
+	f := launchRoutingFixture(t, source, releaseVersion, fmt.Sprintf(`
       data_path: %q
       retention_days: 365
       routes:
@@ -104,10 +108,20 @@ func exerciseSQLiteHotSwap(t *testing.T, source, oldVersion string, legacy, prun
           targets: [{provider: openai-compatible-west, model: held}]
         - alias: after-update
           targets: [{provider: openai-compatible-west, model: sibling}]
-`, path))
+`, path), published)
 	dir := filepath.Dir(f.config)
 	staged := filepath.Join(dir, "next"+sharedLibraryExtension())
-	runSmokeCommand(t, ".", "go", "build", "-buildmode=c-shared", "-ldflags", "-X main.pluginVersion="+nextVersion, "-o", staged, ".")
+	args := []string{"build", "-buildmode=c-shared"}
+	flags := "-X main.pluginVersion=" + nextVersion
+	if legacy && published == nil {
+		digest, err := sha256File(filepath.Join(dir, "plugins", "model-router"+sharedLibraryExtension()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		args = append(args, "-tags=router_legacy_fixture")
+		flags += " -X main.legacyFixtureDigest=" + digest
+	}
+	runSmokeCommand(t, ".", "go", append(args, "-ldflags", flags, "-o", staged, ".")...)
 
 	waitForStockRouterVersion(t, f.baseURL, oldVersion)
 	send := func(alias string) {
@@ -121,30 +135,17 @@ func exerciseSQLiteHotSwap(t *testing.T, source, oldVersion string, legacy, prun
 	}
 	send("before-update")
 	old := waitForHotSwapUsage(t, "old library before swap", f.baseURL, "before-update", "shared")
-	rates := tokenRates{Input: 7.25, Output: 9.5, CacheRead: 0.125, CacheCreation: 0.25}
-	price := putSmokeManagementJSON[saveModelPricesRequest, modelPriceBook](t, f.baseURL, modelRouterUsageBasePath+"/prices", saveModelPricesRequest{
-		Prices: map[string]modelPrice{"shared": {tokenRates: rates}}, SyncSettings: defaultPriceSyncSettings(),
-	})
-	if price.Revision != 1 || !reflect.DeepEqual(price.Prices["shared"].tokenRates, rates) {
-		t.Fatalf("fixture price was not saved: %+v", price)
-	}
-	prefs := defaultDashboardPreferences()
-	prefs.RequestPageSize, prefs.GroupPageSize, prefs.TimeRange = 17, 37, "7d"
-	prefs.RequestSort = "latency"
-	prefs.GroupDimension, prefs.GroupSort, prefs.GroupOrder = "provider_model", "failed_requests", "asc"
-	prefs.HiddenRequestColumns = []string{"api_key", "source"}
-	savedPrefs := putSmokeManagementJSON[dashboardPreferences, dashboardPreferences](t, f.baseURL, modelRouterUsageBasePath+"/preferences", prefs)
-	if savedPrefs.RequestPageSize != 17 || savedPrefs.GroupPageSize != 37 || savedPrefs.TimeRange != "7d" ||
-		savedPrefs.RequestSort != "latency" || savedPrefs.GroupDimension != "provider_model" || savedPrefs.GroupSort != "failed_requests" ||
-		savedPrefs.GroupOrder != "asc" || !slices.Equal(savedPrefs.HiddenRequestColumns, prefs.HiddenRequestColumns) {
-		t.Fatalf("the active pre-update library did not save nondefault preferences: %+v", savedPrefs)
-	}
+	price, savedPrefs := saveUpgradeSettings(t, f.baseURL)
 	preUpdate, err := sql.Open("sqlite3", sqliteReadOnlyDSN(path))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = preUpdate.Close() })
 	settingsBefore := readHotSwapSettings(t, preUpdate)
+	originalRows := readRollbackSnapshot(t, path, old)
+	if len(originalRows.records) != 1 {
+		t.Fatal("missing pre-upgrade activity and linked history")
+	}
 	recoveryFixtureClose(t, preUpdate)
 	assertHotSwapSettingsDecode(t, settingsBefore, price, savedPrefs)
 	// Keep an ordinary file descriptor (not a SQLite lock) open so an unlink plus
@@ -167,7 +168,7 @@ func exerciseSQLiteHotSwap(t *testing.T, source, oldVersion string, legacy, prun
 	var pending chan response
 	var release func()
 	var expired, boundary storedUsageRecord
-	var expiredURL string
+	var expiredURL, heldID string
 	if legacy {
 		if hotSwapHasCurrentPolicy(t, path) {
 			t.Fatal("first library must prove it opened with the legacy SQLite schema/policy")
@@ -193,7 +194,7 @@ func exerciseSQLiteHotSwap(t *testing.T, source, oldVersion string, legacy, prun
 			status, body, err := sendSmokeChat(f.baseURL, "still-running", false)
 			pending <- response{status, body, err}
 		}()
-		_ = waitForActivity(t, f.baseURL, "live", "still-running")
+		heldID = waitForActivity(t, f.baseURL, "live", "still-running").ID
 		for deadline := time.Now().Add(5 * time.Second); !slices.Contains(f.calls(), "west/held"); {
 			if time.Now().After(deadline) {
 				t.Fatal("ordinary old request never reached the loopback provider gate")
@@ -216,27 +217,15 @@ func exerciseSQLiteHotSwap(t *testing.T, source, oldVersion string, legacy, prun
 			assertStockHotSwapSeed(t, path, boundary, 0)
 		}
 	}
-	if err := os.Rename(staged, filepath.Join(dir, "plugins", "model-router-v"+nextVersion+sharedLibraryExtension())); err != nil {
-		t.Fatal(err)
-	}
-	req, err := http.NewRequest(http.MethodPatch, f.baseURL+cpaRouterConfigPath, strings.NewReader(fmt.Sprintf(`{"store":{"version":%q}}`, nextVersion)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer local-management-key")
-	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		t.Fatalf("version update: %s %s", resp.Status, body)
-	}
+	requestHotSwapVersion(t, f, staged, nextVersion)
 	// A saved setting or a routed HTTP 200 alone would also pass on a stock rollback.
 	waitForStockRouterVersion(t, f.baseURL, nextVersion)
+	selected := path
 	if legacy {
+		selected = waitForVerifiedDestination(t, f, path, nextVersion)
+		if os.SameFile(before, recoveryFixtureStat(t, selected)) || !hotSwapHasCurrentPolicy(t, selected) {
+			t.Fatal("expected a distinct verified destination with the current retention policy")
+		}
 		select {
 		case <-pending:
 			t.Fatal("old ordinary request exited before the new library became effective")
@@ -300,13 +289,18 @@ func exerciseSQLiteHotSwap(t *testing.T, source, oldVersion string, legacy, prun
 	f.process.Stop()
 	select {
 	case <-f.process.done:
-		if f.process.command.ProcessState == nil {
+		if f.process.waitErr != nil || f.process.command.ProcessState == nil || !f.process.command.ProcessState.Success() {
 			t.Fatalf("CPA Wait did not confirm process exit: %v", f.process.waitErr)
 		}
 		t.Logf("CPA Wait confirmed exit (%v) before the independent SQLite read", f.process.command.ProcessState)
 	default:
 		t.Fatal("CPA did not exit within the fixture shutdown timeout; refusing a closed-store comparison")
 	}
+	logs := upgradeLogs(t, f)
+	if !strings.Contains(logs, "pluginhost: plugin hot reloaded") {
+		t.Fatal("missing CPA hot reload confirmation")
+	}
+	assertUpgradeCanary(t, logs, "after-update", nextVersion)
 	after, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
@@ -317,27 +311,51 @@ func exerciseSQLiteHotSwap(t *testing.T, source, oldVersion string, legacy, prun
 	if legacy && hotSwapHasCurrentPolicy(t, path) {
 		t.Fatal("legacy compaction was marked complete during the running swap")
 	}
-	db, err := sql.Open("sqlite3", sqliteReadOnlyDSN(path))
+	if legacy {
+		sourceDB, err := sql.Open("sqlite3", sqliteReadOnlyDSN(path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer recoveryFixtureClose(t, sourceDB)
+		if recoveryFixtureInt(t, sourceDB, "SELECT count(*) FROM route_activity WHERE id=? AND route='still-running' AND finish_ns IS NOT NULL AND outcome='success'", heldID) != 1 ||
+			recoveryFixtureInt(t, sourceDB, "SELECT count(*) FROM requests WHERE sequence=?", fresh.Sequence) != 0 {
+			t.Fatal("expected late activity only on the source and fresh usage only on the destination")
+		}
+		assertStockHotSwapSeed(t, path, old, 1)
+		assertStockHotSwapSeed(t, path, expired, 1)
+		if prunedGap {
+			assertStockHotSwapSeed(t, path, boundary, 0)
+		}
+		if !hotSwapHasCurrentPolicy(t, selected) || os.SameFile(after, recoveryFixtureStat(t, selected)) {
+			t.Fatal("lost migration destination after shutdown")
+		}
+	}
+	db, err := sql.Open("sqlite3", sqliteReadOnlyDSN(selected))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer recoveryFixtureClose(t, db)
+	if recoveryFixtureInt(t, db, "SELECT count(*) FROM pragma_foreign_key_check") != 0 {
+		t.Fatal("foreign key violations in selected store")
+	}
 	settingsAfter := readHotSwapSettings(t, db)
 	if !bytes.Equal(settingsBefore.prices, settingsAfter.prices) || !bytes.Equal(settingsBefore.preferences, settingsAfter.preferences) {
 		t.Fatal("independent read after stopping CPA found changed saved price or preference bytes")
 	}
 	assertHotSwapSettingsDecode(t, settingsAfter, price, savedPrefs)
 	checks := map[string]string{"PRAGMA journal_mode": "wal", "PRAGMA integrity_check": "ok"}
-	if !legacy {
-		checks["SELECT COUNT(*) FROM requests"] = "2"
-	} else {
+	checks["SELECT COUNT(*) FROM requests"] = "2"
+	if legacy {
+		migrated := readRollbackSnapshot(t, selected, old, fresh)
+		originalRows.checkSurvivors(t, "migrated", migrated)
+		if migrated.records[fresh.Sequence].operation == "" || migrated.activeID != "" || migrated.high != fresh.Sequence || recoveryFixtureInt(t, db, "SELECT count(*) FROM route_activity WHERE id=?", heldID) != 0 {
+			t.Fatal("missing fresh activity or stale legacy activity on destination")
+		}
 		assertLegacyHotExpiryRemoved(t, db, expired)
 		if prunedGap {
 			assertLegacyHotExpiryRemoved(t, db, boundary)
 		}
 	}
-	// The held request proves rollout admission and that it can finish. Do
-	// not count or promise its asynchronous usage across two old/new writers.
 	for query, want := range checks {
 		var got string
 		if err := db.QueryRow(query).Scan(&got); err != nil || got != want {
@@ -360,11 +378,34 @@ func exerciseSQLiteHotSwap(t *testing.T, source, oldVersion string, legacy, prun
 	}
 }
 
+func saveUpgradeSettings(t *testing.T, baseURL string) (modelPriceBook, dashboardPreferences) {
+	t.Helper()
+	rates := tokenRates{Input: 7.25, Output: 9.5, CacheRead: 0.125, CacheCreation: 0.25}
+	price := putSmokeManagementJSON[saveModelPricesRequest, modelPriceBook](t, baseURL, modelRouterUsageBasePath+"/prices", saveModelPricesRequest{
+		Prices: map[string]modelPrice{"shared": {tokenRates: rates}}, SyncSettings: defaultPriceSyncSettings(),
+	})
+	if price.Revision != 1 || !reflect.DeepEqual(price.Prices["shared"].tokenRates, rates) {
+		t.Fatalf("fixture price was not saved: %+v", price)
+	}
+	prefs := defaultDashboardPreferences()
+	prefs.RequestPageSize, prefs.GroupPageSize, prefs.TimeRange = 17, 37, "7d"
+	prefs.RequestSort = "latency"
+	prefs.GroupDimension, prefs.GroupSort, prefs.GroupOrder = "provider_model", "failed_requests", "asc"
+	prefs.HiddenRequestColumns = []string{"api_key", "source"}
+	savedPrefs := putSmokeManagementJSON[dashboardPreferences, dashboardPreferences](t, baseURL, modelRouterUsageBasePath+"/preferences", prefs)
+	if savedPrefs.RequestPageSize != 17 || savedPrefs.GroupPageSize != 37 || savedPrefs.TimeRange != "7d" ||
+		savedPrefs.RequestSort != "latency" || savedPrefs.GroupDimension != "provider_model" || savedPrefs.GroupSort != "failed_requests" ||
+		savedPrefs.GroupOrder != "asc" || !slices.Equal(savedPrefs.HiddenRequestColumns, prefs.HiddenRequestColumns) {
+		t.Fatalf("the active pre-update library did not save nondefault preferences: %+v", savedPrefs)
+	}
+	return price, savedPrefs
+}
+
 type hotSwapSettings struct {
 	prices, preferences []byte
 }
 
-func readHotSwapSettings(t *testing.T, db *sql.DB) hotSwapSettings {
+func readHotSwapSettings(t *testing.T, db recoveryFixtureQuerier) hotSwapSettings {
 	t.Helper()
 	var raw hotSwapSettings
 	var priceType, preferenceType string
@@ -448,6 +489,81 @@ func hotSwapHasCurrentPolicy(t *testing.T, path string) bool {
 	}
 	return policy >= recoveryPolicyVersion
 }
+
+func waitForVerifiedDestination(t *testing.T, f *routingFixture, path, version string) string {
+	t.Helper()
+	attempt := waitForSelectionEvent(t, f, version, "ready")
+	path, err := canonicalUsagePathMode(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var choice upgradeSelection
+	root := upgradeDirectory(path)
+	if err := readUpgradeReceipt(root+".selected", &choice); err != nil || !validRecoveryID(choice.Generation) {
+		t.Fatal("missing durable selection", err)
+	}
+	verified := filepath.Join(root, choice.Generation, "verified.json")
+	if err := matchesRecoveryFile(verified, choice.Verified); err != nil {
+		t.Fatal(err)
+	}
+	var m usageImport
+	if err := readUpgradeReceipt(verified, &m); err != nil || m.ID != choice.Generation || m.Source != path {
+		t.Fatal("unverified generation", err)
+	}
+	if err = m.checkFiles(); err != nil {
+		t.Fatal(err)
+	}
+	matches, err := filepath.Glob(path + ".*.db")
+	if err != nil || len(matches) != 1 || matches[0] != m.Destination {
+		t.Fatal("expected one selected dated destination", err)
+	}
+	for _, line := range strings.Split(upgradeLogs(t, f), "\n") {
+		prefix, raw, ok := strings.Cut(line, "model_router.storage.migration ")
+		if !ok || !strings.Contains(prefix, "[info ") {
+			continue
+		}
+		var event map[string]any
+		if json.NewDecoder(strings.NewReader(raw)).Decode(&event) == nil && event["plugin_version"] == version && event["operation_id"] == attempt && event["store_generation"] == m.ID && event["phase"] == "ready" && event["outcome"] == "resumed" && event["tracking"] == true && event["editable"] == true {
+			return m.Destination
+		}
+	}
+	t.Fatal("no matching INFO activation for the selected destination")
+	return ""
+}
+
+func requestHotSwapVersion(t *testing.T, f *routingFixture, staged, nextVersion string) {
+	t.Helper()
+	stageHotSwapLibrary(t, f, staged, nextVersion)
+	patchRouterForUpgrade(t, f, fmt.Sprintf(`{"store":{"version":%q}}`, nextVersion))
+}
+
+func stageHotSwapLibrary(t *testing.T, f *routingFixture, staged, nextVersion string) {
+	t.Helper()
+	dir := filepath.Dir(f.config)
+	if err := os.Rename(staged, filepath.Join(dir, "plugins", "model-router-v"+nextVersion+sharedLibraryExtension())); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func patchRouterForUpgrade(t *testing.T, f *routingFixture, patch string) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPatch, f.baseURL+cpaRouterConfigPath, strings.NewReader(patch))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer local-management-key")
+	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		t.Fatalf("version update: %s %s", resp.Status, body)
+	}
+}
+
 func waitForStockRouterVersion(t *testing.T, base, want string) {
 	t.Helper()
 	var last string

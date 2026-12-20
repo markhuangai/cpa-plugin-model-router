@@ -2,6 +2,7 @@
 /.test-cpa/
 /node_modules/
 *.h
+!/usage_snapshot_unix.h
 *.so
 *.dylib
 *.dll

@@ -1,0 +1,460 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+)
+
+func registerUpgradeFixture(t *testing.T, path string) *modelRouterPlugin {
+	t.Helper()
+	cfg := fmt.Sprintf("data_path: %q\nroutes:\n  - alias: available\n    models: [shared]\n", path)
+	raw, err := json.Marshal(lifecycleRequest{ConfigYAML: []byte(cfg)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = registerModelRouter(raw); err != nil {
+		t.Fatal(err)
+	}
+	modelRouterABIState.Lock()
+	defer modelRouterABIState.Unlock()
+	return modelRouterABIState.plugin
+}
+
+func waitUpgradeWorker(t *testing.T, u *usageUpgrade) {
+	t.Helper()
+	u.mu.Lock()
+	done := u.done
+	u.mu.Unlock()
+	if done == nil {
+		t.Fatal("model selection did not start the worker")
+	}
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("migration worker did not finish")
+	}
+}
+
+func TestMigrationRegistrationAndRollback(t *testing.T) {
+	resetModelRouterABIState(t)
+	path := filepath.Join(t.TempDir(), "usage.db")
+	invalid, err := json.Marshal(lifecycleRequest{ConfigYAML: []byte("fallback: {fallback_on_status: [999]}")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = registerModelRouter(invalid); err == nil || ModelRouterStorageReleasedV1() != 1 {
+		t.Fatal("rejected registration held storage")
+	}
+	original := registerUpgradeFixture(t, path)
+	if _, err = registerModelRouter(invalid); err == nil || ModelRouterStorageReleasedV1() != 0 {
+		t.Fatal("rejected reconfiguration released a live store")
+	}
+	if original.upgrade != nil || original.store == nil {
+		t.Fatal("ordinary boot was classified as a hot swap")
+	}
+	original.HandleUsage(t.Context(), pluginapi.UsageRecord{Provider: "fixture", Model: "first", RequestedAt: time.Now().UTC(), Generate: true})
+	if _, err := handleModelRouterABIMethod(t.Context(), pluginabi.MethodPluginQuiesce, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !storageReleased.Load() || original.store.current.Load() != nil {
+		t.Fatal("missing storage release before replacement")
+	}
+	if _, err := registerModelRouter([]byte("invalid")); err == nil {
+		t.Fatal("invalid replacement accepted")
+	}
+	if _, err = registerModelRouter(invalid); err == nil || ModelRouterStorageReleasedV1() != 1 {
+		t.Fatal("quiesced image lost release proof after registration refusal")
+	}
+	restored := registerUpgradeFixture(t, path)
+	if restored.upgrade != nil || restored.quiesced.Load() || storageReleased.Load() {
+		t.Fatal("rollback did not restore storage")
+	}
+	if recoveryFixtureInt(t, restored.store.db, "SELECT count(*) FROM requests") != 1 {
+		t.Fatal("rollback lost usage")
+	}
+}
+
+func TestMigrationMissingHistoryAndUnselectedCandidate(t *testing.T) {
+	for _, fixture := range []string{"attempt", "wal", "shm", "journal"} {
+		t.Run(fixture, func(t *testing.T) {
+			resetModelRouterABIState(t)
+			path := filepath.Join(t.TempDir(), "usage.db")
+			if fixture == "attempt" {
+				if err := createRecoveryDirectory(upgradeDirectory(path)); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				recoveryFixtureWriteNew(t, path+"-"+fixture, []byte("orphan"))
+			}
+			p := registerUpgradeFixture(t, path)
+			if p.upgrade == nil || p.store != nil || p.upgrade.done != nil {
+				t.Fatal("registration opened ambiguous history or started a worker")
+			}
+			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("created an empty store")
+			}
+			if fixture == "attempt" {
+				ModelRouterPluginShutdown()
+				p.RegisterModels(t.Context(), pluginapi.ModelRegistrationRequest{})
+				if !p.upgrade.stopped || p.upgrade.done != nil {
+					t.Fatal("discarded candidate started work")
+				}
+				return
+			}
+			response, err := p.RegisterModels(t.Context(), pluginapi.ModelRegistrationRequest{})
+			if err != nil || len(response.Models) != 1 {
+				t.Fatal("storage prevented model registration")
+			}
+			waitUpgradeWorker(t, p.upgrade)
+			if p.upgrade.phase != "failed" || p.upgrade.snapshot != "" {
+				t.Fatal("missing source was silently accepted")
+			}
+			route, err := p.RouteModel(t.Context(), pluginapi.ModelRouteRequest{RequestedModel: "available"})
+			if err != nil || !route.Handled {
+				t.Fatal("missing source disabled routing")
+			}
+			for _, path := range []string{modelRouterValidationPath, modelRouterUsageBasePath + "/reset", modelRouterManagementPath + "/activity"} {
+				resp := handleModelRouterManagement(p, pluginapi.ManagementRequest{Path: path, Method: http.MethodPost})
+				if resp.StatusCode != http.StatusLocked {
+					t.Fatalf("unlocked operation %s", path)
+				}
+			}
+		})
+	}
+}
+
+func TestMigrationRegistrationResumesIsolatedRecovery(t *testing.T) {
+	set := recoveryFixtureMakeWALFixture(t, recoveryWALOfflineFixture)
+	for _, phase := range []string{"moved-main", "moved-wal"} {
+		for _, mode := range []string{"boot", "reconfigure"} {
+			t.Run(phase+"/"+mode, func(t *testing.T) {
+				resetModelRouterABIState(t)
+				if mode == "reconfigure" {
+					registerUpgradeFixture(t, filepath.Join(t.TempDir(), "previous.db"))
+				}
+				path := filepath.Join(privateOfflineTestDirectory(t), "usage.sqlite")
+				for suffix, body := range map[string][]byte{"": set.main, "-wal": set.wal, "-shm": set.shm} {
+					recoveryFixtureWriteNew(t, path+suffix, body)
+				}
+				openAuthorizedOfflineUntil(t, path, phase)
+				marker, err := readRecoveryMarker(path)
+				if err != nil || marker == nil || !marker.IsolatedCopy || absentRecoveryFile(path) != nil {
+					t.Fatal("expected interrupted isolated recovery with missing primary", err)
+				}
+				recoveryFixtureStat(t, path+"-shm")
+				if phase == "moved-main" {
+					recoveryFixtureStat(t, path+"-wal")
+				} else if absentRecoveryFile(path+"-wal") != nil {
+					t.Fatal("WAL still present after move")
+				}
+				p := registerUpgradeFixture(t, path)
+				if p.upgrade != nil || p.store == nil || absentRecoveryFile(recoveryMarkerName(path)) != nil {
+					t.Fatal("registration failed to resume isolated recovery")
+				}
+				db := p.store.db
+				if recoveryFixtureInt(t, db, "SELECT count(*) FROM requests") != 2 ||
+					recoveryFixtureInt(t, db, "SELECT count(*) FROM requests WHERE sequence IN (3,7)") != 2 ||
+					recoveryFixtureInt(t, db, "SELECT next_sequence FROM store_state") != 81 {
+					t.Fatal("recovered history or WAL watermark changed")
+				}
+				recoveryFixtureIntegrity(t, db)
+			})
+		}
+	}
+}
+
+func TestMigrationTrackingGap(t *testing.T) {
+	resetModelRouterABIState(t)
+	source := filepath.Join(t.TempDir(), "source.db")
+	if err := createRecoveryDirectory(upgradeDirectory(source)); err != nil {
+		t.Fatal(err)
+	}
+	paused := registerUpgradeFixture(t, source)
+	if paused.store != nil || paused.attribution != nil || paused.gap == nil {
+		t.Fatal("expected locked routing")
+	}
+	ctx := t.Context()
+	direct := pluginapi.RequestInterceptRequest{RequestID: "old-direct", RequestedModel: "direct", Model: "direct"}
+	if _, err := paused.InterceptRequestBeforeAuth(ctx, direct); err != nil {
+		t.Fatal(err)
+	}
+	// The incumbent may have handled BeforeAuth before CPA selected this router.
+	crossing := pluginapi.RequestInterceptRequest{RequestID: "crossing-request", TraceID: "crossing-trace", RequestedModel: "available"}
+	if _, err := paused.InterceptRequestAfterAuth(ctx, crossing); err != nil {
+		t.Fatal(err)
+	}
+	paused.HandleUsage(ctx, pluginapi.UsageRecord{RequestID: "old-provider", Model: "shared", RequestedAt: time.Now()})
+	store, err := openUsageStore(filepath.Join(t.TempDir(), "destination.db"), 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	var fresh *modelRouterPlugin
+	request := pluginapi.ExecutorRequest{Model: "available", Metadata: map[string]any{"trace_id": "gap-route"}}
+	route, ok := paused.matchingRoute(request.Model)
+	if !ok {
+		t.Fatal("missing route")
+	}
+	err = paused.runRoute(ctx, request, route, true, "", func(req pluginapi.HostModelExecutionRequest, first func()) (bool, error) {
+		if !req.Stream || req.Model != "shared" {
+			t.Fatal("paused stream lost target")
+		}
+		fresh = paused.withResumedTracking(store, time.Now().UTC())
+		first()
+		fresh.HandleUsage(ctx, pluginapi.UsageRecord{RequestID: "another-provider", TraceID: "gap-route", RequestedAt: time.Now(), Model: "shared"})
+		return true, nil
+	})
+	if err != nil || fresh == nil {
+		t.Fatal("paused stream did not complete", err)
+	}
+	if _, err = fresh.InterceptRequestAfterAuth(ctx, direct); err != nil {
+		t.Fatal(err)
+	}
+	request.Metadata["trace_id"] = crossing.TraceID
+	err = fresh.runRoute(ctx, request, route, false, "", func(req pluginapi.HostModelExecutionRequest, _ func()) (bool, error) {
+		fresh.HandleUsage(ctx, pluginapi.UsageRecord{Model: req.Model, RequestID: "crossing-provider", TraceID: crossing.TraceID, RequestedAt: time.Now(), Generate: true})
+		return false, nil
+	})
+	if err != nil {
+		t.Fatal("crossing request failed to route", err)
+	}
+	for _, record := range []pluginapi.UsageRecord{
+		{Model: "shared", RequestID: crossing.RequestID},
+		{Model: "direct", RequestID: "old-direct"},
+		{Model: "shared", RequestID: "old-provider", RequestedAt: time.Now()},
+		{Model: "late", RequestedAt: fresh.trackingSince.Add(-time.Nanosecond)},
+	} {
+		fresh.HandleUsage(ctx, record)
+	}
+	if len(fresh.attribution.markers) != 0 || len(store.activityOwners) != 0 {
+		t.Fatal("paused operation retained tracking state")
+	}
+	for _, table := range []string{"requests", "minute_aggregates", "route_activity", "route_activity_events", "route_activity_usage", "route_activity_owners"} {
+		if recoveryFixtureInt(t, store.db, "SELECT count(*) FROM "+table) != 0 {
+			t.Fatal("gap writes to", table)
+		}
+	}
+	request.Metadata["trace_id"] = "fresh-route"
+	err = fresh.runRoute(ctx, request, route, false, "", func(req pluginapi.HostModelExecutionRequest, _ func()) (bool, error) {
+		fresh.HandleUsage(ctx, pluginapi.UsageRecord{Model: req.Model, TraceID: "fresh-route", RequestedAt: time.Now(), Generate: true})
+		return false, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	direct.RequestID = "fresh-direct"
+	direct.TraceID = "fresh-direct-trace"
+	if _, err = fresh.InterceptRequestBeforeAuth(ctx, direct); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = fresh.InterceptRequestAfterAuth(ctx, direct); err != nil {
+		t.Fatal(err)
+	}
+	fresh.HandleUsage(ctx, pluginapi.UsageRecord{Model: "direct", TraceID: direct.TraceID, RequestedAt: time.Now(), Generate: true})
+	fresh.HandleUsage(ctx, pluginapi.UsageRecord{Model: "shared", Generate: true})
+	fresh.HandleUsage(ctx, pluginapi.UsageRecord{Model: "unmatched", RequestedAt: time.Now(), Generate: true})
+	page, err := store.Requests(usageFilter{From: fresh.trackingSince.Add(-time.Second), To: time.Now().Add(time.Minute)}, "time", "asc", 0, 10)
+	if err != nil || page.Total != 4 || len(page.Items) != 4 {
+		t.Fatal("unexpected resumed usage", page.Total, err)
+	}
+	for i, kind := range []string{attributionRouted, attributionDirect, attributionUnresolved, attributionUnresolved} {
+		if page.Items[i].Attribution != kind || page.Items[i].Sequence != uint64(i+1) {
+			t.Fatalf("record %d attribution %s sequence %d", i, page.Items[i].Attribution, page.Items[i].Sequence)
+		}
+	}
+	if page.Items[0].RouterModel != "available" || recoveryFixtureInt(t, store.db, "SELECT count(*) FROM route_activity_usage u JOIN route_activity a ON a.id=u.operation_id WHERE u.sequence=1 AND u.attempt=1 AND a.finish_ns IS NOT NULL") != 1 ||
+		recoveryFixtureInt(t, store.db, "SELECT count(*) FROM route_activity") != 1 || recoveryFixtureInt(t, store.db, "SELECT count(*) FROM route_activity_usage") != 1 {
+		t.Fatal("incorrect post-resume activity linkage")
+	}
+	g := fresh.gap
+	if g.paused.Load() != 1 || g.identified.Load() != 5 || g.delayed.Load() != 1 || g.ambiguous.Load() != 2 || g.activities.Load() != 2 {
+		t.Fatal("incorrect gap totals", g.counts())
+	}
+	recoveryFixtureIntegrity(t, store.db)
+}
+
+func capturedUpgradeFixture(t *testing.T) (string, string) {
+	t.Helper()
+	f := seedReleasedUsageFixtureAt(t, "v0.7.1", time.Now().UTC().Add(-31*24*time.Hour))
+	u, snapshot := detachedImportFixture(t, f)
+	id, err := upgradeFileID(f.path, u.original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockName := upgradeDirectory(f.path) + ".lock"
+	guard, err := acquireStorageSidecar(lockName, false, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = guard.Close(); err != nil {
+		t.Fatal(err)
+	}
+	lockID, err := privateImportID(lockName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := upgradeSource{f.path, id, lockID}
+	snapshotID, err := privateImportID(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fingerprint, err := recoveryFingerprint(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := upgradeDirectory(f.path)
+	if err = writeUpgradeReceipt(filepath.Join(root, "source.json"), source); err != nil {
+		t.Fatal(err)
+	}
+	if err = writeUpgradeReceipt(filepath.Join(root, "captured.json"), upgradeCapture{source, u.id, snapshotID, fingerprint}); err != nil {
+		t.Fatal(err)
+	}
+	return f.path, snapshot
+}
+
+func selectUpgradeFixture(t *testing.T, source string) *modelRouterPlugin {
+	t.Helper()
+	paused := registerUpgradeFixture(t, source)
+	if paused.upgrade == nil || paused.store != nil {
+		t.Fatal("expected locked selection")
+	}
+	if _, err := paused.RegisterModels(t.Context(), pluginapi.ModelRegistrationRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	waitUpgradeWorker(t, paused.upgrade)
+	modelRouterABIState.Lock()
+	defer modelRouterABIState.Unlock()
+	return modelRouterABIState.plugin
+}
+
+func TestMigrationDurableActivation(t *testing.T) {
+	resetModelRouterABIState(t)
+	source, snapshot := capturedUpgradeFixture(t)
+	root := upgradeDirectory(source)
+	first := selectUpgradeFixture(t, source)
+	if first.generation == nil || first.upgrade != nil || first.generation.snapshot() != snapshot || first.trackingSince.IsZero() {
+		t.Fatal("failed to resume a captured snapshot")
+	}
+	m := first.generation
+	if m.Retained != 0 || m.Sequence != 27 || first.store.path != m.Destination {
+		t.Fatal("wrong expired high-water or destination")
+	}
+	first.HandleUsage(t.Context(), pluginapi.UsageRecord{Provider: "fixture", Model: "fresh", RequestedAt: time.Now().UTC(), Generate: true})
+	prefs := defaultDashboardPreferences()
+	prefs.RequestPageSize = 33
+	save := pluginapi.ManagementRequest{Path: modelRouterUsageBasePath + "/preferences", Method: http.MethodPut, Body: recoveryFixtureJSON(t, prefs)}
+	if resp := handleModelRouterManagement(first, save); resp.StatusCode != http.StatusOK {
+		t.Fatal("verified edit blocked", resp.StatusCode)
+	}
+	if recoveryFixtureInt(t, first.store.db, "SELECT count(*) FROM requests WHERE sequence=28") != 1 {
+		t.Fatal("reused expired sequence")
+	}
+	var selection upgradeSelection
+	if err := readUpgradeReceipt(root+".selected", &selection); err != nil || selection.Generation != m.ID {
+		t.Fatal("wrong selection", err)
+	}
+	if lock, err := acquireStorageSidecar(root+".lock", false, 0, nil); !errors.Is(err, errUsageOwnerBusy) {
+		t.Fatal("second owner entered", err, lock.Close())
+	}
+	if err := first.quiesce(); err != nil {
+		t.Fatal(err)
+	}
+	if resp := handleModelRouterManagement(first, save); resp.StatusCode != http.StatusLocked {
+		t.Fatal("retired admission succeeded")
+	}
+	resetModelRouterABIState(t)
+	second := selectUpgradeFixture(t, source)
+	if second.generation == nil || second.generation.ID != m.ID || second.store.path != m.Destination {
+		t.Fatal("restart switched generation")
+	}
+	got, err := second.store.QueryPreferences()
+	if err != nil || got.RequestPageSize != 33 || recoveryFixtureInt(t, second.store.db, "SELECT next_sequence FROM store_state") != 28 {
+		t.Fatal("restart lost settings or tracking", err)
+	}
+	var restarted upgradeSelection
+	if err = readUpgradeReceipt(root+".selected", &restarted); err != nil || restarted != selection {
+		t.Fatal("published twice", err)
+	}
+	if err = second.quiesce(); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Rename(m.Destination, m.Destination+".retained"); err != nil {
+		t.Fatal(err)
+	}
+	failed := selectUpgradeFixture(t, source)
+	if failed.store != nil || failed.upgrade.phase != "failed" || absentRecoveryFile(m.Destination) != nil {
+		t.Fatal("recreated missing generation")
+	}
+}
+
+func TestMigrationReloadAfterContention(t *testing.T) {
+	resetModelRouterABIState(t)
+	path, snapshot := capturedUpgradeFixture(t)
+	lock, err := acquireStorageSidecar(upgradeDirectory(path)+".lock", false, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed := selectUpgradeFixture(t, path)
+	if failed.upgrade == nil || failed.upgrade.attempt != 3 || !errors.Is(failed.upgrade.failure, errUsageOwnerBusy) || failed.store != nil {
+		t.Fatal("unbounded retry or unsafe open")
+	}
+	if err = failed.quiesce(); err != nil {
+		t.Fatal(err)
+	}
+	paused := registerUpgradeFixture(t, path)
+	paused.RegisterModels(t.Context(), pluginapi.ModelRegistrationRequest{})
+	for deadline := time.Now().Add(3 * time.Second); ; {
+		paused.upgrade.mu.Lock()
+		attempt := paused.upgrade.attempt
+		paused.upgrade.mu.Unlock()
+		if attempt >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no contention retry")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err = lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	waitUpgradeWorker(t, paused.upgrade)
+	if paused.upgrade.phase != "ready" || paused.upgrade.snapshot != snapshot || paused.upgrade.attempt != 3 {
+		t.Fatal("failed to recover verified snapshot on retry")
+	}
+}
+
+func TestMigrationConflictAndStaleCapture(t *testing.T) {
+	resetModelRouterABIState(t)
+	path, snapshot := capturedUpgradeFixture(t)
+	p := registerUpgradeFixture(t, path)
+	other := filepath.Join(filepath.Dir(path), "conflict.db")
+	conflict := registerUpgradeFixture(t, other)
+	if !p.upgrade.stopped || conflict.store != nil || conflict.config.DataPath != path || absentRecoveryFile(other) != nil {
+		t.Fatal("configuration crossed pending migration")
+	}
+	if err := conflict.quiesce(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(snapshot, snapshot+".retained"); err != nil {
+		t.Fatal(err)
+	}
+	recoveryFixtureWriteNew(t, snapshot, recoveryFixtureFile(t, snapshot+".retained"))
+	failed := selectUpgradeFixture(t, path)
+	if failed.store != nil || failed.upgrade.phase != "failed" || absentRecoveryFile(upgradeDirectory(path)+".selected") != nil {
+		t.Fatal("accepted substituted snapshot")
+	}
+}

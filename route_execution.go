@@ -16,6 +16,7 @@ import (
 
 type routeExecution struct {
 	plugin         *modelRouterPlugin
+	attribution    *attributionTracker
 	request        pluginapi.ExecutorRequest
 	requestedModel string
 	body           executionBody
@@ -58,7 +59,16 @@ func (p *modelRouterPlugin) runRoute(ctx context.Context, request pluginapi.Exec
 	}
 	credential := clientCredential(request.Headers)
 	safeRoot := diagnosticModelName(route.Alias, credential)
-	run.activity, err = p.store.beginActivity(operation, safeRoot, stream, run.started)
+	if !p.quiesced.Load() {
+		paused := p.upgrade != nil
+		known := p.gapOperation(executorMetadata(request, executor.RequestIDMetadataKey), run.traceID)
+		if paused || known {
+			p.gap.activities.Add(1)
+		} else {
+			run.attribution = p.attribution
+			run.activity, err = p.store.beginActivity(operation, safeRoot, stream, run.started)
+		}
+	}
 	run.logStorageError("start", err)
 	logFields := map[string]any{
 		"operation_id": operation, "route": safeRoot, "stream": stream,
@@ -234,7 +244,7 @@ func (run *routeExecution) tryLeaf(route modelRoute, path []string, member, leaf
 	request := hostRequest(run.request, run.body, model, stream)
 	request.ForcedProvider = leaf.Provider
 	request.CallerScope = executorMetadata(run.request, pluginapi.CallerScopeMetadataKey)
-	finish := run.plugin.attribution.beginDispatch(run.operation, run.root.Alias, request, run.request.Headers, run.attempt, run.traceID, run.callbackID, run.activity)
+	finish := run.attribution.beginDispatch(run.operation, run.root.Alias, request, run.request.Headers, run.attempt, run.traceID, run.callbackID, run.activity)
 	if stream {
 		setStreamPhase(run.ctx, "start_stream", model, run.attempt)
 	}

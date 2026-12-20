@@ -28,6 +28,11 @@ type legacyBoundaryAggregate struct {
 // minute's map and a capped set of earliest detail rows are kept; there
 // is no full-database TEMP index, repair scratch DB, or second logical scan.
 func compareLegacyBoundary(ctx context.Context, tx *sql.Tx, highWater, cutoff int64) (plan legacyBoundaryPlan, retErr error) {
+	return inspectUsageMinutes(ctx, tx, highWater, cutoff, nil)
+}
+
+// Detached imports rebuild every group, so only the in-place repair needs to retain individual boundary rows.
+func inspectUsageMinutes(ctx context.Context, tx *sql.Tx, highWater, cutoff int64, detached *recoveryState) (plan legacyBoundaryPlan, retErr error) {
 	plan.cutoff = cutoff
 	detail, err := tx.QueryContext(ctx, `SELECT sequence,requested_at_ns,
 		CASE WHEN length(CAST(payload AS BLOB)) <= ? THEN payload END
@@ -72,7 +77,7 @@ func compareLegacyBoundary(ctx context.Context, tx *sql.Tx, highWater, cutoff in
 					return plan, legacyBoundaryRefused("derived verification minute limit")
 				}
 			}
-			if first {
+			if first && detached == nil {
 				firstBytes += d.rawBytes
 				if len(firstRows) == retentionBatchSize || firstBytes > legacyBoundaryMaxBytes {
 					return plan, legacyBoundaryRefused("boundary detail batch limit")
@@ -102,7 +107,13 @@ func compareLegacyBoundary(ctx context.Context, tx *sql.Tx, highWater, cutoff in
 			if !first {
 				return plan, legacyBoundaryRefused("non-earliest missing aggregate")
 			}
-			if err = plan.prepareMissing(expected, firstRows); err != nil {
+			if detached != nil {
+				day, parseErr := time.Parse(time.DateOnly, string(detached.Prune.Data))
+				age := day.Sub(time.Unix(0, minute).UTC().Truncate(24 * time.Hour))
+				if detached.Policy != 0 || parseErr != nil || age < 24*time.Hour || age > 3650*24*time.Hour {
+					return plan, legacyBoundaryRefused("unproved released prune boundary")
+				}
+			} else if err = plan.prepareMissing(expected, firstRows); err != nil {
 				return plan, err
 			}
 		}

@@ -96,9 +96,10 @@ type activityDetail struct {
 }
 
 func (store *usageStore) beginActivity(id, route string, stream bool, started time.Time) (_ *routeActivity, err error) {
-	if store == nil {
+	if store == nil || !store.admit() {
 		return nil, nil
 	}
+	defer store.admissions.RUnlock()
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	g := store.current.Load()
@@ -177,6 +178,10 @@ func (activity *routeActivity) append(event activityEvent) error {
 	if activity == nil {
 		return nil
 	}
+	if !activity.store.admit() {
+		return nil
+	}
+	defer activity.store.admissions.RUnlock()
 	activity.ordinal++
 	payload, err := json.Marshal(event)
 	if err != nil {
@@ -192,6 +197,10 @@ func (activity *routeActivity) finish(outcome string, now time.Time) error {
 	if activity == nil {
 		return nil
 	}
+	if !activity.store.admit() {
+		return nil
+	}
+	defer activity.store.admissions.RUnlock()
 	defer activity.release()
 	_, err := activity.owner.db.Exec(`UPDATE route_activity SET finish_ns = ?, outcome = ? WHERE id = ?`, now.UnixNano(), outcome, activity.id)
 	activity.owner.storage.noteError(err)
@@ -209,18 +218,21 @@ func (activity *routeActivity) release() {
 	delete(store.activityOwners, owner.db)
 	close(owner.stop)
 	store.mu.Unlock()
+	if err := owner.releaseStorage(); err != nil {
+		fields := diagnosticErrorFields(err)
+		fields["owner_id"], fields["operation_id"] = owner.id, activity.id
+		logModelRouterEvent("", "warn", "model_router.route.owner_cleanup_failed", fields)
+	}
+}
+
+func (owner *activityOwner) releaseStorage() error {
 	// Its own storage reference stays held after reconfiguration or store.Close.
 	// Do not hold store.mu while waiting for a heartbeat or emitting callbacks.
 	<-owner.done
 	_, err := owner.db.Exec(`DELETE FROM route_activity_owners WHERE id = ?`, owner.id)
 	owner.storage.noteError(err)
 	unregisterRetainedActivityOwner(owner)
-	err = errors.Join(err, owner.storage.release())
-	if err != nil {
-		fields := diagnosticErrorFields(err)
-		fields["owner_id"], fields["operation_id"] = owner.id, activity.id
-		logModelRouterEvent("", "warn", "model_router.route.owner_cleanup_failed", fields)
-	}
+	return errors.Join(err, owner.storage.release())
 }
 
 // SQL argument order: latest lease cutoff, locally admitted owners. The explicit

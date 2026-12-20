@@ -187,6 +187,18 @@ func ModelRouterPluginFree(pointer unsafe.Pointer, _ C.size_t) {
 	}
 }
 
+//export ModelRouterStorageReleasedV1
+func ModelRouterStorageReleasedV1() C.int {
+	if !modelRouterRegistration.TryLock() {
+		return 0
+	}
+	defer modelRouterRegistration.Unlock()
+	if storageReleased.Load() && noUsageHandles() {
+		return 1
+	}
+	return 0
+}
+
 //export ModelRouterPluginShutdown
 func ModelRouterPluginShutdown() {
 	modelRouterABIState.Lock()
@@ -211,6 +223,13 @@ func ModelRouterPluginShutdown() {
 	modelRouterABIState.Unlock()
 	started := time.Now()
 	operation := diagnosticOperationID()
+	if plugin != nil && plugin.gap != nil {
+		operation = plugin.gap.id
+	}
+	if plugin != nil && plugin.upgrade != nil {
+		operation = plugin.upgrade.id
+		plugin.upgrade.stop()
+	}
 	for _, stream := range streams {
 		stream.mu.Lock()
 		stream.fields["shutdown_operation_id"] = operation
@@ -240,13 +259,29 @@ wait:
 			logModelRouterEvent("", "warn", "model_router.shutdown.stalled", map[string]any{"operation_id": operation, "remaining_calls": remaining, "streams": active, "elapsed_ms": time.Since(started).Milliseconds()})
 		}
 	}
+	if plugin != nil && plugin.gap != nil {
+		fields := plugin.gap.counts()
+		fields["operation_id"], fields["store_generation"] = plugin.gap.id, plugin.gap.id
+		if plugin.generation != nil {
+			fields["store_generation"] = plugin.generation.ID
+		}
+		fields["phase"], fields["outcome"] = "tracking_gap", "shutdown"
+		fields["tracking"], fields["editable"] = false, false
+		if !plugin.trackingSince.IsZero() {
+			fields["resumed_at"] = plugin.trackingSince
+		}
+		logModelRouterEvent("", "info", "model_router.storage.migration", fields)
+	}
+	closed := true
 	if plugin != nil && plugin.store != nil {
 		if err := plugin.store.Close(); err != nil {
+			closed = false
 			fields := diagnosticErrorFields(err)
 			fields["operation_id"], fields["phase"] = operation, "close_storage"
 			logModelRouterEvent("", "error", "model_router.shutdown.storage_failed", fields)
 		}
 	}
+	storageReleased.Store(closed && noUsageHandles())
 	logModelRouterEvent("", "info", "model_router.shutdown.complete", map[string]any{"operation_id": operation, "remaining_calls": 0, "elapsed_ms": time.Since(started).Milliseconds()})
 	modelRouterABIState.Lock()
 	modelRouterABIState.hostAttached = false
@@ -268,7 +303,7 @@ func handleModelRouterABIMethod(ctx context.Context, method string, request []by
 			return nil, fmt.Errorf("decode management.handle request: %w", err)
 		}
 		path := strings.TrimRight(strings.TrimSpace(rpcRequest.Path), "/")
-		if path == modelRouterDashboardPath || path == modelRouterValidationPath {
+		if path == modelRouterDashboardPath {
 			return okEnvelope(handleModelRouterManagement(nil, rpcRequest.ManagementRequest))
 		}
 	}
@@ -278,6 +313,11 @@ func handleModelRouterABIMethod(ctx context.Context, method string, request []by
 	}
 	defer done()
 	switch method {
+	case pluginabi.MethodPluginQuiesce:
+		if err := plugin.quiesce(); err != nil {
+			return nil, err
+		}
+		return okEnvelope(map[string]any{})
 	case pluginabi.MethodManagementHandle:
 		var rpcRequest managementRPCRequest
 		if err := json.Unmarshal(request, &rpcRequest); err != nil {
@@ -370,14 +410,18 @@ func registerModelRouter(raw []byte) ([]byte, error) {
 		previous = modelRouterABIState.plugin
 	}
 	modelRouterABIState.Unlock()
+	released := storageReleased.Swap(false)
 	plugin, metadata, err := newModelRouterPlugin(request.ConfigYAML, previous)
 	if err != nil {
+		if released && (previous == nil || previous.quiesced.Load()) && noUsageHandles() {
+			storageReleased.Store(true)
+		}
 		return nil, err
 	}
 	modelRouterABIState.Lock()
 	if modelRouterABIState.shuttingDown {
 		modelRouterABIState.Unlock()
-		if previous == nil {
+		if plugin.store != nil && (previous == nil || plugin.store != previous.store) {
 			if err := plugin.store.Close(); err != nil {
 				logModelRouterEvent("", "error", "model_router.shutdown.storage_failed", diagnosticErrorFields(err))
 			}

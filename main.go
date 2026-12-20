@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"reflect"
+	"sync/atomic"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -16,6 +18,11 @@ const (
 var pluginVersion = "0.4.2"
 
 type modelRouterPlugin struct {
+	generation       *usageImport
+	gap              *usageGap
+	trackingSince    time.Time
+	upgrade          *usageUpgrade
+	quiesced         atomic.Bool
 	config           routerConfig
 	catalog          func() ([]catalogModel, error)
 	runtime          *routeRuntime
@@ -38,8 +45,18 @@ func newModelRouterPlugin(configYAML []byte, previous *modelRouterPlugin) (*mode
 	if err != nil {
 		return nil, pluginapi.Metadata{}, err
 	}
+	var pending bool
+	retryBlocked := previous != nil && previous.upgrade != nil && previous.quiesced.Load() && reflect.DeepEqual(previous.config, cfg)
+	reopeningCurrent := previous != nil && previous.quiesced.Load() && previous.generation == nil && (previous.upgrade == nil || retryBlocked)
+	if previous == nil || reopeningCurrent || previous.upgrade == nil && previous.config.DataPath != cfg.DataPath {
+		pending, err = pendingUsageUpgrade(cfg.DataPath)
+		if err != nil {
+			return nil, pluginapi.Metadata{}, err
+		}
+	}
 	runtime := newRouteRuntime(nil)
 	var store *usageStore
+	var upgrade *usageUpgrade
 	attribution := newAttributionTracker(nil)
 	var fetcher modelsDevCatalogFetcher
 	priceSync := &priceSyncState{}
@@ -52,20 +69,76 @@ func newModelRouterPlugin(configYAML []byte, previous *modelRouterPlugin) (*mode
 		if priceSync == nil {
 			priceSync = &priceSyncState{}
 		}
-		priceSync.mu.Lock()
-		if err := store.Reconfigure(cfg.DataPath, cfg.RetentionDays); err != nil {
+		switch {
+		case retryBlocked && !pending && (previous.upgrade.original == nil || verifySnapshotIdentity(cfg.DataPath, previous.upgrade.original) != nil):
+			upgrade = newUsageUpgrade(cfg.DataPath)
+			upgrade.original = previous.upgrade.original
+			upgrade.admissionErr = errUsageOwnerIdentity
+		case previous.upgrade != nil && !retryBlocked:
+			upgrade = previous.upgrade
+			if !reflect.DeepEqual(previous.config, cfg) {
+				upgrade.stop()
+				upgrade.log("configuration", "blocked", errUsageOwnerIdentity)
+				cfg = previous.config
+				runtime = previous.runtime
+			}
+		case previous.generation != nil:
+			if previous.config.DataPath != cfg.DataPath {
+				return nil, pluginapi.Metadata{}, errUsageOwnerIdentity
+			}
+			if previous.quiesced.Load() {
+				upgrade = newUsageUpgrade(cfg.DataPath)
+				store = nil
+			} else if err = store.Reconfigure(previous.generation.Destination, cfg.RetentionDays); err != nil {
+				return nil, pluginapi.Metadata{}, err
+			}
+		case pending && reopeningCurrent:
+			upgrade = newUsageUpgrade(cfg.DataPath)
+			store = nil
+		case pending:
+			return nil, pluginapi.Metadata{}, errUsageOwnerIdentity
+		default:
+			if previous.quiesced.Load() {
+				store = &usageStore{}
+				attribution = newAttributionTracker(nil)
+			}
+			priceSync.mu.Lock()
+			err = store.Reconfigure(cfg.DataPath, cfg.RetentionDays)
 			priceSync.mu.Unlock()
-			return nil, pluginapi.Metadata{}, err
+			if err != nil {
+				if !previous.quiesced.Load() {
+					return nil, pluginapi.Metadata{}, err
+				}
+				upgrade = newUsageUpgrade(cfg.DataPath)
+				upgrade.stop()
+				upgrade.log("rollback", "blocked", err)
+				store = nil
+			}
 		}
-		priceSync.mu.Unlock()
 	} else {
 		runtime.Sync(cfg.Routes)
-		store, err = openUsageStore(cfg.DataPath, cfg.RetentionDays)
-		if err != nil {
-			return nil, pluginapi.Metadata{}, err
+		if pending {
+			upgrade = newUsageUpgrade(cfg.DataPath)
+		} else {
+			store, err = openUsageStore(cfg.DataPath, cfg.RetentionDays)
+			if err != nil {
+				return nil, pluginapi.Metadata{}, err
+			}
 		}
 	}
-	plugin := &modelRouterPlugin{config: cfg, catalog: hostModelCatalog, runtime: runtime, store: store, attribution: attribution, modelsDevFetcher: fetcher, priceSync: priceSync}
+	if upgrade != nil {
+		attribution = nil
+	}
+	plugin := &modelRouterPlugin{upgrade: upgrade, config: cfg, catalog: hostModelCatalog, runtime: runtime, store: store, attribution: attribution, modelsDevFetcher: fetcher, priceSync: priceSync}
+	if upgrade != nil {
+		plugin.gap = upgrade.gap
+	} else if previous != nil && previous.config.DataPath == cfg.DataPath {
+		plugin.generation = previous.generation
+		plugin.gap, plugin.trackingSince = previous.gap, previous.trackingSince
+		if retryBlocked {
+			plugin.trackingSince = time.Now().UTC()
+		}
+	}
 	metadata := pluginapi.Metadata{
 		Name:             pluginName,
 		Version:          pluginVersion,
@@ -99,15 +172,24 @@ func (p *modelRouterPlugin) HttpRequest(_ context.Context, _ pluginapi.ExecutorH
 }
 
 func (p *modelRouterPlugin) HandleUsage(_ context.Context, record pluginapi.UsageRecord) {
-	if p == nil || !p.config.Enabled || p.store == nil {
+	if p == nil || !p.config.Enabled || p.quiesced.Load() || p.skipGapUsage(record) || p.store == nil {
 		return
 	}
+	if !p.store.admit() {
+		return
+	}
+	defer p.store.admissions.RUnlock()
 	started := time.Now()
 	var attribution attributionResult
-	if isRouterOnlyRecord(record) {
+	if p.gap != nil && record.RequestedAt.IsZero() && record.TraceID == "" {
+		attribution = attributionResult{Kind: attributionUnresolved, Reason: "missing_start_and_trace"}
+	} else if isRouterOnlyRecord(record) {
 		attribution = attributionResult{Kind: attributionRouted, RouterModel: routerAliasFromUsage(record.Model, record.Alias), Reason: "router_without_provider"}
 	} else {
 		attribution = p.attribution.Match(record)
+	}
+	if p.gap != nil && attribution.Kind == attributionUnresolved {
+		p.gap.ambiguous.Add(1)
 	}
 	stored := storedRecordFromUsage(record, attribution)
 	err := p.store.recordUsage(stored, attribution.Operation, attribution.RouteAttempt, attribution.activity)
@@ -115,7 +197,7 @@ func (p *modelRouterPlugin) HandleUsage(_ context.Context, record pluginapi.Usag
 }
 
 func (p *modelRouterPlugin) InterceptRequestBeforeAuth(_ context.Context, request pluginapi.RequestInterceptRequest) (pluginapi.RequestInterceptResponse, error) {
-	if p == nil || !p.config.Enabled || p.attribution == nil {
+	if p == nil || !p.config.Enabled || p.quiesced.Load() || p.gapOperation(request.RequestID, request.TraceID) || p.attribution == nil {
 		return pluginapi.RequestInterceptResponse{}, nil
 	}
 	if _, routed := p.matchingRoute(request.RequestedModel); routed {
@@ -126,7 +208,7 @@ func (p *modelRouterPlugin) InterceptRequestBeforeAuth(_ context.Context, reques
 }
 
 func (p *modelRouterPlugin) InterceptRequestAfterAuth(_ context.Context, request pluginapi.RequestInterceptRequest) (pluginapi.RequestInterceptResponse, error) {
-	if p != nil && p.config.Enabled && p.attribution != nil {
+	if p != nil && p.config.Enabled && !p.quiesced.Load() && !p.gapOperation(request.RequestID, request.TraceID) && p.attribution != nil {
 		p.attribution.updateDirectRequest(request)
 	}
 	return pluginapi.RequestInterceptResponse{}, nil

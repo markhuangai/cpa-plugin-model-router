@@ -167,7 +167,9 @@ func recoveryCause(err error) map[string]any {
 	}
 	return f
 }
-func (op *recoverOp) watch() func() {
+func (op *recoverOp) watch() func() { return op.watchEvent("storage.recovery") }
+
+func (op *recoverOp) watchEvent(event string) func() {
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
@@ -183,7 +185,7 @@ func (op *recoverOp) watch() func() {
 				stalled := time.Since(op.progress) >= 30*time.Second
 				op.mu.Unlock()
 				if stalled {
-					op.log("warn", "storage.recovery", "stalled", map[string]any{"next_action": "check_storage_capacity_and_io"})
+					op.log("warn", event, "stalled", map[string]any{"next_action": "check_storage_capacity_and_io"})
 				}
 			}
 		}
