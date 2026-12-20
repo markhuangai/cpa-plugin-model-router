@@ -14,6 +14,9 @@ import (
 
 var (
 	errLegacyOwner   = errors.New("cannot verify the resident v0.7.1 SQLite owner")
+	errLegacyPath    = fmt.Errorf("%w: shadow file unavailable", errLegacyOwner)
+	errLegacyMapping = fmt.Errorf("%w: shadow file does not match mapping", errLegacyOwner)
+	errLegacyPeer    = fmt.Errorf("%w: peer has not released storage", errLegacyOwner)
 	errLegacyDigest  = fmt.Errorf("%w: digest mismatch", errLegacyOwner)
 	errLegacySymbols = fmt.Errorf("%w: symbol origin", errLegacyOwner)
 	errLegacyBuild   = fmt.Errorf("%w: SQLite build", errLegacyOwner)
@@ -42,27 +45,49 @@ func publishedLegacyDigest() string {
 }
 
 type legacyImage struct {
-	path  string
-	base  uintptr
-	peers int
+	path       string
+	base       uintptr
+	peers      int
+	unreleased bool
 }
 
 // The shadow name is only a discovery hint. Match the mapped file before hashing it.
 func (image legacyImage) verify() error {
-	if image.base == 0 || !filepath.IsAbs(image.path) {
+	if image.unreleased {
+		return errLegacyPeer
+	}
+	if image.base == 0 || image.path == "" {
 		return errLegacyOwner
 	}
+	// CPA can load plugins relative to its working directory. Resolve only
+	// this copy for file checks, keeping the loader's name for RTLD_NOLOAD.
+	if !filepath.IsAbs(image.path) {
+		path, err := filepath.Abs(image.path)
+		if err != nil {
+			return errors.Join(errLegacyPath, err)
+		}
+		image.path = path
+	}
 	fi, err := usageFileIdentity(image.path)
-	if err != nil || !image.mappedFile(fi) {
-		return errors.Join(errLegacyOwner, err)
+	if err != nil {
+		return errors.Join(errLegacyPath, err)
+	}
+	if !image.mappedFile(fi) {
+		return errLegacyMapping
 	}
 	digest, err := sha256File(image.path)
-	if err != nil || digest == "" || !acceptLegacyDigest(digest) {
-		return errors.Join(errLegacyDigest, err)
+	if err != nil {
+		return errors.Join(errLegacyPath, err)
+	}
+	if digest == "" || !acceptLegacyDigest(digest) {
+		return errLegacyDigest
 	}
 	after, err := usageFileIdentity(image.path)
-	if err != nil || !os.SameFile(fi, after) || fi.Size() != after.Size() || !fi.ModTime().Equal(after.ModTime()) {
-		return errors.Join(errLegacyOwner, err)
+	if err != nil {
+		return errors.Join(errLegacyPath, err)
+	}
+	if !os.SameFile(fi, after) || fi.Size() != after.Size() || !fi.ModTime().Equal(after.ModTime()) {
+		return errLegacyMapping
 	}
 	return nil
 }

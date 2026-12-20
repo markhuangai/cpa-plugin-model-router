@@ -132,7 +132,7 @@ func TestSQLiteLegacySnapshotChild(t *testing.T) {
 	}()
 	if layout == "wrong-digest" {
 		owners, _, err := storagePeers()
-		if err != nil || len(owners) != 1 || !owners[0].mappedFile(recoveryFixtureStat(t, library)) || !errors.Is(owners[0].verify(), errLegacyOwner) {
+		if err != nil || len(owners) != 1 || !owners[0].mappedFile(recoveryFixtureStat(t, library)) || legacyOwnerCheck(owners[0].verify()) != "digest_mismatch" {
 			t.Fatal("incorrect image digest was not rejected")
 		}
 		return
@@ -216,9 +216,16 @@ func TestSQLiteLegacySnapshotChild(t *testing.T) {
 	duplicate := filepath.Join(root, "cliproxy-plugin-model-router-reload-177-3-"+publishedLegacyDigest()[:32]+sharedLibraryExtension())
 	recoveryFixtureWriteNew(t, duplicate, data)
 	wrong = image
-	wrong.path = duplicate
-	if !errors.Is(wrong.verify(), errLegacyOwner) {
-		t.Fatal("accepted a byte-identical file outside the resident mapping")
+	wrong.path, err = filepath.Rel(cwd, duplicate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = wrong.verify(); !errors.Is(err, errLegacyOwner) || legacyOwnerCheck(err) != "mapping_mismatch" {
+		t.Fatal("wrong result for a byte-identical file outside the resident mapping", err)
+	}
+	wrong.path += ".missing"
+	if err = wrong.verify(); !errors.Is(err, errLegacyOwner) || legacyOwnerCheck(err) != "shadow_missing" {
+		t.Fatal("wrong result for a missing shadow file", err)
 	}
 	if _, err = loadLegacyFixture(duplicate); err != nil {
 		t.Fatal(err)
@@ -315,7 +322,7 @@ func TestSQLiteUnreleasedPeerChild(t *testing.T) {
 		t.Fatal(err)
 	}
 	owners, _, err := storagePeers()
-	if err != nil || len(owners) != 1 || owners[0].storageReleased() {
+	if err != nil || len(owners) != 1 || !owners[0].unreleased {
 		t.Fatal("fixture must hold the current store", err)
 	}
 	var blocked *modelRouterPlugin
@@ -326,6 +333,9 @@ func TestSQLiteUnreleasedPeerChild(t *testing.T) {
 		blocked = selectUpgradeFixture(t, path)
 		if blocked.store != nil || blocked.upgrade == nil || blocked.upgrade.phase != "failed" || !errors.Is(blocked.upgrade.failure, errLegacyOwner) {
 			t.Fatalf("%s did not refuse the unreleased peer", mode)
+		}
+		if legacyOwnerCheck(blocked.upgrade.failure) != "peer_not_released" {
+			t.Fatal("unreleased peer misclassified", blocked.upgrade.failure)
 		}
 		route, err := blocked.RouteModel(t.Context(), pluginapi.ModelRouteRequest{RequestedModel: "available"})
 		if err != nil || !route.Handled {
@@ -341,7 +351,10 @@ func TestSQLiteUnreleasedPeerChild(t *testing.T) {
 			t.Fatal("second engine opened or replaced current store")
 		}
 	}
-	if err = peer.call(pluginabi.MethodPluginQuiesce, struct{}{}); err != nil || !owners[0].storageReleased() {
+	if err = peer.call(pluginabi.MethodPluginQuiesce, struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	if owners, _, err = storagePeers(); err != nil || len(owners) != 0 {
 		t.Fatal("peer did not release storage", err)
 	}
 	if err = blocked.quiesce(); err != nil || ModelRouterStorageReleasedV1() != 1 {
