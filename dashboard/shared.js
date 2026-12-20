@@ -42,6 +42,30 @@ const keyEl=document.getElementById('management-key');
 const connectEl=document.getElementById('connect');
 const authNoteEl=document.getElementById('auth-note');
 const workspaceEl=document.getElementById('workspace');
+const migrationAlert=document.getElementById('migration-alert');
+let migrationTimer;
+function lockForMigration(message){
+  if(migrationAlert.textContent!==message)migrationAlert.textContent=message;
+  if(!workspaceEl.inert){
+    workspaceEl.inert=true;
+    document.querySelectorAll('dialog[open]').forEach(dialog=>dialog.close());
+    migrationAlert.scrollIntoView({block:'nearest'});
+  }
+  if(!workspaceEl.hidden&&!migrationTimer)migrationTimer=window.setTimeout(checkMigration,3000);
+}
+async function checkMigration(){
+  // Preferences are read-only and available only after the verified store is active.
+  try{
+    await requestManagementJSON(USAGE_API+'/preferences',{cache:'no-store'});
+    migrationTimer=0;
+    workspaceEl.inert=false;
+    migrationAlert.textContent='';
+    showToast('Migration complete. Editing is available again.','success');
+  }catch(error){
+    migrationTimer=0;
+    lockForMigration(error.status===423?migrationAlert.textContent:'Unable to confirm migration status. Edits remain paused while we reconnect.');
+  }
+}
 const enabledEl=document.getElementById('plugin-enabled');
 const priorityEl=document.getElementById('plugin-priority');
 const saveStateEl=document.getElementById('save-state');
@@ -389,7 +413,10 @@ function copyResponseMetadata(response,meta,fields){
 async function readManagementResponse(response){
   const text=await response.text();
   if(!text)return {};
-  try{return JSON.parse(text)}catch(_error){return {message:text}}
+  let payload;
+  try{payload=JSON.parse(text)}catch(_error){return {message:text}}
+  if(response.status===423&&payload?.error==='migration_locked')lockForMigration(payload.message);
+  return payload;
 }
 async function directRequest(url,key,options,metadata){
   const headers=Object.assign({Accept:'application/json'},options.headers||{});
@@ -631,6 +658,7 @@ async function requestManagementJSON(url,options={},metadata={}){
   const operation=Number.isSafeInteger(metadata.operation_id)&&metadata.operation_id>0?metadata.operation_id:++operationSequence;
   const context=currentManagementContext(operation);
   const method=String(options.method??'GET').toUpperCase(),route=routeInfo(url,method);
+  if(workspaceEl.inert&&method!=='GET')throw Object.assign(new Error(migrationAlert.textContent),{status:423});
   if(context.mode==='direct'){
     if(!route)throw new Error('Unknown Model Router management route.');
     const key=directManagementKey();

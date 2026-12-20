@@ -23,7 +23,7 @@ func (p *modelRouterPlugin) RouteModel(_ context.Context, request pluginapi.Mode
 
 func (p *modelRouterPlugin) RegisterModels(_ context.Context, _ pluginapi.ModelRegistrationRequest) (pluginapi.ModelRegistrationResponse, error) {
 	response := pluginapi.ModelRegistrationResponse{Provider: pluginID}
-	if p == nil || !p.config.Enabled {
+	if p == nil {
 		return response, nil
 	}
 	if !p.quiesced.Load() {
@@ -31,6 +31,9 @@ func (p *modelRouterPlugin) RegisterModels(_ context.Context, _ pluginapi.ModelR
 		if p.generation != nil && p.gap.refreshReported.CompareAndSwap(false, true) {
 			logModelRouterEvent("", "info", "model_router.storage.migration", map[string]any{"phase": "selection", "outcome": "already_started", "operation_id": p.gap.id, "store_generation": p.generation.ID, "tracking": true, "editable": true})
 		}
+	}
+	if !p.config.Enabled {
+		return response, nil
 	}
 	response.Models = make([]pluginapi.ModelInfo, 0, len(p.config.Routes))
 	for _, route := range p.config.Routes {

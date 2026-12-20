@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"reflect"
 	"sync/atomic"
@@ -22,6 +23,7 @@ type modelRouterPlugin struct {
 	gap              *usageGap
 	trackingSince    time.Time
 	upgrade          *usageUpgrade
+	upgradeConfig    [sha256.Size]byte
 	quiesced         atomic.Bool
 	config           routerConfig
 	catalog          func() ([]catalogModel, error)
@@ -41,6 +43,11 @@ var (
 )
 
 func newModelRouterPlugin(configYAML []byte, previous *modelRouterPlugin) (*modelRouterPlugin, pluginapi.Metadata, error) {
+	// Decoding discards host fields such as priority and routes when disabled.
+	if previous != nil && previous.upgrade != nil && previous.upgradeConfig != sha256.Sum256(configYAML) {
+		previous.upgrade.log("configuration", "blocked", nil)
+		return nil, pluginapi.Metadata{}, fmt.Errorf("model router configuration is locked until migration completes")
+	}
 	cfg, err := decodeRouterConfig(configYAML)
 	if err != nil {
 		return nil, pluginapi.Metadata{}, err
@@ -75,12 +82,6 @@ func newModelRouterPlugin(configYAML []byte, previous *modelRouterPlugin) (*mode
 			upgrade.admissionErr = errUsageOwnerIdentity
 		case previous.upgrade != nil && !retryBlocked:
 			upgrade = previous.upgrade
-			if !reflect.DeepEqual(previous.config, cfg) {
-				upgrade.stop()
-				upgrade.log("configuration", "blocked", errUsageOwnerIdentity)
-				cfg = previous.config
-				runtime = previous.runtime
-			}
 		case previous.generation != nil:
 			if previous.config.DataPath != cfg.DataPath {
 				return nil, pluginapi.Metadata{}, errUsageOwnerIdentity
@@ -134,6 +135,7 @@ func newModelRouterPlugin(configYAML []byte, previous *modelRouterPlugin) (*mode
 	}
 	plugin := &modelRouterPlugin{upgrade: upgrade, config: cfg, catalog: hostModelCatalog, runtime: runtime, store: store, attribution: attribution, modelsDevFetcher: fetcher, priceSync: priceSync}
 	if upgrade != nil {
+		plugin.upgradeConfig = sha256.Sum256(configYAML)
 		plugin.gap = upgrade.gap
 	} else if previous != nil && previous.config.DataPath == cfg.DataPath {
 		plugin.generation = previous.generation

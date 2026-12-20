@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"strings"
@@ -76,19 +77,23 @@ func modelRouterManagementRegistration() managementRegistrationResponse {
 	}
 }
 
+func (u *usageUpgrade) lockMessage() string {
+	if u == nil {
+		return "Storage is switching. Tracking and edits are paused."
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.failure != nil || u.stopped {
+		return "Migration stopped. Tracking and edits remain paused. Check model_router.storage.migration for operation " + u.id + ", fix the cause and reload with the same data_path."
+	}
+	return "Migration in progress. Tracking and edits are paused. Editing will resume automatically when migration finishes."
+}
+
 func handleModelRouterManagement(plugin *modelRouterPlugin, request pluginapi.ManagementRequest) pluginapi.ManagementResponse {
 	path := strings.TrimRight(strings.TrimSpace(request.Path), "/")
 	if plugin != nil && path != modelRouterDashboardPath && path != modelRouterManagementPath+"/catalog" {
 		if plugin.upgrade != nil || plugin.quiesced.Load() || plugin.store != nil && !plugin.store.admit() {
-			message := "Tracking and editing are paused. Requests are still routing."
-			if u := plugin.upgrade; u != nil {
-				u.mu.Lock()
-				if u.failure != nil {
-					message += " Migration failed. Check model_router.storage.migration for operation " + u.id + ", fix the cause and reload with the same data_path."
-				}
-				u.mu.Unlock()
-			}
-			return modelRouterJSONResponse(http.StatusLocked, map[string]string{"error": "migration_locked", "message": message})
+			return modelRouterJSONResponse(http.StatusLocked, map[string]string{"error": "migration_locked", "message": plugin.upgrade.lockMessage()})
 		}
 		if plugin.store != nil {
 			defer plugin.store.admissions.RUnlock()
@@ -126,6 +131,11 @@ func handleModelRouterManagement(plugin *modelRouterPlugin, request pluginapi.Ma
 				"message": configDashboardError.Error(),
 			})
 		}
+		body := bytes.Clone(configDashboardHTML)
+		if plugin != nil && (plugin.upgrade != nil || plugin.quiesced.Load()) {
+			const alert = `<div id="migration-alert" role="alert">`
+			body = bytes.Replace(body, []byte(alert), []byte(alert+html.EscapeString(plugin.upgrade.lockMessage())), 1)
+		}
 		return pluginapi.ManagementResponse{
 			StatusCode: http.StatusOK,
 			Headers: http.Header{
@@ -135,7 +145,7 @@ func handleModelRouterManagement(plugin *modelRouterPlugin, request pluginapi.Ma
 				"Referrer-Policy":         {"no-referrer"},
 				"X-Content-Type-Options":  {"nosniff"},
 			},
-			Body: append([]byte(nil), configDashboardHTML...),
+			Body: body,
 		}
 	case modelRouterValidationPath:
 		if !strings.EqualFold(request.Method, http.MethodPost) {

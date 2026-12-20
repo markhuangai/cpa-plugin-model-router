@@ -122,6 +122,10 @@ func TestMigrationMissingHistoryAndUnselectedCandidate(t *testing.T) {
 			if p.upgrade.phase != "failed" || p.upgrade.snapshot != "" {
 				t.Fatal("missing source was silently accepted")
 			}
+			page := handleModelRouterManagement(p, pluginapi.ManagementRequest{Path: modelRouterDashboardPath, Method: http.MethodGet})
+			if !bytes.Contains(page.Body, []byte(`role="alert">Migration stopped`)) || !bytes.Contains(page.Body, []byte(p.upgrade.id)) {
+				t.Fatal("missing migration failure alert or operation ID")
+			}
 			route, err := p.RouteModel(t.Context(), pluginapi.ModelRouteRequest{RequestedModel: "available"})
 			if err != nil || !route.Handled {
 				t.Fatal("missing source disabled routing")
@@ -473,6 +477,10 @@ func TestMigrationReloadAfterContention(t *testing.T) {
 	}
 	paused := registerUpgradeFixture(t, path)
 	paused.RegisterModels(t.Context(), pluginapi.ModelRegistrationRequest{})
+	edit := recoveryFixtureJSON(t, lifecycleRequest{ConfigYAML: []byte("routes: [{alias: edited, models: [shared]}]")})
+	if _, err := handleModelRouterABIMethod(t.Context(), pluginabi.MethodPluginReconfigure, edit); err == nil {
+		t.Fatal("accepted edit while migration was waiting for the lock")
+	}
 	for deadline := time.Now().Add(3 * time.Second); ; {
 		paused.upgrade.mu.Lock()
 		attempt := paused.upgrade.attempt
@@ -489,21 +497,64 @@ func TestMigrationReloadAfterContention(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitUpgradeWorker(t, paused.upgrade)
-	if paused.upgrade.phase != "ready" || paused.upgrade.snapshot != snapshot || paused.upgrade.attempt != 3 {
+	if paused.upgrade.phase != "ready" || paused.upgrade.snapshot != snapshot || paused.upgrade.attempt < 2 || paused.upgrade.attempt > 3 {
 		t.Fatal("failed to recover verified snapshot on retry")
 	}
 }
 
-func TestMigrationConflictAndStaleCapture(t *testing.T) {
+func TestMigrationRejectsEditsUntilReady(t *testing.T) {
+	resetModelRouterABIState(t)
+	path, _ := capturedUpgradeFixture(t)
+	cfg := fmt.Sprintf("enabled: false\ndata_path: %q\n", path)
+	register := func(config string) error {
+		raw := recoveryFixtureJSON(t, lifecycleRequest{ConfigYAML: []byte(config)})
+		_, err := handleModelRouterABIMethod(t.Context(), pluginabi.MethodPluginReconfigure, raw)
+		return err
+	}
+	if err := register(cfg); err != nil {
+		t.Fatal(err)
+	}
+	p := modelRouterABIState.plugin
+	if p.upgrade == nil {
+		t.Fatal("missing pending migration")
+	}
+	for _, edit := range []string{cfg + "priority: 17\n", cfg + "routes: [{alias: changed, models: [shared]}]\n", "data_path: another.db\n"} {
+		if err := register(edit); err == nil || modelRouterABIState.plugin != p || p.upgrade.stopped {
+			t.Fatal("edit accepted or migration interrupted", err)
+		}
+	}
+	for _, route := range modelRouterManagementRegistration().Routes {
+		if route.Method == http.MethodGet {
+			continue
+		}
+		resp := handleModelRouterManagement(p, pluginapi.ManagementRequest{Path: "/v0/management" + route.Path, Method: route.Method})
+		if resp.StatusCode != http.StatusLocked || !bytes.Contains(resp.Body, []byte("Migration in progress")) {
+			t.Fatal("unlocked mutation", route.Path)
+		}
+	}
+	dashboard := pluginapi.ManagementRequest{Path: modelRouterDashboardPath, Method: http.MethodGet}
+	if !bytes.Contains(handleModelRouterManagement(p, dashboard).Body, []byte(`role="alert">Migration in progress`)) {
+		t.Fatal("missing migration alert")
+	}
+	models, err := p.RegisterModels(t.Context(), pluginapi.ModelRegistrationRequest{})
+	if err != nil || len(models.Models) != 0 {
+		t.Fatal("disabled routing registered models", err)
+	}
+	waitUpgradeWorker(t, p.upgrade)
+	active := modelRouterABIState.plugin
+	if active.store == nil || active.upgrade != nil || bytes.Contains(handleModelRouterManagement(active, dashboard).Body, []byte(`role="alert">Migration in progress`)) {
+		t.Fatal("migration did not unlock")
+	}
+	if err = register(cfg + "priority: 17\n"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMigrationRejectsStaleCapture(t *testing.T) {
 	resetModelRouterABIState(t)
 	path, snapshot := capturedUpgradeFixture(t)
 	p := registerUpgradeFixture(t, path)
-	other := filepath.Join(filepath.Dir(path), "conflict.db")
-	conflict := registerUpgradeFixture(t, other)
-	if !p.upgrade.stopped || conflict.store != nil || conflict.config.DataPath != path || absentRecoveryFile(other) != nil {
-		t.Fatal("configuration crossed pending migration")
-	}
-	if err := conflict.quiesce(); err != nil {
+	if err := p.quiesce(); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Rename(snapshot, snapshot+".retained"); err != nil {

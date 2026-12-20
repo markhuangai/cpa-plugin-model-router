@@ -126,7 +126,7 @@ func TestModelRouterManagementDashboardReusesCPAMCSessionAndTheme(t *testing.T) 
 		"function refreshDirty()",
 		"captureConfigurationBaseline();",
 		"captureConfigurationBaseline(submittedSnapshot);",
-		"if(state.busy||!state.dirty)return",
+		"if(workspaceEl.inert||state.busy||!state.dirty)return",
 		"if(state.dirty)saveConfiguration()",
 		"configurationActionsEl.inert=!value",
 		"button.tabIndex=-1",

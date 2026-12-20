@@ -46,7 +46,7 @@ func exerciseUpgradeSelection(t *testing.T, release []byte, blocked bool) {
 	requestHotSwapVersion(t, f, staged, version)
 	waitForStockRouterVersion(t, f.baseURL, version)
 	attempt := waitForSelectionEvent(t, f, version, outcome)
-	refreshUpgradeSelection(t, f, version, attempt)
+	refreshUpgradeSelection(t, f, version, attempt, blocked)
 	if len(f.calls()) != 0 {
 		t.Fatal("unexpected traffic before selection")
 	}
@@ -232,10 +232,14 @@ func waitForSelectionEvent(t *testing.T, f *routingFixture, version, phase strin
 	return ""
 }
 
-func refreshUpgradeSelection(t *testing.T, f *routingFixture, version, attempt string) {
+func refreshUpgradeSelection(t *testing.T, f *routingFixture, version, attempt string, locked bool) {
 	t.Helper()
 	patchRouterForUpgrade(t, f, `{"priority":17}`)
-	if waitForSelectionEvent(t, f, version, "selection") != attempt {
+	phase := "selection"
+	if locked {
+		phase = "configuration"
+	}
+	if waitForSelectionEvent(t, f, version, phase) != attempt {
 		t.Fatal("host model refresh replaced the worker")
 	}
 }
@@ -261,7 +265,7 @@ func exerciseUpgradeBoot(t *testing.T) {
 	if len(f.calls()) != 0 {
 		t.Fatal("unexpected inference before worker startup")
 	}
-	refreshUpgradeSelection(t, f, version, attempt)
+	refreshUpgradeSelection(t, f, version, attempt, true)
 	req, err := http.NewRequest(http.MethodPost, f.baseURL+modelRouterUsageBasePath+"/reset", strings.NewReader("{}"))
 	if err != nil {
 		t.Fatal(err)
