@@ -301,7 +301,10 @@ the latest PR revision. A human reviews and merges each PR.
 
 ## Build And Test
 
-Go 1.26.10 and a working C compiler are required. Workflow policy tests also require
+Go 1.26.10 and a working C compiler are required. On Linux, `make build` and
+the repeated-reload integration tests also need the target compiler’s static
+C library (`libc.a`) to build the embedded SQLite reader. This is a build-time
+requirement only. Workflow policy tests also require
 Node 24 to execute the CodeQL aggregate script against success and failure cases.
 
 ```bash

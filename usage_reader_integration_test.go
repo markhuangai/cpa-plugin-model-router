@@ -20,6 +20,16 @@ func TestSQLiteIsolatedReader(t *testing.T) {
 	original := readerBinary
 	readerBinary = recoveryFixtureFile(t, bin)
 	defer func() { readerBinary = original }()
+	// A bad header can fail during connection setup, before the first query.
+	bad := filepath.Join(t.TempDir(), "damaged.db")
+	recoveryFixtureWriteNew(t, bad, []byte("not a SQLite database"))
+	if err := readIsolated(t.Context(), bad, func(usageQuery) error {
+		t.Fatal("invalid source reached migration")
+		return nil
+	}); !sqliteNotDatabase(err) {
+		t.Fatalf("lost SQLite startup error: %v", err)
+	}
+
 	f := seedReleasedUsageFixture(t, "v0.7.1")
 	recoveryFixtureExec(t, f.db, "PRAGMA journal_mode=WAL")
 	recoveryFixtureTx(t, f.db, func(tx *sql.Tx) {
