@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -213,6 +214,10 @@ func TestMigrationLiveWritesBeforeHistoryAndReplay(t *testing.T) {
 		if r := handleModelRouterManagement(p, pluginapi.ManagementRequest{Method: "PUT", Path: modelRouterUsageBasePath + "/preferences", Body: recoveryFixtureJSON(t, prefs)}); r.StatusCode != 200 {
 			t.Fatal("edit blocked", r.StatusCode)
 		}
+		cfg := fmt.Sprintf("data_path: %q\nroutes: [{alias: available, models: [shared]}]", filepath.Join(t.TempDir(), "other.db"))
+		if _, _, err := newModelRouterPlugin([]byte(cfg), p); !errors.Is(err, errUsageOwnerIdentity) {
+			t.Fatalf("pending import allowed path change: %v", err)
+		}
 		if r := handleModelRouterManagement(p, pluginapi.ManagementRequest{Method: "POST", Path: modelRouterUsageBasePath + "/reset", Body: []byte(`{"confirm":"reset"}`)}); r.StatusCode != 423 {
 			t.Fatal("reset admitted")
 		}
@@ -280,13 +285,14 @@ func TestMigrationDamagedHistoryKeepsCommittedRequests(t *testing.T) {
 	if data[(page-1)*size] != 13 {
 		t.Fatal("expected request leaf")
 	}
+	readable := int64(594) - int64(binary.BigEndian.Uint16(data[(page-1)*size+3:]))
 	data[(page-1)*size] = 0
 	if err := os.WriteFile(f.path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
 	p := selectUpgradeFixture(t, f.path)
-	if p.history == nil || p.history.phase != "partial" || p.history.copied < 128 || p.history.copied >= 594 {
-		t.Fatal("damaged history should keep committed batches")
+	if p.history == nil || p.history.phase != "partial" || p.history.copied != readable {
+		t.Fatalf("expected all %d readable rows before the damaged page", readable)
 	}
 	p.HandleUsage(t.Context(), pluginapi.UsageRecord{Provider: "fixture", Model: "live", RequestedAt: time.Now().UTC(), Generate: true})
 	if recoveryFixtureInt(t, p.store.db, "SELECT max(sequence) FROM requests") != 601 {

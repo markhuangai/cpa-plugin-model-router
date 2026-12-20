@@ -246,9 +246,6 @@ func (store *usageStore) recordUsageWithClock(record storedUsageRecord, operatio
 			// or advance retention when opening only to deliver a late callback.
 			var err error
 			var release func() error
-			if g.warning.Load() {
-				return errInvalidSQLiteHistory
-			}
 			database, g, release, err = deliveryPool(g)
 			if err != nil {
 				g.noteError(err)
@@ -304,7 +301,7 @@ func (store *usageStore) recordUsageWithClock(record storedUsageRecord, operatio
 			return err
 		}
 		if operation != "" && attempt > 0 {
-			if _, err := transaction.Exec(`INSERT INTO route_activity_usage SELECT id, ?, ? FROM route_activity WHERE id = ?`, attempt, sequence, operation); err != nil {
+			if _, err := transaction.Exec(`INSERT INTO route_activity_usage(operation_id, attempt, sequence) SELECT id, ?, ? FROM route_activity WHERE id = ?`, attempt, sequence, operation); err != nil {
 				return err
 			}
 		}

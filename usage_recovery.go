@@ -205,20 +205,28 @@ func createUsageDatabase(path string) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err = file.Close(); err != nil {
+	created, statErr := file.Stat()
+	if err = errors.Join(statErr, file.Close()); err != nil {
 		return nil, err
 	}
 	db, err := openSQLiteDatabase(path, "WAL")
-	if err != nil {
+	if err == nil {
+		_, err = db.Exec("UPDATE store_state SET retention_policy_version=? WHERE id=1", recoveryPolicyVersion)
+		if err == nil {
+			err = syncParentDirectory(path)
+		}
+		if err == nil {
+			return db, nil
+		}
+		err = errors.Join(err, closeRecoveryDB(db))
+	}
+	if errors.Is(err, errUsageOwnerClose) {
 		return nil, err
 	}
-	if _, err = db.Exec("UPDATE store_state SET retention_policy_version=? WHERE id=1", recoveryPolicyVersion); err == nil {
-		err = syncParentDirectory(path)
+	if check := errors.Join(sameLegacyFile(path, created), rejectRecoverySidecars(path)); check != nil {
+		return nil, errors.Join(err, check)
 	}
-	if err != nil {
-		return nil, errors.Join(err, closeRecoveryDB(db))
-	}
-	return db, nil
+	return nil, errors.Join(err, removeSynced(path))
 }
 
 func sqliteNotDatabase(err error) bool { return onlyStorageErrors(err, nil, sqlite3.ErrNotADB) }

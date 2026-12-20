@@ -137,7 +137,7 @@ func (store *usageStore) beginActivity(id, route string, stream bool, started ti
 	}
 	defer tx.Rollback()
 	if newOwner {
-		if _, err := tx.Exec(`INSERT INTO route_activity_owners VALUES (?, ?)`, owner.id, started.UnixNano()); err != nil {
+		if _, err := tx.Exec(`INSERT INTO route_activity_owners(id, heartbeat_ns) VALUES (?, ?)`, owner.id, started.UnixNano()); err != nil {
 			return nil, err
 		}
 	}
@@ -197,7 +197,7 @@ func (activity *routeActivity) append(event activityEvent) error {
 	if err != nil {
 		return err
 	}
-	_, err = activity.owner.db.Exec(`INSERT INTO route_activity_events SELECT id, ?, ? FROM route_activity WHERE id = ?`,
+	_, err = activity.owner.db.Exec(`INSERT INTO route_activity_events(operation_id, ordinal, payload) SELECT id, ?, ? FROM route_activity WHERE id = ?`,
 		activity.ordinal, payload, activity.id)
 	activity.owner.storage.noteError(err)
 	return err

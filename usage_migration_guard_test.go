@@ -184,7 +184,7 @@ func TestLegacyMarkerBoundsAndRejectsNonRegularEntries(t *testing.T) {
 }
 
 func TestLegacyMigrationResumesVerifiableV1Phases(t *testing.T) {
-	for _, state := range []string{"copying-no-stage", "ready-staged", "backed_up-staged", "backed_up-installed", "installed"} {
+	for _, state := range []string{"copying-no-stage", "ready-staged", "ready-installed", "backed_up-staged", "backed_up-installed", "installed"} {
 		t.Run(state, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "usage.db")
 			raw, _, _, _ := writeLegacyUsageDatabase(t, path)
@@ -206,7 +206,9 @@ func TestLegacyMigrationResumesVerifiableV1Phases(t *testing.T) {
 						if err := os.Rename(stage, path); err != nil {
 							t.Fatal(err)
 						}
-						if state == "installed" {
+						if state == "ready-installed" {
+							m.Phase = "ready"
+						} else if state == "installed" {
 							m.Phase = "installed"
 						}
 					}

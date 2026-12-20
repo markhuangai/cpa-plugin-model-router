@@ -311,11 +311,17 @@ make build
 
 `make build` writes the host-platform library to `dist/model-router.<ext>`. The default suite covers strict config parsing, priority and round-robin state, reconfiguration, failure classification, header sanitization, model rewriting, non-stream failover, stream boundaries, CPA usage attribution, persistence, pricing, management endpoints, the management page, and native RPC registration.
 
-Run the opt-in black-box test against a local CPA source checkout:
+### Integration fixtures
+
+Use clean, separate checkouts of [CPA v8.1.12](https://github.com/router-for-me/CLIProxyAPI/commit/1c0d1cd5fea1cb2aeda5a06358bf74ae9277a3cd) at `1c0d1cd5fea1cb2aeda5a06358bf74ae9277a3cd` and [Model Router v0.7.1](https://github.com/markhuangai/cpa-plugin-model-router/commit/5fc1bdc70047df08950ac3855b1af2fb69ea1357) at `5fc1bdc70047df08950ac3855b1af2fb69ea1357`. Download the [v0.7.1 release](https://github.com/markhuangai/cpa-plugin-model-router/releases/tag/v0.7.1) for your platform and extract the library beside the unchanged `model-router_0.7.1_<goos>_<goarch>.zip`. The suite verifies both files.
+
+Set absolute paths. For example, on Linux amd64:
 
 ```bash
-CPA_SOURCE=../CLIProxyAPI \
-  go test -tags=integration ./... -count=1 -v
+export CPA_SOURCE=/absolute/path/to/CLIProxyAPI
+export MODEL_ROUTER_V071_SOURCE=/absolute/path/to/model-router-v071
+export MODEL_ROUTER_RELEASE_BIN=/absolute/path/to/release/model-router.so
+go test -tags=integration ./... -count=1 -timeout=20m -v
 ```
 
 The black-box test builds CPA and the native plugin in a temporary directory, starts logical providers on a local mock OpenAI-compatible server, loads the library through CPA, and verifies all of the following without real provider credentials. Public CI runs it against the minimum supported CPA v8.1.12 commit:

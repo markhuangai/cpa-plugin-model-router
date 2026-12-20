@@ -95,7 +95,9 @@ Startup checks the storage version, required columns, request sequence key, save
 
 **If migration stops**, check `model_router.storage.migration` logs for the operation ID. Invalid settings, an unsafe sequence or unverified ownership block activation. Physical corruption in the active database stops tracking and edits. Routing remains available. Preserve all files and inspect a consistent backup before attempting repairs.
 
-**If history is pending**, correct transient issues such as low disk space and reload the plugin. The router reopens the active database immediately and rescans the original up to the saved sequence limit. It skips existing IDs and leaves live requests and settings alone. A missing source or one below the saved limit keeps reset locked. If a legacy page is unreadable, the router keeps committed batches and displays a partial-history warning. Reset becomes available once the complete or partial outcome is saved. Neither outcome replays after reset.
+An interrupted setup can leave unpublished `<data_path>.router-upgrade-v1.pending-<id>` directories. Stop CPA and back up the full set before moving confirmed staging directories off the volume. Leave the active `<data_path>.router-upgrade-v1` directory intact.
+
+**If history is pending**, correct transient issues such as low disk space and reload the plugin through CPA’s plugin update flow or restart CPA. Editing configuration alone does not retry the import. Keep `data_path` unchanged until history finishes. The router reopens the active database immediately and rescans the original up to the saved sequence limit. It skips existing IDs and leaves live requests and settings alone. A missing source or one below the saved limit keeps reset locked. If a legacy page is unreadable, the router saves the readable rows returned before the error and displays a partial-history warning. Reset becomes available once the complete or partial outcome is saved. Neither outcome replays after reset.
 
 **When restoring a backup**, close the plugin and restore the original, the entire `<data_path>.router-upgrade-v1*` set and SQLite sidecars from one backup. Preserve private permissions. The router derives the active path from `data_path` and accepts new file IDs after a restore. It cannot tell whether otherwise compatible files came from different backups. Dated databases from unpublished builds are unsupported. If the active database is missing or selection records conflict, preserve the files and check the dashboard warning. Never delete markers to force a retry or revert to the original, which can lack later usage and edits.
 
@@ -325,11 +327,9 @@ Before publishing changes to this feature, run:
 ```bash
 make check
 make build
-CPA_SOURCE=../CLIProxyAPI \
-  go test -tags=integration ./... -count=1
 ```
 
-Public CI runs this suite against the exact CPA v8.1.12 commit so the minimum supported delivery contract remains covered.
+Prepare the [pinned integration fixtures](../README.md#integration-fixtures) and run the full integration command there. Public CI uses the same CPA v8.1.12 commit.
 
 For repeatable query performance comparisons, point the optional benchmark at a representative SQLite database:
 

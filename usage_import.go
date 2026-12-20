@@ -81,17 +81,17 @@ func (u *usageUpgrade) importRequests(ctx context.Context, store *usageStore, q 
 	if writeErr != nil {
 		return writeErr
 	}
-	if isSQLiteCorruption(err) || sqliteNotDatabase(err) {
-		m.Status = "partial"
-		return nil
-	}
-	if err != nil {
+	partial := isSQLiteCorruption(err) || sqliteNotDatabase(err)
+	if err != nil && !partial {
 		return err
 	}
 	if err = flush(); err != nil {
 		return err
 	}
 	m.Status = "complete"
+	if partial {
+		m.Status = "partial"
+	}
 	return nil
 }
 

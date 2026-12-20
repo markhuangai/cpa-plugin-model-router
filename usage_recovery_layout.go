@@ -99,17 +99,18 @@ func readCurrentState(tx *sql.Tx) (recoveryState, error) {
 	if err = rows.Close(); err != nil {
 		return state, err
 	}
-	var largest any
-	err = tx.QueryRow("SELECT sequence FROM requests NOT INDEXED ORDER BY sequence DESC LIMIT 1").Scan(&largest)
-	if err == nil {
-		if n, valid := largest.(int64); !valid || n > state.Sequence {
-			return state, invalidRecoveryState("maximum request sequence")
-		}
+	return state, q.checkSequence(state.Sequence)
+}
+
+func (q usageQuery) checkSequence(high int64) error {
+	v, err := q.singleton("SELECT max(sequence) FROM requests NOT INDEXED", 1)
+	if err != nil || v[0] == nil {
+		return err
 	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return state, err
+	if n, ok := v[0].(int64); !ok || n > high {
+		return invalidRecoveryState("maximum request sequence")
 	}
-	return state, nil
+	return nil
 }
 
 func (q usageQuery) settings(legacy bool) (recoveryState, error) {

@@ -241,7 +241,7 @@ func recoverLegacyMigration(path, temporaryPath, backupPath, markerPath string, 
 	if err != nil {
 		return err
 	}
-	if (marker.Phase == "backed_up" || marker.Phase == "installed") && sourceKind == usageDatabaseSQLite && backupKind == usageDatabaseLegacyBbolt && temporaryKind == usageDatabaseMissing {
+	if (marker.Phase == "ready" || marker.Phase == "backed_up" || marker.Phase == "installed") && sourceKind == usageDatabaseSQLite && backupKind == usageDatabaseLegacyBbolt && temporaryKind == usageDatabaseMissing {
 		if err := verifyMigrationSourceFingerprint(backupPath, marker); err != nil {
 			return err
 		}

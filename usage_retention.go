@@ -253,11 +253,9 @@ func (p *retentionPass) batch(ctx context.Context, phase string, fn func(*sql.Tx
 		return false, err
 	}
 	// A custom cascade must not delete configuration along with expired history.
-	if counts != (retentionCounts{}) {
-		var id int
-		if err := tx.QueryRowContext(ctx, "SELECT id FROM store_state WHERE id=1").Scan(&id); err != nil {
-			return false, errors.Join(errCriticalSQLiteState, err)
-		}
+	var id int
+	if err := tx.QueryRowContext(ctx, "SELECT id FROM store_state WHERE id=1").Scan(&id); err != nil {
+		return false, errors.Join(errCriticalSQLiteState, err)
 	}
 	if err := tx.Commit(); err != nil {
 		return false, err

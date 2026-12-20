@@ -414,20 +414,61 @@ func TestSQLiteVerifiedOpenDoesNotRetireSharedLiveDelayedOwner(t *testing.T) {
 	}
 }
 
+func TestSQLiteNewStoreRetryAfterSchemaFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "usage.db")
+	original := activitySchema
+	activitySchema = append(activitySchema, "CREATE TABLE invalid(")
+	db, err := createUsageDatabase(path)
+	activitySchema = original
+	if db != nil || err == nil || absentRecoveryFile(path) != nil {
+		t.Fatalf("failed initialization left a primary: %v", err)
+	}
+	recoveryFixtureIntegrity(t, openTestUsageStore(t, path).db)
+}
+
 func TestSQLiteCurrentStoreAllowsExtraSchema(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage.db")
 	db := recoveryFixtureNew(t, path, true)
 	recoveryFixtureExec(t, db, `CREATE TABLE notes(id INTEGER PRIMARY KEY);
 		ALTER TABLE requests ADD COLUMN note TEXT;
 		DROP INDEX route_activity_usage_sequence;
-		CREATE INDEX by_sequence ON route_activity_usage(sequence DESC)`)
+		CREATE INDEX by_sequence ON route_activity_usage(sequence DESC);
+		ALTER TABLE route_activity_owners ADD COLUMN note TEXT;
+		ALTER TABLE route_activity_events ADD COLUMN note TEXT;
+		ALTER TABLE route_activity_usage RENAME TO old_links;
+		CREATE TABLE route_activity_usage(operation_id TEXT, sequence INTEGER, attempt INTEGER, PRIMARY KEY(operation_id,sequence))`)
 	recoveryFixtureClose(t, db)
 	store := openTestUsageStore(t, path)
 	if err := store.Record(recoveryFixtureRecord(0, time.Now())); err != nil {
 		t.Fatal(err)
 	}
-	if recoveryFixtureInt(t, store.db, "SELECT count(*) FROM requests WHERE sequence=1") != 1 {
-		t.Fatal("live request missing")
+	now := time.Now()
+	a, err := store.beginActivity("custom", "route", false, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.finish("success", now)
+	if err := a.append(activityEvent{Event: "result", Attempt: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.recordUsage(recoveryFixtureRecord(0, now), a.id, 1, a); err != nil {
+		t.Fatal(err)
+	}
+	if recoveryFixtureInt(t, store.db, "SELECT count(*) FROM route_activity_usage WHERE sequence=2 AND attempt=1 AND operation_id=?", a.id) != 1 {
+		t.Fatal("wrong activity link")
+	}
+}
+
+func TestSQLiteIgnoredDeletePreservesSettings(t *testing.T) {
+	db := openTestUsageStore(t, filepath.Join(t.TempDir(), "usage.db")).db
+	recoveryFixtureTx(t, db, func(tx *sql.Tx) {
+		recoveryFixturePut(t, tx, recoveryFixtureRecord(1, recoveryFixtureNow.Add(-31*24*time.Hour)))
+		recoveryFixtureExec(t, tx, `CREATE TRIGGER ignore_request BEFORE DELETE ON requests
+			BEGIN DELETE FROM store_state; SELECT RAISE(IGNORE); END`)
+	})
+	err := pruneUsageRetention(t.Context(), db, recoveryFixtureNow, "fixture")
+	if !errors.Is(err, errCriticalSQLiteState) || recoveryFixtureInt(t, db, "SELECT count(*) FROM store_state") != 1 {
+		t.Fatalf("zero-count deletion lost settings: %v", err)
 	}
 }
 

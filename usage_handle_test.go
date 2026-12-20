@@ -259,6 +259,35 @@ func TestSQLiteVerifiedSharedAndDelayedPoolsPreservePerConnectionFull(t *testing
 	assertExistingPoolFull(t, mode, "delete")
 }
 
+func TestSQLiteDelayedWarningUsesVerifiedPool(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "a.db")
+	s := openTestUsageStore(t, path)
+	now := time.Now().UTC()
+	a, err := s.beginActivity("late", "route", false, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.finish("success", now); err != nil {
+		t.Fatal(err)
+	}
+	s.current.Load().noteError(errInvalidSQLiteHistory)
+	if err := s.Reconfigure(filepath.Join(root, "b.db")); err != nil {
+		t.Fatal(err)
+	}
+	rec := recoveryFixtureRecord(0, now)
+	if err := s.recordUsage(rec, a.id, 1, a); !errors.Is(err, errInvalidSQLiteHistory) {
+		t.Fatalf("unverified delivery: %v", err)
+	}
+	serving := openTestUsageStore(t, path)
+	if err := s.recordUsage(rec, a.id, 1, a); err != nil {
+		t.Fatal(err)
+	}
+	if recoveryFixtureInt(t, serving.db, "SELECT count(*) FROM route_activity_usage WHERE operation_id='late'") != 1 {
+		t.Fatal("verified pool lost delayed usage")
+	}
+}
+
 func TestSQLiteDelayedDeliveryAfterPathReturnUsesOriginalInodeOnly(t *testing.T) {
 	for _, changed := range []bool{false, true} {
 		t.Run(fmt.Sprint(changed), func(t *testing.T) {

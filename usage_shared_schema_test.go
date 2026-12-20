@@ -191,6 +191,7 @@ func TestMigrationIgnoresUnusedSchema(t *testing.T) {
 func TestMigrationRequiresUsableSource(t *testing.T) {
 	for name, change := range map[string]string{
 		"version":         "UPDATE store_state SET storage_schema_version=99",
+		"low-sequence":    "UPDATE store_state SET next_sequence=6",
 		"malformed-price": "UPDATE store_state SET prices_json='bad'",
 		"missing-setting": "ALTER TABLE store_state DROP COLUMN preferences_json",
 		"missing-payload": "ALTER TABLE requests DROP COLUMN payload",

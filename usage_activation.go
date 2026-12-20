@@ -259,6 +259,10 @@ func (u *usageUpgrade) resume(ctx context.Context) (result error) {
 			if e != nil {
 				return e
 			}
+			// A damaged last page still permits salvage of readable history.
+			if e = q.checkSequence(state.Sequence); e != nil && !isSQLiteCorruption(e) && !sqliteNotDatabase(e) {
+				return e
+			}
 			m = &usageImport{ID: u.id, Sequence: state.Sequence, Status: "pending"}
 			if e = u.publish(ctx, source, m, state); e != nil {
 				return e

@@ -161,6 +161,16 @@ func selectUpgradeFixture(t *testing.T, source string) *modelRouterPlugin {
 	return modelRouterABIState.plugin
 }
 
+func TestMigrationReconfigureAfterHistory(t *testing.T) {
+	resetModelRouterABIState(t)
+	selectUpgradeFixture(t, closedLegacyFixture(t))
+	path := filepath.Join(t.TempDir(), "next.db")
+	next := registerUpgradeFixture(t, path)
+	if next.history != nil || next.store.path != path {
+		t.Fatal("completed history retained the previous destination")
+	}
+}
+
 func TestMigrationDurableActivation(t *testing.T) {
 	resetModelRouterABIState(t)
 	source := closedLegacyFixture(t)

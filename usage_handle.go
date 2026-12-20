@@ -402,6 +402,9 @@ func deliveryPool(origin *usageDatabaseHandle) (*sql.DB, *usageDatabaseHandle, f
 		return h.db, h, h.release, nil
 	}
 	usageHandles.Unlock()
+	if origin.warning.Load() {
+		return nil, origin, nil, errInvalidSQLiteHistory
+	}
 	db, guard, err := openExistingUsageForDelivery(path, original)
 	return db, origin, func() error { return closeUsageWithGuard(db, guard) }, err
 }

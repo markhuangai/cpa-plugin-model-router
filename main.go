@@ -65,9 +65,10 @@ func newModelRouterPlugin(configYAML []byte, previous *modelRouterPlugin) (*mode
 		plugin.store, plugin.attribution = previous.store, previous.attribution
 		plugin.upgrade, plugin.history, plugin.trackingSince = previous.upgrade, previous.history, previous.trackingSince
 		if previous.config.DataPath != cfg.DataPath {
-			if previous.history != nil || previous.upgrade != nil {
+			if status := previous.storageStatus(); status.Pending || status.Locked {
 				return nil, pluginapi.Metadata{}, errUsageOwnerIdentity
 			}
+			plugin.history = nil
 			if pending, e := resolveUsageUpgrade(cfg.DataPath); e != nil || pending != nil {
 				return nil, pluginapi.Metadata{}, errors.Join(e, errUsageOwnerIdentity)
 			}
