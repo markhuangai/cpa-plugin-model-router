@@ -313,7 +313,7 @@ make build
 
 ### Integration fixtures
 
-Use clean, separate checkouts of [CPA v8.1.12](https://github.com/router-for-me/CLIProxyAPI/commit/1c0d1cd5fea1cb2aeda5a06358bf74ae9277a3cd) at `1c0d1cd5fea1cb2aeda5a06358bf74ae9277a3cd` and [Model Router v0.7.1](https://github.com/markhuangai/cpa-plugin-model-router/commit/5fc1bdc70047df08950ac3855b1af2fb69ea1357) at `5fc1bdc70047df08950ac3855b1af2fb69ea1357`. Download the [v0.7.1 release](https://github.com/markhuangai/cpa-plugin-model-router/releases/tag/v0.7.1) for your platform and extract the library beside the unchanged `model-router_0.7.1_<goos>_<goarch>.zip`. The suite verifies both files.
+Use clean, separate checkouts of [CPA v8.1.12](https://github.com/router-for-me/CLIProxyAPI/commit/1c0d1cd5fea1cb2aeda5a06358bf74ae9277a3cd) at `1c0d1cd5fea1cb2aeda5a06358bf74ae9277a3cd` and [Model Router v0.7.1](https://github.com/markhuangai/cpa-plugin-model-router/commit/5fc1bdc70047df08950ac3855b1af2fb69ea1357) at `5fc1bdc70047df08950ac3855b1af2fb69ea1357`. Download the [v0.7.1 release](https://github.com/markhuangai/cpa-plugin-model-router/releases/tag/v0.7.1) for your platform and extract the library beside the unchanged `model-router_0.7.1_<goos>_<goarch>.zip`. The suite verifies both files. On Linux amd64, set `MODEL_ROUTER_RC1_ARCHIVE` to the unchanged [RC.1 archive](https://github.com/markhuangai/cpa-plugin-model-router/releases/download/v0.8.0-rc.1/model-router_0.8.0-rc.1_linux_amd64.zip) for the repeated reload test. Use `make build` to embed the isolated reader in local plugin builds.
 
 Set absolute paths. For example, on Linux amd64:
 
@@ -321,6 +321,7 @@ Set absolute paths. For example, on Linux amd64:
 export CPA_SOURCE=/absolute/path/to/CLIProxyAPI
 export MODEL_ROUTER_V071_SOURCE=/absolute/path/to/model-router-v071
 export MODEL_ROUTER_RELEASE_BIN=/absolute/path/to/release/model-router.so
+export MODEL_ROUTER_RC1_ARCHIVE=/absolute/path/to/model-router_0.8.0-rc.1_linux_amd64.zip
 go test -tags=integration ./... -count=1 -timeout=20m -v
 ```
 

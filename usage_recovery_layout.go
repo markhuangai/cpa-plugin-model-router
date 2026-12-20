@@ -9,6 +9,8 @@ import (
 	"math"
 	"strings"
 	"time"
+
+	"github.com/markhuangai/cpa-plugin-model-router/internal/legacyreader"
 )
 
 // Keep SQLite's nil, string and []byte values intact so copying settings preserves their storage classes.
@@ -19,29 +21,6 @@ type recoveryState struct {
 }
 
 type usageQuery func(string, int, func([]any) error) error
-
-func queryUsage(ctx context.Context, tx *sql.Tx) usageQuery {
-	return func(query string, n int, visit func([]any) error) error {
-		rows, err := tx.QueryContext(ctx, query)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		values, ptrs := make([]any, n), make([]any, n)
-		for i := range values {
-			ptrs[i] = &values[i]
-		}
-		for rows.Next() {
-			if err = rows.Scan(ptrs...); err != nil {
-				return err
-			}
-			if err = visit(values); err != nil {
-				return err
-			}
-		}
-		return rows.Err()
-	}
-}
 
 func (q usageQuery) singleton(sql string, n int) ([]any, error) {
 	var row []any
@@ -77,7 +56,7 @@ func (q usageQuery) legacyLayout() (bool, error) {
 }
 
 func readCurrentState(tx *sql.Tx) (recoveryState, error) {
-	q := queryUsage(context.Background(), tx)
+	q := usageQuery(legacyreader.Query(context.Background(), tx))
 	legacy, err := q.legacyLayout()
 	if err != nil {
 		return recoveryState{}, err

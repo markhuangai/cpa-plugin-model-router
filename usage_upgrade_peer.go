@@ -37,34 +37,30 @@ static int peerStorageReleased(const char *path,uintptr_t base) {
 import "C"
 import "unsafe"
 
-// Released images may remain mapped after a swap. At most one may still own storage.
-func storageOwner() (legacyImage, error) {
+// Count all peers for admission, but only unreleased images can still own storage.
+func storagePeers() (owners []legacyImage, peers int, err error) {
 	image, err := residentRouterImage(0)
 	if err == errLegacyOwner && image.peers == 0 {
-		return legacyImage{}, nil
+		return nil, 0, nil
 	}
 	if err != nil {
-		return legacyImage{}, err
+		return nil, 0, err
 	}
-	owner := legacyImage{peers: image.peers}
+	peers = image.peers
 	seen := make(map[uintptr]bool)
-	for i := 0; i < owner.peers; i++ {
+	for i := 0; i < peers; i++ {
 		if i > 0 {
 			image, err = residentRouterImage(i)
 		}
-		if err != nil || image.peers != owner.peers || seen[image.base] {
-			return legacyImage{}, errLegacyOwner
+		if err != nil || image.peers != peers || seen[image.base] {
+			return nil, 0, errLegacyOwner
 		}
 		seen[image.base] = true
-		if image.storageReleased() {
-			continue
+		if !image.storageReleased() {
+			owners = append(owners, image)
 		}
-		if owner.base != 0 {
-			return legacyImage{}, errLegacyOwner
-		}
-		owner = image
 	}
-	return owner, nil
+	return owners, peers, nil
 }
 
 func (image legacyImage) storageReleased() bool {

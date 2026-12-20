@@ -35,6 +35,22 @@ func setBroadUsageFixtureACL(t *testing.T, path string, inherit string) {
 	}
 }
 
+func TestSQLiteWindowsReaderIsPrivateInPermissiveParent(t *testing.T) {
+	parent := t.TempDir()
+	setBroadUsageFixtureACL(t, parent, "OICI")
+	dir, err := createReaderDirectory(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Join(dir, "reader.exe")
+	if err := os.WriteFile(name, []byte("fixture"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyRecoveryPrivateAccess(name, false); err != nil {
+		t.Fatal("reader inherited broad access", err)
+	}
+}
+
 func TestSQLiteWindowsLockCreationIsPrivateInPermissiveParent(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "permissive")
 	if err := os.Mkdir(dir, 0700); err != nil {

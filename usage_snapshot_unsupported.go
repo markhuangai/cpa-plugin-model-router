@@ -7,6 +7,6 @@ import (
 	"os"
 )
 
-func storageOwner() (legacyImage, error)                                       { return legacyImage{}, nil }
+func storagePeers() ([]legacyImage, int, error)                                { return nil, 0, nil }
 func (legacyImage) mappedFile(os.FileInfo) bool                                { return false }
 func (legacyImage) read(context.Context, string, func(usageQuery) error) error { return errLegacyOwner }

@@ -28,6 +28,9 @@ func exerciseNativeSnapshots(t *testing.T, release []byte) {
 	for _, layout := range layouts {
 		t.Run(layout, func(t *testing.T) {
 			root := t.TempDir()
+			if layout == "locks" {
+				runSmokeCommand(t, ".", "go", "build", "-o", filepath.Join(root, "reader"), "./cmd/legacy-reader")
+			}
 			library := filepath.Join(root, "release.bin")
 			recoveryFixtureWriteNew(t, library, release)
 			bin, err := os.Executable()
@@ -115,7 +118,7 @@ func TestSQLiteLegacySnapshotChild(t *testing.T) {
 	}
 	recoveryFixtureWriteNew(t, library, data)
 	source := filepath.Join(root, "usage.db")
-	if image, err := storageOwner(); err != nil || image.peers != 0 || image.base != 0 {
+	if owners, peers, err := storagePeers(); err != nil || peers != 0 || len(owners) != 0 {
 		t.Fatal("unexpected owner")
 	}
 	owner, err := loadLegacyFixture(library)
@@ -128,8 +131,8 @@ func TestSQLiteLegacySnapshotChild(t *testing.T) {
 		}
 	}()
 	if layout == "wrong-digest" {
-		image, err := storageOwner()
-		if err != nil || !image.mappedFile(recoveryFixtureStat(t, library)) || !errors.Is(image.verify(), errLegacyOwner) {
+		owners, _, err := storagePeers()
+		if err != nil || len(owners) != 1 || !owners[0].mappedFile(recoveryFixtureStat(t, library)) || !errors.Is(owners[0].verify(), errLegacyOwner) {
 			t.Fatal("incorrect image digest was not rejected")
 		}
 		return
@@ -143,10 +146,11 @@ func TestSQLiteLegacySnapshotChild(t *testing.T) {
 	recoveryFixtureExec(t, db, "CREATE TABLE store_state(id INTEGER PRIMARY KEY,next_sequence INTEGER)")
 	recoveryFixtureExec(t, db, "INSERT INTO store_state VALUES(1,0)")
 	recoveryFixtureClose(t, db)
-	image, err := legacyReader()
-	if err != nil {
+	owners, err := legacyReaders()
+	if err != nil || len(owners) != 1 {
 		t.Fatal(err)
 	}
+	image := owners[0]
 	if err = image.read(t.Context(), detached, func(usageQuery) error { return nil }); !errors.Is(err, errLegacyJournal) {
 		t.Fatal("accepted rollback journal", err)
 	}
@@ -164,8 +168,8 @@ func TestSQLiteLegacySnapshotChild(t *testing.T) {
 	if wal, err := os.Lstat(source + "-wal"); err != nil || wal.Size() == 0 {
 		t.Fatal("expected an active WAL")
 	}
-	image, err = storageOwner()
-	if err != nil {
+	owners, err = legacyReaders()
+	if err != nil || len(owners) != 1 || owners[0] != image {
 		t.Fatal(err)
 	}
 	wrong := image
@@ -183,6 +187,7 @@ func TestSQLiteLegacySnapshotChild(t *testing.T) {
 		if err != nil || again.handle != owner.handle {
 			t.Fatal("reloading the same artifact changed the owner")
 		}
+		readerBinary = recoveryFixtureFile(t, filepath.Join(cwd, "reader"))
 		exerciseSnapshotLocks(t, root, source, image, write)
 		return
 	}
@@ -218,8 +223,18 @@ func TestSQLiteLegacySnapshotChild(t *testing.T) {
 	if _, err = loadLegacyFixture(duplicate); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = storageOwner(); !errors.Is(err, errLegacyOwner) {
-		t.Fatal("accepted ambiguous resident owners")
+	if owners, err = legacyReaders(); err != nil || len(owners) != 2 {
+		t.Fatal("expected two independently verified copies", err)
+	}
+	if layout == "local" && runtime.GOOS == "linux" {
+		unknown := filepath.Join(root, "cliproxy-plugin-model-router-unknown.so")
+		recoveryFixtureWriteNew(t, unknown, append(data, 0))
+		if _, err = loadLegacyFixture(unknown); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = legacyReaders(); !errors.Is(err, errLegacyDigest) {
+			t.Fatal("accepted a mixed group with an unknown owner", err)
+		}
 	}
 }
 
@@ -299,8 +314,8 @@ func TestSQLiteUnreleasedPeerChild(t *testing.T) {
 	if err = peer.call(pluginabi.MethodUsageHandle, pluginapi.UsageRecord{Provider: "fixture", Model: "second", RequestedAt: time.Now().UTC(), Generate: true}); err != nil {
 		t.Fatal(err)
 	}
-	image, err := storageOwner()
-	if err != nil || image.storageReleased() {
+	owners, _, err := storagePeers()
+	if err != nil || len(owners) != 1 || owners[0].storageReleased() {
 		t.Fatal("fixture must hold the current store", err)
 	}
 	var blocked *modelRouterPlugin
@@ -326,7 +341,7 @@ func TestSQLiteUnreleasedPeerChild(t *testing.T) {
 			t.Fatal("second engine opened or replaced current store")
 		}
 	}
-	if err = peer.call(pluginabi.MethodPluginQuiesce, struct{}{}); err != nil || !image.storageReleased() {
+	if err = peer.call(pluginabi.MethodPluginQuiesce, struct{}{}); err != nil || !owners[0].storageReleased() {
 		t.Fatal("peer did not release storage", err)
 	}
 	if err = blocked.quiesce(); err != nil || ModelRouterStorageReleasedV1() != 1 {

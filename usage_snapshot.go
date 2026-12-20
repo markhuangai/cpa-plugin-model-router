@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+
+	"github.com/markhuangai/cpa-plugin-model-router/internal/legacyreader"
 )
 
 var (
@@ -82,6 +84,6 @@ func readLegacyFile(ctx context.Context, path string, cold bool, visit func(usag
 		if mode != "wal" && !(cold && mode == "delete") {
 			return errLegacyJournal
 		}
-		return visit(queryUsage(ctx, tx))
+		return visit(legacyreader.Query(ctx, tx))
 	})
 }

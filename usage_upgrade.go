@@ -36,16 +36,16 @@ func resolveUsageUpgrade(path string) (*usageUpgrade, error) {
 			break
 		}
 	}
-	image, err := storageOwner()
-	if err != nil || image.peers != 0 {
-		if evidence == nil && err == nil && image.base == 0 {
+	owners, peers, err := storagePeers()
+	if err != nil || peers != 0 {
+		if evidence == nil && err == nil && len(owners) == 0 {
 			if _, identityErr := usageFileIdentity(path); identityErr == nil {
 				return nil, nil
 			}
 		}
-		// Verify a possible single legacy owner only after CPA selects this candidate.
+		// Verify legacy images only after CPA selects this candidate.
 		u := newUsageUpgrade(path)
-		if err != nil || evidence != nil || image.peers > 1 && image.base != 0 {
+		if err != nil || evidence != nil {
 			u.admissionErr = errors.Join(u.admissionErr, errLegacyOwner, err, evidence)
 		}
 		return u, nil
@@ -90,7 +90,13 @@ func (u *usageUpgrade) log(phase, outcome string, err error) {
 		if errors.Is(err, errStaleActivation) {
 			fields["cause"] = "stale_activation"
 		}
-		if errors.Is(err, errLegacyOwner) {
+		if errors.Is(err, errReaderStart) {
+			fields["cause"], fields["next_action"] = "reader_start_failed", "check_private_temp_execution_and_reload"
+		} else if errors.Is(err, errReaderStream) {
+			fields["cause"], fields["next_action"] = "reader_interrupted", "check_reader_process_and_reload"
+		} else if errors.Is(err, errLegacyJournal) {
+			fields["cause"] = "unsupported_legacy_journal"
+		} else if errors.Is(err, errLegacyOwner) {
 			fields["cause"] = "unverified_legacy_owner"
 		}
 	} else if outcome == "partial" {

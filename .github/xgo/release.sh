@@ -93,6 +93,7 @@ for target in "${targets[@]}"; do
 
   source_library="${matches[0]}"
   build_metadata="$(go version -m "$source_library")"
+  grep -Fq -- "-tags=router_reader" <<< "$build_metadata"
   grep -Fq $'\tbuild\tGOOS='"$goos" <<< "$build_metadata"
   grep -Fq $'\tbuild\tGOARCH='"$goarch" <<< "$build_metadata"
 
