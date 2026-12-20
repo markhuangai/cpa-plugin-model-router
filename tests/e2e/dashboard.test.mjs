@@ -687,8 +687,13 @@ async function bridgeHost(t,{dashboardUrl, cpaOrigin, dashboardPath, managementK
     const row = {path:logical, method:req.method, authorized:req.headers.authorization === 'Bearer '+managerKey,
       cookie:Boolean(req.headers.cookie), generation:Boolean(req.headers['x-cpa-plugin-generation']),
       digest:Boolean(req.headers['x-cpa-plugin-sha256']), matched:/^"[a-f0-9]{64}"$/.test(req.headers['if-match'] || ''),
-      rawQuery:url.search === '?view=history&probe=needle%2Fliteral+value', noReferrer:!req.headers.referer};
+      rawQuery:url.search === '?view=history&probe=needle%2Fliteral+value', sameOrigin:req.headers.origin===origin,
+      noReferrer:!req.headers.referer, originReferrer:req.headers.referer===origin+'/'};
     records.push(row);
+    // CPAMP RC1 rejects an opaque Origin before a request can reach CPA.
+    if (req.headers.origin==='null') {
+      row.status=403;res.writeHead(403).end('cross-site admin request rejected\n');return;
+    }
     if (!row.authorized) { row.status=401;res.writeHead(401,{'Content-Type':'application/json'}).end('{"error":"unauthorized"}');return; }
     if (options.redirect === logical) { row.status=302;res.writeHead(302,{Location:'/fixture-redirect-result'}).end();return; }
     if (fault) {
@@ -763,8 +768,53 @@ function bridgeEvents(page) {
   return events;
 }
 
-async function openBridge(browser,host,{dashboardUrl},options={}) {
+// Simulate the CPAMP v1 parent API using real CPA registration and browser requests.
+async function installPortal(context,host,env,{staleGeneration,...overrides}){
+  const reply=await fetch(env.cpaOrigin+discoveryPath,{headers:{Authorization:'Bearer '+env.managementKey},redirect:'error'});
+  assert.equal(reply.status,200);
+  const router=(await reply.json()).plugins.find(p=>p.id==='model-router');
+  const live={version:1,mode:'full-web',pluginId:'model-router',bridgeRevision:1,
+    capabilities:['config','plugin-routes','host-request'],managementBase:fixtureBridge+'/v8/management',
+    pluginConfigUrl:fixtureBridge+configPath,pluginRouteBase:fixtureBridge+scopePath,
+    runtimeGeneration:router.runtime_generation+(staleGeneration?1:0),artifactSha256:router.artifact_sha256,
+    managementRoutes:router.management_routes,...overrides};
+  await context.addInitScript(({origin,live,key,generation})=>{
+    if(self!==top||location.origin!==origin)return;
+    const getBridgeContext=caller=>caller===frames.dashboard&&!window.signedOut?Object.freeze({...live}):null;
+    window.addEventListener('message',({source,origin:sender,data})=>{
+      if(sender!==origin||!getBridgeContext(source)||data?.type!=='cpamp:plugin-refresh-bridge'||data.version!==1||
+         data.observedGeneration!==live.runtimeGeneration)return;
+      const updated=live.runtimeGeneration!==generation;
+      if(updated){live.runtimeGeneration=generation;live.bridgeRevision++;}
+      source.postMessage({type:'cpamp:plugin-refresh-bridge-result',version:1,requestId:data.requestId,
+        status:updated?'updated':'unchanged',bridge:live},origin);
+    });
+    Object.defineProperty(window,'__CPAMP_PLUGIN_HOST__',{value:Object.freeze({
+      version:1,getBridgeContext,
+      async request(caller,{target,path,method,query,headers,body,signal}){
+        if(!getBridgeContext(caller)||Object.keys(headers).some(k=>!['accept','content-type','if-match'].includes(k.toLowerCase()))){
+          throw new Error('Unexpected caller or headers');
+        }
+        const sent=new Headers(headers);
+        sent.set('Authorization','Bearer '+key);
+        let url=live.pluginConfigUrl;
+        if(target==='route'){
+          if(!live.managementRoutes.some(r=>r.path===path&&r.method===method))throw new Error('Undeclared route');
+          url=live.pluginRouteBase+path.slice('/v0/management'.length)+(query?'?'+query:'');
+          sent.set('X-CPA-Plugin-Generation',String(live.runtimeGeneration));
+          if(live.artifactSha256)sent.set('X-CPA-Plugin-SHA256',live.artifactSha256);
+        }else if(target!=='config')throw new Error('Unknown target');
+        const res=await fetch(url,{method,body,headers:sent,signal,credentials:'omit',redirect:'error',cache:'no-store'});
+        return {ok:res.ok,status:res.status,etag:res.headers.get('etag'),headers:Object.fromEntries(res.headers),body:await res.text()};
+      }
+    })});
+  },{origin:host.origin,live,key:managerKey,generation:router.runtime_generation});
+}
+
+async function openBridge(browser,host,env,options={}) {
+  const {dashboardUrl}=env;
   const context=await browser.newContext({serviceWorkers:'block'});
+  if(options.portal)await installPortal(context,host,env,options.portal);
   const parentPath=options.mode==='reserved-prefix'?reservedFixturePrefix:fixturePrefix;
   const base=host.origin+parentPath+'/api/v2/cpamp';
   const state={rememberPassword:true,sessionMode:'manager_embedded',apiBase:base,sessionPanelBase:base,
@@ -783,6 +833,9 @@ async function openBridge(browser,host,{dashboardUrl},options={}) {
   const cpaOrigin=new URL(dashboardUrl).origin;
   await context.route('**/*',route=>{
     const url=new URL(route.request().url());
+    if(options.portal&&url.pathname.startsWith(fixtureBridge+'/')&&route.request().frame()!==page.mainFrame()){
+      blocked++;return route.abort();
+    }
     if (url.origin===host.origin || (options.mode==='cross' && url.href===dashboardUrl)) return route.continue();
     if(url.origin===cpaOrigin) unexpectedCPA++;else blocked++;
     return route.abort();
@@ -838,16 +891,25 @@ function checkPrivateEvents(events, sensitive=[]) {
   assert.ok(!/[a-f0-9]{64}/i.test(text),'console diagnostics exposed a digest or strong ETag');
 }
 
+function fixtureConfiguration(env){
+  const url=new URL(configPath,env.dashboardUrl),headers={Authorization:'Bearer '+env.managementKey};
+  return {
+    async read(){
+      const r=await fetch(url,{headers,redirect:'error'});
+      assert.equal(r.status,200);return {data:await r.json(),tag:r.headers.get('etag')};
+    },
+    async write(method,data,tag){
+      const r=await fetch(url,{method,redirect:'error',headers:{...headers,'Content-Type':'application/json','If-Match':tag},body:JSON.stringify(data)});
+      assert.equal(r.status,200);return r.headers.get('etag');
+    }
+  };
+}
+
 test('verified Full Web frame edits real CPA config using only versioned, validated writes', {skip:!bridgeEnabled,timeout:120000}, async t=>{
   const env=dashboardEnvironment(), host=await bridgeHost(t,env);
   const browser=await chromium.launch({executablePath:env.executablePath,headless:true,args:['--no-sandbox','--disable-setuid-sandbox']});
   try{
-    const url=new URL(configPath, env.dashboardUrl), cpaHeaders={Authorization:'Bearer '+env.managementKey};
-    const read=async()=>{const r=await fetch(url,{headers:cpaHeaders,redirect:'error'});assert.equal(r.status,200);return {data:await r.json(),tag:r.headers.get('etag')};};
-    const write=async(method,data,tag)=>{
-      const r=await fetch(url,{method,redirect:'error',headers:{...cpaHeaders,'Content-Type':'application/json','If-Match':tag},body:JSON.stringify(data)});
-      assert.equal(r.status,200);return r.headers.get('etag');
-    };
+    const {read,write}=fixtureConfiguration(env);
     const alias='bridge-private-route', preserved={retention_days:30,store:{source:'bridge-fixture'}};
     const initial=await read();
     const seedTag=await write('PUT',{...preserved,enabled:true,'model-routes':[{alias,models:['east/shared'],'cooldown-seconds':30}]},initial.tag);
@@ -868,13 +930,19 @@ test('verified Full Web frame edits real CPA config using only versioned, valida
       async function save(value,method,tag,status=200) {
         await field.fill(String(value));
         const start=host.records.length;
-        const pending=page.waitForResponse(r=>new URL(r.url()).pathname===fixtureBridge+configPath && r.request().method()===method);
+        const pending=page.waitForResponse(r=>{
+          const path=new URL(r.url()).pathname;
+          return (path===fixtureBridge+scopedPath('validate') && !r.ok()) ||
+            (path===fixtureBridge+configPath && r.request().method()===method);
+        });
         await frame.locator('#save').click();
         const response=await pending;
+        assert.equal(response.request().method(),method,`validation failed with HTTP ${response.status()} before ${method}`);
         assert.equal(response.status(),status);
         await frame.waitForFunction(text=>document.querySelector('#save-state').textContent===text,status===200?'Saved in CPA':'Save failed');
         const sent=host.records.slice(start).filter(r=>r.method!=='GET');
         assert.deepEqual(sent.map(r=>[r.method,r.path]),[['POST',scopedPath('validate')],[method,configPath]]);
+        assert.ok(sent.every(r=>r.sameOrigin && r.originReferrer),'validation and save need the host Origin and an origin-only Referer');
         assert.ok(sent[1].matched && (await response.request().allHeaders())['if-match']===tag,'save must use exactly the loaded strong version');
         return response.headers().etag;
       }
@@ -1006,7 +1074,7 @@ test('verified Full Web frame edits real CPA config using only versioned, valida
       assert.ok(events.some(e=>e.family==='config' && e.phase==='save' && e.status===412));
       const discovery=host.records.filter(r=>r.path===discoveryPath);
       assert.ok(discovery.length>=2 && discovery.every(r=>r.pairs===15),'discovery must refresh after successful config writes');
-      assert.ok(host.records.every(r=>r.authorized && !r.cookie && r.noReferrer));
+      assert.ok(host.records.every(r=>r.authorized && !r.cookie && (r.method==='GET'?r.noReferrer:r.originReferrer)));
       assert.ok(host.records.every(r=>r.path.startsWith(scopePath+'/')?r.generation:(!r.generation&&!r.digest)));
       delete host.options.stripVersion;
       await discardAndReload();
@@ -1045,6 +1113,114 @@ test('verified Full Web frame edits real CPA config using only versioned, valida
       checkPrivateEvents(events,[env.managementKey,alias,groupA,groupB,seedTag.slice(1,-1)]);
       t.diagnostic('Bridge configuration: legacy PUT and PATCH followed validation; 412, 403 and 502 preserved the winning configuration and draft; missing version blocked the write.');
     }finally{await view.close();}
+  }finally{await browser.close();}
+});
+
+test('signed-in Full Web portal handles Model Router requests without a second login', {skip:!bridgeEnabled,timeout:120000},async t=>{
+  const env=dashboardEnvironment(),host=await bridgeHost(t,env),{read,write}=fixtureConfiguration(env);
+  const browser=await chromium.launch({executablePath:env.executablePath,headless:true,args:['--no-sandbox','--disable-setuid-sandbox']});
+  try{
+    for(const rememberPassword of [false,true]){
+      await t.test(rememberPassword?'portal takes precedence over a stale saved key':'no saved Manager key',async()=>{
+        const routes=[{alias:'portal-route',models:['east/shared'],cooldown_seconds:30}];
+        await write('PUT',{enabled:true,routes},(await read()).tag);
+        const session={rememberPassword,managementKey:rememberPassword?'stale-manager-key':undefined};
+        const start=host.records.length,view=await openBridge(browser,host,env,{portal:{},session});
+        const {frame,page,events}=view;
+        try{
+          await frame.locator('#model-status[data-tone="ready"]').waitFor();
+          assert.equal(await frame.locator('#auth-dock').isVisible(),false);
+          assert.ok(events.some(e=>e.auth_source==='host'&&e.path===configPath&&e.outcome==='success'));
+          assert.equal(await frame.locator('#management-key').inputValue(),'');
+          const activity=scopedLogical('activity')+'?view=history&probe=needle%2Fliteral+value';
+          assert.ok((await managerAcross(frame,activity)).ok && host.records.at(-1).rawQuery);
+          assert.ok((await managerAcross(frame,scopedLogical('usage/preferences'))).ok);
+          const field=frame.locator('input[data-field="cooldown_seconds"]').first();
+          if(!await field.isVisible())await frame.locator('.route-card summary').first().click();
+          assert.equal(await field.inputValue(),'30');
+          async function save(value,status){
+            await field.fill(value);
+            const before=host.records.length;
+            await frame.locator('#save').click();
+            await frame.waitForFunction(()=>!state.busy);
+            const sent=host.records.slice(before);
+            assert.deepEqual(sent.map(r=>[r.method,r.path,r.status]),[['POST',scopedPath('validate'),200],['PATCH',configPath,status]]);
+            assert.ok(sent.every(r=>r.sameOrigin)&&sent[1].matched);
+          }
+          await save('37',200);
+          const current=await read();
+          assert.equal(current.data.routes[0].cooldown_seconds,37);
+          assert.equal(await frame.locator('#save-state').innerText(),'Saved in CPA');
+          if(rememberPassword){
+            await write('PATCH',{routes:[{...routes[0],cooldown_seconds:45}]},current.tag);
+            await save('39',412);
+            assert.equal((await read()).data.routes[0].cooldown_seconds,45);
+          }else{
+            const gate=responseGate(),before=host.records.length;
+            host.options.holdCPAReply={path:scopedPath('validate'),method:'POST',gate};
+            await field.fill('39');
+            const pending=frame.locator('#save').click().then(()=>frame.waitForFunction(()=>!state.busy));
+            try{
+              await waitForHeldRequest(gate,pending);
+              await page.evaluate(()=>{window.signedOut=true});
+            }finally{gate.release();delete host.options.holdCPAReply;}
+            await pending;
+            assert.equal((await managerAcross(frame,scopedLogical('catalog'))).ok,false);
+            assert.deepEqual(host.records.slice(before).map(r=>r.method),['POST'],'sign-out must stop the save without fallback');
+            assert.equal((await read()).data.routes[0].cooldown_seconds,37);
+          }
+          assert.equal(await field.inputValue(),'39');
+          assert.equal(await frame.locator('#save-state').getAttribute('data-dirty'),'true');
+          assert.equal(await frame.locator('#management-key').isVisible(),false);
+          assert.ok(await frame.evaluate(()=>configETag===''));
+          assert.ok(host.records.slice(start).every(r=>r.authorized&&!r.cookie&&r.path!==discoveryPath));
+          checkPrivateEvents(events,[env.managementKey,'stale-manager-key','portal-route']);
+        }finally{await view.close();}
+      });
+    }
+    await t.test('only a refreshed portal registration permits one read retry',async()=>{
+      const start=host.records.length,view=await openBridge(browser,host,env,{portal:{staleGeneration:true}});
+      try{
+        const {frame}=view;
+        await frame.locator('#model-status[data-tone="ready"]').waitFor();
+        assert.deepEqual(host.records.slice(start).filter(r=>r.path===scopedPath('catalog')).map(r=>[r.status,r.cause]),
+          [[409,'plugin_generation_mismatch'],[200,undefined]]);
+        const before=host.records.length;
+        host.options.reply={path:scopedPath('validate'),method:'POST',status:409,code:'plugin_generation_mismatch',once:true};
+        await frame.locator('#plugin-priority').fill('17');
+        await frame.locator('#save').click();
+        await frame.waitForFunction(()=>!state.busy);
+        assert.equal(await frame.locator('#save-state').getAttribute('data-dirty'),'true');
+        assert.equal((await managerAcross(frame,scopedLogical('catalog'))).ok,false);
+        assert.deepEqual(host.records.slice(before).map(r=>[r.method,r.status]),[['POST',409]],
+          'do not replay validation or send a read with the unchanged registration');
+      }finally{delete host.options.reply;await view.close();}
+    });
+    await t.test('a rejected portal session cannot retry with the saved key',async()=>{
+      const view=await openBridge(browser,host,env,{portal:{}});
+      try{
+        const {frame}=view;
+        await frame.locator('#model-status[data-tone="ready"]').waitFor();
+        const before=host.records.length;
+        host.options.reply={path:scopedPath('validate'),method:'POST',status:401,code:'unauthorized',once:true};
+        await frame.locator('#plugin-priority').fill('29');
+        await frame.locator('#save').click();
+        await frame.locator('#auth-note').filter({hasText:/sign-in.*reopen/i}).waitFor();
+        assert.equal(await frame.locator('#management-key').isVisible(),false);
+        assert.equal(await frame.locator('#plugin-priority').inputValue(),'29');
+        assert.ok(await frame.evaluate(()=>!configETag&&state.dirty));
+        assert.equal((await managerAcross(frame,scopedLogical('catalog'))).ok,false);
+        assert.deepEqual(host.records.slice(before).map(r=>[r.method,r.status]),[['POST',401]]);
+      }finally{delete host.options.reply;await view.close();}
+    });
+    await t.test('a portal bound to a different plugin cannot fall back to a remembered key',async()=>{
+      const before=host.attempts(),view=await openBridge(browser,host,env,{portal:{pluginId:'other'}});
+      try{
+        await view.frame.locator('#auth-note[data-tone="error"]').waitFor();
+        assert.equal(await view.frame.locator('#management-key').isVisible(),false);
+        assert.equal(host.attempts(),before);
+      }finally{await view.close();}
+    });
   }finally{await browser.close();}
 });
 

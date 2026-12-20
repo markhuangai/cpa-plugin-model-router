@@ -253,7 +253,8 @@ async function configurationRequest(operation,phase,url,method='GET',body,guard)
     const status=response.status??error.status;
     Object.assign(fields,response.transport,{status:status??null,host_version:safeHostVersion(response.version)});
     const conflict=phase==='save'&&(status===409||status===412);
-    if(conflict||phase==='save'&&(status===200||['config_unavailable','session_changed'].includes(error.bridgeCause)))configETag='';
+    if(conflict||['context_changed','session_changed','unauthorized'].includes(error.bridgeCause)||
+       phase==='save'&&(status===200||error.bridgeCause==='config_unavailable'))configETag='';
     const rejected=status===401||(phase==='validate'&&[400,413,422].includes(status));
     const cause=missingVersion?'missing_version':conflict?'conflict':rejected?'rejected':
       !status?'request_failed':status>=400?'host_error':'invalid_response';

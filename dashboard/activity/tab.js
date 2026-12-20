@@ -126,7 +126,7 @@ function stopActivityPolling() {
 
 async function refreshActivity() {
   stopActivityPolling();
-  if (document.hidden || activityPanel.hidden || !managementKey()) return;
+  if (document.hidden || activityPanel.hidden || !hasManagementAccess()) return;
   const controller = new AbortController();
   activityState.controller = controller;
   const options = { signal: controller.signal };
@@ -157,7 +157,7 @@ async function refreshActivity() {
       activityUsage.hidden = true;
     }
   }
-  if (managementKey()) activityState.timer = window.setTimeout(refreshActivity, 2000);
+  if (hasManagementAccess()) activityState.timer = window.setTimeout(refreshActivity, 2000);
 }
 
 function initializeActivityEvents() {

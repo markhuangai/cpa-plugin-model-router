@@ -131,7 +131,9 @@ The same dashboard can use CPAMP Full Web's authenticated management bridge when
 
 Open Model Router from Full Web over **HTTPS**. For local development, HTTP is accepted only when the parent hostname is exactly `localhost`, `127.0.0.1`, or `[::1]`. If the parent supplies the Full Web marker on any other HTTP host, the dashboard stops before reading a management key or sending a management request. It does not fall back to direct CPA.
 
-If the host has not remembered a matching Manager session, enter the **CPAMP Manager key** when the dashboard asks. A manually entered Manager key is held only for the current frame; it does not change the host's saved session or the direct CPA key. If the dashboard asks you to reopen it, open it again from a supported, signed-in Full Web host. Do not relax Ingress policy or switch to the unversioned configuration endpoint to make the dashboard save.
+When Full Web provides the [v1 plugin host API](https://github.com/cpamp-hq/cpamp/blob/v2.0.0-rc.1/apps/web/src/features/plugins/pluginHostBridgeRegistry.ts), sign in once in CPAMP and open Model Router. The portal makes requests with your active session even when **Remember credential** is off. The dashboard skips the key prompt and does not read a stored key. If the session expires or the portal can no longer verify the frame, sign in again in CPAMP and reopen Model Router.
+
+On Full Web hosts without the plugin host API, the dashboard uses a matching remembered Manager session or asks for the **CPAMP Manager key**. A manually entered key stays in the current frame. On this path, reads omit the referrer and writes send only the origin so WebKit can send a valid `Origin` header. Keep Ingress checks and versioned configuration writes enabled.
 
 Full Web saves still require an ETag and reject stale edits. If the Manager session changes during a configuration write, the dashboard keeps your draft but discards its saved ETag. Copy your edits, reconnect and reload to check what CPA saved, then reapply any missing changes. A missing registration, changed plugin identity, or unsupported host is reported separately. A failed write is never replayed automatically.
 
@@ -248,7 +250,7 @@ With CPA file logging enabled, match browser events to access logs by time, meth
 rg '/v8/management/config/plugins/configs/model-router|/v0/management/plugins/model-router/validate' logs/main.log
 ```
 
-A WARN 401 on GET indicates a rejected session. Reconnect and look for INFO 200. Successful validation followed by WARN 412 means another write changed the file. Reload and reapply your edits. In Full Web, a missing route or 404 can mean the host lacks the bridge or the enabled plugin registration; check the host's supported capabilities and the CPA version. A scoped identity mismatch permits a single fresh discovery for a read. For a rejected write, review the error and submit again explicitly when ready. For `missing_version`, check that your proxy forwards the ETag.
+A WARN 401 on GET indicates a rejected session. Reconnect and look for INFO 200. Successful validation followed by WARN 412 means another write changed the file. Reload and reapply your edits. In Full Web, a missing route or 404 can mean the host lacks the bridge or the enabled plugin registration. Check the host's supported capabilities and the CPA version. A scoped identity mismatch permits a single fresh discovery for a read. With the v1 host API, the dashboard asks CPAMP to refresh its catalog. If the plugin artifact changed or the portal cannot supply an updated generation, copy your edits, refresh Full Web and reopen Model Router. For a rejected write, review the error and submit again explicitly when ready. For `missing_version`, check that your proxy forwards the ETag.
 
 ## Automated code review
 
@@ -349,7 +351,7 @@ CPA_SOURCE=../CLIProxyAPI MODEL_ROUTER_BROWSER_TEST=1 \
 
 Set `PLAYWRIGHT_CHROMIUM_EXECUTABLE` if Chromium is installed somewhere other than `/usr/bin/google-chrome`.
 
-Run the direct browser checks with pinned CPA v8.1.12 and `MODEL_ROUTER_CPAMP_TEST=0`. Point `CPA_SOURCE` to pinned CPA v8.1.29 and use `MODEL_ROUTER_CPAMP_TEST=1` to also exercise Full Web transport. The fixture simulates the supported parent and Manager routes with disposable loopback CPA and synthetic credentials. It does not verify a live CPAMP login or a released CPAMP version.
+Run the direct browser checks with pinned CPA v8.1.12 and `MODEL_ROUTER_CPAMP_TEST=0`. Point `CPA_SOURCE` to pinned CPA v8.1.29 and use `MODEL_ROUTER_CPAMP_TEST=1` to also exercise Full Web transport. The fixture simulates the signed-in v1 host API and the Manager key flow with disposable loopback CPA and synthetic credentials. It rejects `Origin: null` on validation and save. It does not verify a live CPAMP login or a released CPAMP version.
 
 ### Manual local installation
 
