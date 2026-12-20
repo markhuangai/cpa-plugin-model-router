@@ -73,7 +73,11 @@ func seedReleasedUsageFixture(t *testing.T, layout string) releasedUsageFixture 
 
 func seedReleasedUsageFixtureAt(t *testing.T, layout string, stamp time.Time) releasedUsageFixture {
 	t.Helper()
-	path := filepath.Join(privateOfflineTestDirectory(t), "released.sqlite")
+	// The importer derives the snapshot path from the canonical database name.
+	path, err := canonicalUsagePath(filepath.Join(privateOfflineTestDirectory(t), "released.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	db, err := sql.Open("sqlite3", sqliteDSN(path, "WAL"))
 	if err != nil {
 		t.Fatal(err)

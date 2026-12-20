@@ -58,8 +58,30 @@ jobs:
       - run: go test ./...
       - run: go test -race ./...
       - run: go vet ./...
+      - name: Check out Model Router v0.7.1 for upgrade tests
+        uses: actions/checkout@v7
+        with:
+          repository: markhuangai/cpa-plugin-model-router
+          ref: 5fc1bdc70047df08950ac3855b1af2fb69ea1357
+          path: .router-v071
+          persist-credentials: false
+      - name: Verify and extract the published v0.7.1 Linux plugin
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          archive=model-router_0.7.1_linux_amd64.zip
+          curl --fail --silent --show-error --location --retry 3 --max-time 60 \
+            "https://github.com/markhuangai/cpa-plugin-model-router/releases/download/v0.7.1/$archive" \
+            --output "$archive"
+          echo "c0e72a4e5b56f5ae3e887d6346fd46d544808687f4f156cfc026c487540a61ed  $archive" | sha256sum --check -
+          unzip -p "$archive" model-router.so > model-router.so
       - name: Test minimum supported CPA integration
-        run: CPA_SOURCE="$GITHUB_WORKSPACE/.cpa-source" go test -tags=integration ./... -count=1
+        env:
+          CPA_SOURCE: ${{ github.workspace }}/.cpa-source
+          MODEL_ROUTER_V071_SOURCE: ${{ github.workspace }}/.router-v071
+          MODEL_ROUTER_RELEASE_BIN: ${{ runner.temp }}/model-router.so
+        run: go test -tags=integration ./... -count=1 -timeout=20m
       - name: Build native plugin
         run: |
           mkdir -p dist

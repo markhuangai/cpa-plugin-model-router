@@ -195,12 +195,7 @@ func exerciseSQLiteHotSwap(t *testing.T, source, oldVersion string, legacy, prun
 			pending <- response{status, body, err}
 		}()
 		heldID = waitForActivity(t, f.baseURL, "live", "still-running").ID
-		for deadline := time.Now().Add(5 * time.Second); !slices.Contains(f.calls(), "west/held"); {
-			if time.Now().After(deadline) {
-				t.Fatal("ordinary old request never reached the loopback provider gate")
-			}
-			time.Sleep(25 * time.Millisecond)
-		}
+		waitForHeldDispatch(t, f)
 		// Both stock fixtures retain their prior ordinary request and the
 		// completed 31-day control with correct aggregates before update.
 		assertStockHotSwapSeed(t, path, old, 1)

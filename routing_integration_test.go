@@ -109,6 +109,7 @@ func TestQualifiedRoutingWithCLIProxyAPI(t *testing.T) {
 		pending <- err
 	}()
 	live := waitForActivity(t, fixture.baseURL, "live", "held")
+	waitForHeldDispatch(t, fixture)
 	detailPath := modelRouterManagementPath + "/activity/detail?id=" + url.QueryEscape(live.ID)
 	detail := getSmokeManagementJSON[activityDetail](t, fixture.baseURL, detailPath)
 	if detail.Outcome != "live" || len(detail.Events) == 0 || detail.Events[0].Event != "dispatch" {
@@ -352,6 +353,17 @@ func TestRoutingDashboardBrowserWithCLIProxyAPI(t *testing.T) {
 			t.Fatalf("missing CPA access log for %s %s %s %s", check.level, check.status, check.method, check.path)
 		}
 		t.Logf("CPA access log verified: %s %s %s %s", check.level, check.status, check.method, check.path)
+	}
+}
+
+func waitForHeldDispatch(t *testing.T, f *routingFixture) {
+	t.Helper()
+	// The live row is visible before the separate dispatch event commits.
+	for deadline := time.Now().Add(5 * time.Second); !slices.Contains(f.calls(), "west/held"); {
+		if time.Now().After(deadline) {
+			t.Fatal("held request never reached the loopback provider")
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 }
 
