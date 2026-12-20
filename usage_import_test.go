@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,7 +15,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
-func detachedImportFixture(t *testing.T, f releasedUsageFixture) (*usageUpgrade, string) {
+func detachedImportFixture(t *testing.T, f releasedUsageFixture) (*usageUpgrade, upgradeCapture) {
 	t.Helper()
 	recoveryFixtureClose(t, f.db)
 	if err := requireBareRecoveryMain(f.path); err != nil {
@@ -30,7 +31,48 @@ func detachedImportFixture(t *testing.T, f releasedUsageFixture) (*usageUpgrade,
 	}
 	snapshot := filepath.Join(stage, "snapshot.db")
 	recoveryFixtureWriteNew(t, snapshot, recoveryFixtureFile(t, f.path))
-	return u, snapshot
+	id, err := privateImportID(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := recoveryFingerprint(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return u, upgradeCapture{bindUpgradeSource(t, u), u.id, id, file}
+}
+
+func TestMigrationDashboardFromRequests(t *testing.T) {
+	for _, count := range []int{1, 4097} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			f := seedReleasedUsageFixture(t, "v0.7.1")
+			recoveryFixtureTx(t, f.db, func(tx *sql.Tx) {
+				if count == 1 {
+					recoveryFixtureExec(t, tx, "UPDATE requests SET payload=json_set(payload,'$.extra_metadata',?)", strings.Repeat("a", 1<<20))
+				}
+				for i := 1; i < count; i++ {
+					r := boundaryMatchingRequest(t, f, uint64(i+7), f.stamp)
+					r.Source = fmt.Sprint(i)
+					recoveryFixturePut(t, tx, r)
+				}
+				recoveryFixtureExec(t, tx, "UPDATE store_state SET next_sequence=max(next_sequence,?)", count+6)
+			})
+			resetModelRouterABIState(t)
+			recoveryFixtureClose(t, f.db)
+			p := selectUpgradeFixture(t, f.path)
+			if p.store == nil {
+				t.Fatal(p.upgrade.failure)
+			}
+			if recoveryFixtureInt(t, p.store.db, "SELECT count(*) FROM sqlite_schema WHERE name='minute_aggregates'") != 0 {
+				t.Fatal("new database still has a minute table")
+			}
+			v, err := p.store.Overview(usageFilter{}, "minute")
+			if err != nil || len(v.Series) != 1 || v.Series[0].Requests != uint64(count) || v.Series[0].TotalTokens != uint64(9*count) ||
+				v.Summary != v.Series[0].usageCounters || v.Costs.PricedRequests != uint64(count) || v.Costs.TotalUSD <= 0 {
+				t.Fatalf("wrong minute totals or pricing for %d requests: %+v, %v", count, v.Summary, err)
+			}
+		})
+	}
 }
 
 func TestMigrationDetachedImport(t *testing.T) {
@@ -49,14 +91,14 @@ func TestMigrationDetachedImport(t *testing.T) {
 		recoveryFixtureExec(t, tx, "INSERT INTO route_activity_owners VALUES('fixture-owner',?)", now.UnixNano())
 		recoveryFixtureExec(t, tx, "UPDATE store_state SET next_sequence=2000")
 	})
-	u, snapshot := detachedImportFixture(t, f)
+	u, capture := detachedImportFixture(t, f)
 	original := recoveryFixtureFile(t, f.path)
-	m, err := u.buildImport(t.Context(), snapshot, now, u.id, 1)
+	m, err := u.buildImport(t.Context(), capture, now, 1, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if m.ID != u.id || m.Sequence != 2000 || m.Revision != 17 || m.Unfinished != 1 || m.Retained != 1501 || m.Expired != 0 ||
-		!bytes.Equal(original, recoveryFixtureFile(t, f.path)) || !bytes.Equal(original, recoveryFixtureFile(t, snapshot)) {
+		!bytes.Equal(original, recoveryFixtureFile(t, f.path)) || !bytes.Equal(original, recoveryFixtureFile(t, m.snapshot())) {
 		t.Fatal("import totals or source changed")
 	}
 	if err = matchesRecoveryFile(m.Destination, m.Sealed); err != nil || !m.Sealed.Present || absentRecoveryFile(upgradeDirectory(f.path)+".selected") != nil {
@@ -73,7 +115,6 @@ func TestMigrationDetachedImport(t *testing.T) {
 	}()
 	db := store.db
 	if recoveryFixtureInt(t, db, "SELECT count(*) FROM requests WHERE sequence=7 AND payload=?", f.record) != 1 ||
-		recoveryFixtureInt(t, db, "SELECT count(*) FROM minute_aggregates WHERE key=? AND payload=?", f.key, f.aggregate) != 1 ||
 		recoveryFixtureInt(t, db, "SELECT count(*) FROM route_activity") != 1 ||
 		recoveryFixtureInt(t, db, "SELECT count(*) FROM route_activity_events WHERE operation_id=?", recoveryFixtureOperationID(7)) != 2 ||
 		recoveryFixtureInt(t, db, "SELECT count(*) FROM route_activity_usage WHERE sequence=7") != 1 ||
@@ -99,18 +140,9 @@ func TestMigrationInclusiveMinuteAndExpiryRecheck(t *testing.T) {
 			recoveryFixtureOperation(t, tx, r)
 		}
 	})
-	u, snapshot := detachedImportFixture(t, f)
+	u, capture := detachedImportFixture(t, f)
 	m := &usageImport{ID: u.id, CaptureID: u.id, Source: f.path, Reference: now, Destination: f.path + ".test.db"}
-	var err error
-	if m.Snapshot, err = recoveryFingerprint(snapshot); err != nil {
-		t.Fatal(err)
-	}
-	if m.SourceID, err = upgradeFileID(f.path, u.original); err != nil {
-		t.Fatal(err)
-	}
-	if m.SnapshotID, err = privateImportID(snapshot); err != nil {
-		t.Fatal(err)
-	}
+	m.Snapshot, m.SourceID, m.SnapshotID = capture.File, capture.Source.Identity, capture.Identity
 	db, err := openSQLiteDatabase(m.Destination, "WAL")
 	if err != nil {
 		t.Fatal(err)
@@ -126,8 +158,7 @@ func TestMigrationInclusiveMinuteAndExpiryRecheck(t *testing.T) {
 	if err = m.verify(t.Context(), op, now); err != nil {
 		t.Fatal(err)
 	}
-	if m.Retained != 2 || m.Expired != 1 || recoveryFixtureInt(t, db, "SELECT count(*) FROM requests WHERE sequence IN (7,8)") != 2 ||
-		recoveryFixtureInt(t, db, "SELECT json_extract(payload,'$.requests') FROM minute_aggregates WHERE key=?", f.key) != 2 {
+	if m.Retained != 2 || m.Expired != 1 || recoveryFixtureInt(t, db, "SELECT count(*) FROM requests WHERE sequence IN (7,8)") != 2 {
 		t.Fatal("incorrect inclusive partial minute")
 	}
 	recoveryFixtureClose(t, db)
@@ -142,8 +173,8 @@ func TestMigrationInclusiveMinuteAndExpiryRecheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer recoveryFixtureClose(t, check)
-	if recoveryFixtureInt(t, check, "SELECT sequence FROM requests") != 8 || recoveryFixtureInt(t, check, "SELECT json_extract(payload,'$.requests') FROM minute_aggregates") != 1 {
-		t.Fatal("wrong surviving minute")
+	if recoveryFixtureInt(t, check, "SELECT sequence FROM requests") != 8 {
+		t.Fatal("wrong surviving request")
 	}
 }
 
@@ -159,7 +190,8 @@ func TestMigrationRejectsUnsafeImport(t *testing.T) {
 			case "prices":
 				recoveryFixtureExec(t, f.db, "UPDATE store_state SET prices_json='bad'")
 			}
-			u, snapshot := detachedImportFixture(t, f)
+			u, capture := detachedImportFixture(t, f)
+			snapshot := filepath.Join(upgradeDirectory(f.path), capture.Attempt, "snapshot.db")
 			now := time.Now().UTC()
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -179,7 +211,7 @@ func TestMigrationRejectsUnsafeImport(t *testing.T) {
 				}
 				recoveryFixtureWriteNew(t, f.path, recoveryFixtureFile(t, snapshot))
 			}
-			if result, err := u.buildImport(ctx, snapshot, now, u.id, 1); err == nil || result != nil || kind == "cancel" && !errors.Is(err, context.Canceled) {
+			if result, err := u.buildImport(ctx, capture, now, 1, true); err == nil || result != nil || kind == "cancel" && !errors.Is(err, context.Canceled) {
 				t.Fatal("unsafe import admitted", err)
 			}
 			if absentRecoveryFile(upgradeDirectory(f.path)+".selected") != nil {
@@ -226,13 +258,13 @@ func TestMigrationRecoversReadableHistory(t *testing.T) {
 					recoveryFixtureExec(t, tx, "UPDATE route_activity_events SET payload='bad' WHERE ordinal=1 AND operation_id=?", recoveryFixtureOperationID(7))
 				})
 			}
-			u, snapshot := detachedImportFixture(t, f)
+			u, capture := detachedImportFixture(t, f)
 			original := recoveryFixtureFile(t, f.path)
-			m, err := u.buildImport(t.Context(), snapshot, time.Now().UTC(), u.id, 1)
+			m, err := u.buildImport(t.Context(), capture, time.Now().UTC(), 1, true)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !bytes.Equal(original, recoveryFixtureFile(t, f.path)) || !bytes.Equal(original, recoveryFixtureFile(t, snapshot)) {
+			if !bytes.Equal(original, recoveryFixtureFile(t, f.path)) || !bytes.Equal(original, recoveryFixtureFile(t, m.snapshot())) {
 				t.Fatal("source changed")
 			}
 			store, err := openUsageStore(m.Destination, 30)
@@ -251,7 +283,6 @@ func TestMigrationRecoversReadableHistory(t *testing.T) {
 			db := store.db
 			recoveryFixtureIntegrity(t, db)
 			if m.Retained != want || recoveryFixtureInt(t, db, "SELECT count(*) FROM requests WHERE sequence IN (7,9)") != want ||
-				recoveryFixtureInt(t, db, "SELECT json_extract(payload,'$.requests') FROM minute_aggregates WHERE key=?", f.key) != want ||
 				recoveryFixtureInt(t, db, "SELECT count(*) FROM store_state WHERE next_sequence=27 AND prices_json IS ? AND preferences_json IS ?", []byte(releasedUsageFixturePrices), releasedUsageFixturePrefs) != 1 {
 				t.Fatal("wrong survivors, settings or derived totals")
 			}

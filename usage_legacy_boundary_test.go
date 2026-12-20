@@ -64,18 +64,13 @@ func testLegacyBoundaryOrdinaryOpen(t *testing.T, days int, prune func(*testing.
 	if !os.SameFile(identity, recoveryFixtureStat(t, fixture.path)) ||
 		recoveryFixtureInt(t, store.db, "SELECT count(*) FROM requests WHERE sequence=7 AND payload=?", fixture.record) != keep ||
 		recoveryFixtureInt(t, store.db, "SELECT count(*) FROM route_activity_usage WHERE sequence=7") != keep ||
-		recoveryFixtureInt(t, store.db, "SELECT count(*) FROM minute_aggregates WHERE key=?", fixture.key) != keep ||
 		recoveryFixtureInt(t, store.db, "SELECT count(*) FROM pragma_table_info('store_state') WHERE name='retention_policy_version'") != 1 ||
-		recoveryFixtureInt(t, store.db, "SELECT count(*) FROM minute_aggregates") != 1+keep ||
 		recoveryFixtureInt(t, store.db, "SELECT count(*) FROM requests WHERE sequence=29 AND payload=?", recoveryFixtureJSON(t, fresh)) != 1 ||
 		recoveryFixtureInt(t, store.db, "SELECT count(*) FROM route_activity_usage WHERE sequence=29") != 1 ||
 		recoveryFixtureInt(t, store.db, "SELECT next_sequence=81 AND prices_json=? AND preferences_json=? FROM store_state",
 			[]byte(releasedUsageFixturePrices), releasedUsageFixturePrefs) != 1 ||
 		len(recoveryFixtureArchives(t, fixture.path)) != 0 {
 		t.Fatal("import lost history, settings or links")
-	}
-	if keep == 1 && recoveryFixtureInt(t, store.db, "SELECT json_extract(payload,'$.total_tokens') FROM minute_aggregates WHERE key=?", fixture.key) != 9 {
-		t.Fatal("retained earliest aggregate did not use the verified original raw record")
 	}
 	recoveryFixtureIntegrity(t, store.db)
 	if err := store.recordUsage(recoveryFixtureRecord(0, time.Now().UTC()), "", 0, nil); err != nil ||

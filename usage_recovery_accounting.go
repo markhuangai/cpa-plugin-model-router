@@ -16,25 +16,13 @@ var recoveredDetailOptional = [...]string{
 	"route_attempt", "reasoning_effort", "masked_api_key", "generate",
 	"cache_creation_5m_tokens", "cache_creation_1h_tokens",
 }
-var recoveredAggregateRequired = [...]string{
-	"minute", "attribution", "provider_model", "result", "requests", "failed_requests",
-	"input_tokens", "output_tokens", "reasoning_tokens", "cached_tokens", "cache_read_tokens", "effective_cache_read_tokens",
-	"cache_creation_tokens", "total_tokens", "latency_total_ns", "ttft_total_ns",
-}
-var recoveredAggregateOptional = [...]string{
-	"router_model", "provider", "provider_model_state", "source", "service_tier",
-}
 
-func decodeRecoveryRequest(raw []byte, record *storedUsageRecord, strict bool) bool {
-	members, ok := recoveryAccountingMembers(raw, recoveredDetailRequired[:], recoveredDetailOptional[:], strict)
+func decodeRecoveryRequest(raw []byte, record *storedUsageRecord) bool {
+	members, ok := recoveryAccountingMembers(raw, recoveredDetailRequired[:], recoveredDetailOptional[:])
 	if !ok || !nonNullRecoveryMember(members["requested_at"]) {
 		return false
 	}
-	if strict {
-		if !decodeRecoverySettings(raw, record) {
-			return false
-		}
-	} else if json.Unmarshal(raw, record) != nil {
+	if json.Unmarshal(raw, record) != nil {
 		return false
 	}
 	if !releasedRecoveryAttribution(record.Attribution) ||
@@ -55,22 +43,6 @@ func decodeRecoveryRequest(raw []byte, record *storedUsageRecord, strict bool) b
 	return true
 }
 
-func decodeRecoveryAggregate(raw []byte, aggregate *minuteAggregate, strict bool) bool {
-	members, ok := recoveryAccountingMembers(raw, recoveredAggregateRequired[:], recoveredAggregateOptional[:], strict)
-	if !ok {
-		return false
-	}
-	if strict {
-		if !decodeRecoverySettings(raw, aggregate) {
-			return false
-		}
-	} else if json.Unmarshal(raw, aggregate) != nil {
-		return false
-	}
-	return releasedRecoveryAttribution(aggregate.Attribution) &&
-		releasedRecoveryModelState(members, aggregate.ProviderModelState, aggregate.ProviderModel, "")
-}
-
 func releasedRecoveryAttribution(attribution string) bool {
 	// The release encoders always write a tracker result. An unknown
 	// value is not the actual unattributed case and can hide routed usage.
@@ -88,7 +60,7 @@ func releasedRecoveryModelState(members map[string]json.RawMessage, state, provi
 	return (state == providerModelUnknown || state == providerModelNotAttempted) && providerModel == "" && physicalModel == ""
 }
 
-func recoveryAccountingMembers(raw []byte, required, optional []string, strict bool) (map[string]json.RawMessage, bool) {
+func recoveryAccountingMembers(raw []byte, required, optional []string) (map[string]json.RawMessage, bool) {
 	members, ok := recoveryJSONMembers(raw)
 	if !ok || !requiredRecoveryMembers(members, required...) {
 		return nil, false
@@ -104,7 +76,7 @@ func recoveryAccountingMembers(raw []byte, required, optional []string, strict b
 		}
 		// Go's typed decoder folds case. An alternate spelling could
 		// otherwise silently override a verified consumed accounting field.
-		if strict || recoveryMemberAlias(name, required...) || recoveryMemberAlias(name, optional...) {
+		if recoveryMemberAlias(name, required...) || recoveryMemberAlias(name, optional...) {
 			return nil, false
 		}
 	}

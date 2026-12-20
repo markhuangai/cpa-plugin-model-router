@@ -70,18 +70,17 @@ model-router.db
 │   ├── prices_json
 │   └── preferences_json
 ├── requests
-├── minute_aggregates
 ├── route_activity_owners
 ├── route_activity
 ├── route_activity_events
 └── route_activity_usage
 ```
 
-`requests` stores request/attempt details. `minute_aggregates` stores UTC minute aggregates keyed by attribution, router model, provider model, provider, source, service tier, and result. Overview queries currently read request records so filtering and price changes are reflected consistently; the aggregate table is retained for durable minute-level accounting and future query optimization.
+The dashboard calculates totals and trends from `requests` using the current filters and prices. Older stores and bbolt conversions may contain `minute_aggregates`. The router cleans up those rows on expiry and reset. New requests and SQLite imports write only request details for usage accounting.
 
 Usage and completed routes are retained for 30 × 24 hours in UTC. A request exactly at the cutoff stays. The router accepts the old YAML key `retention_days` for compatibility and preserves it on save, but ignores its value. Reads exclude expired history immediately.
 
-One runtime holds the database lock until its last SQLite connection closes. Local users of the same database share a pool and one timer. On open and at UTC midnight, the router deletes expired requests, links, activity and whole minutes in batches. It rebuilds the partial cutoff minute from retained requests in a single transaction. Active routes are protected. A failed pass leaves reusable SQLite pages and the next open retries cleanup. Keep the lock beside the database and mount the entire directory.
+One runtime holds the database lock until its last SQLite connection closes. Local users of the same database share a pool and one timer. On open and at UTC midnight, the router deletes expired requests, links and activity in batches. Active routes are protected. A failed pass leaves reusable SQLite pages and the next open retries cleanup. Keep the lock beside the database and mount the entire directory.
 
 ### Verified open and recovery
 
@@ -91,7 +90,7 @@ On a current database, startup checks the schema, sequence, saved prices and pre
 
 1. Finish edits and keep the same `data_path`. For a live v0.7.1 update, use CPA's plugin update flow while CPA is running. For a closed v0.4.0–v0.7.1 database, start CPA with the new plugin. Allow free space equal to four times the combined size of the database and WAL plus 16 MiB.
 2. Once CPA selects the new plugin, a dashboard alert explains that migration is in progress. Tracking and editing pause while existing routes keep serving requests. The plugin rejects configuration changes and returns HTTP 423 for locked management operations. Editing resumes automatically after verification. Avoid direct edits to CPA's configuration file or API because CPA can save them before the plugin rejects them. Traffic during this gap is not replayed. Writes that reach the old library after the snapshot may remain only in the original database.
-3. For a live update, the router verifies the resident v0.7.1 library and takes a snapshot through its SQLite engine. On cold startup it locks the original and takes a SQLite backup. It builds `<data_path>.<YYYYMMDD>.<id>.db` privately. It keeps valid in-window requests with their original sequence numbers, preserves the sequence high-water mark, and rebuilds minute totals. A malformed activity does not invalidate a valid request. Invalid history rows and dependent events or links are counted separately from expired requests and unfinished activity.
+3. For a live update, the router verifies the resident v0.7.1 library and takes a snapshot through its SQLite engine. On cold startup it locks the original and takes a SQLite backup. It builds `<data_path>.<YYYYMMDD>.<id>.db` privately. It keeps valid in-window requests with their original sequence numbers and preserves the sequence high-water mark. A malformed activity does not invalidate a valid request. Invalid history rows and dependent events or links are counted separately from expired requests and unfinished activity.
 4. The router rechecks expiry, compares the reopened database with eligible source records and verifies settings, integrity and references before selecting it. Check Usage for skipped records and look for `skipped_invalid_history` and `ready` in `model_router.storage.migration`. The `skipped_history` field breaks counts down by table. Confirm a new request appears after tracking resumes.
 
 **If tracking stays paused**, find the `operation_id` in the management error and inspect the matching migration logs. Invalid configuration, unsafe sequence state, unreadable pages, failed writes and verification failures block activation. Preserve all files. Correct a transient cause such as insufficient space, then reload the plugin with the same path. A verified capture can be reused. If the original owner is unavailable before capture, or the evidence is inconsistent, stop and inspect a complete backup before attempting recovery.
@@ -111,7 +110,7 @@ rm -f -- "<data_path>.migration-v1.json" "<data_path>.sqlite-v1.migrating"
 
 The backup is the original bbolt file and must not be overwritten with an unverified copy.
 
-**Reset usage** clears request records, minute aggregates, routing activity, and activity-to-usage links. The price book and dashboard preferences stay in `store_state`.
+**Reset usage** clears request records, legacy minute totals, routing activity, and activity-to-usage links. The price book and dashboard preferences stay in `store_state`.
 
 ### Routing activity
 

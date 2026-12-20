@@ -210,7 +210,7 @@ func TestMigrationTrackingGap(t *testing.T) {
 	if len(fresh.attribution.markers) != 0 || len(store.activityOwners) != 0 {
 		t.Fatal("paused operation retained tracking state")
 	}
-	for _, table := range []string{"requests", "minute_aggregates", "route_activity", "route_activity_events", "route_activity_usage", "route_activity_owners"} {
+	for _, table := range []string{"requests", "route_activity", "route_activity_events", "route_activity_usage", "route_activity_owners"} {
 		if recoveryFixtureInt(t, store.db, "SELECT count(*) FROM "+table) != 0 {
 			t.Fatal("gap writes to", table)
 		}
@@ -282,21 +282,12 @@ func bindUpgradeSource(t *testing.T, u *usageUpgrade) upgradeSource {
 func capturedUpgradeFixture(t *testing.T) (string, string) {
 	t.Helper()
 	f := seedReleasedUsageFixtureAt(t, "v0.7.1", time.Now().UTC().Add(-31*24*time.Hour))
-	u, snapshot := detachedImportFixture(t, f)
-	source := bindUpgradeSource(t, u)
-	snapshotID, err := privateImportID(snapshot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fingerprint, err := recoveryFingerprint(snapshot)
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, capture := detachedImportFixture(t, f)
 	root := upgradeDirectory(f.path)
-	if err = writeUpgradeReceipt(filepath.Join(root, "captured.json"), upgradeCapture{source, u.id, snapshotID, fingerprint}); err != nil {
+	if err := writeUpgradeReceipt(filepath.Join(root, "captured.json"), capture); err != nil {
 		t.Fatal(err)
 	}
-	return f.path, snapshot
+	return f.path, filepath.Join(root, capture.Attempt, "snapshot.db")
 }
 
 func selectUpgradeFixture(t *testing.T, source string) *modelRouterPlugin {
@@ -547,6 +538,25 @@ func TestMigrationRejectsEditsUntilReady(t *testing.T) {
 	}
 	if err = register(cfg + "priority: 17\n"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMigrationRejectsEditedCapture(t *testing.T) {
+	resetModelRouterABIState(t)
+	path, snapshot := capturedUpgradeFixture(t)
+	before := recoveryFixtureStat(t, snapshot)
+	db, err := openExistingUsagePool(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recoveryFixtureExec(t, db, "UPDATE store_state SET next_sequence=99")
+	recoveryFixtureClose(t, db)
+	if !os.SameFile(before, recoveryFixtureStat(t, snapshot)) {
+		t.Fatal("fixture replaced snapshot")
+	}
+	failed := selectUpgradeFixture(t, path)
+	if failed.store != nil || failed.upgrade.phase != "failed" || absentRecoveryFile(upgradeDirectory(path)+".selected") != nil {
+		t.Fatal("accepted edited snapshot")
 	}
 }
 

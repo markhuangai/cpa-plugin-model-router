@@ -57,6 +57,21 @@ type legacyMigrationMarker struct {
 	observedBytes []byte
 }
 
+type minuteAggregate struct {
+	Minute             time.Time `json:"minute"`
+	Attribution        string    `json:"attribution"`
+	RouterModel        string    `json:"router_model,omitempty"`
+	ProviderModel      string    `json:"provider_model"`
+	ProviderModelState string    `json:"provider_model_state,omitempty"`
+	Provider           string    `json:"provider,omitempty"`
+	Source             string    `json:"source,omitempty"`
+	ServiceTier        string    `json:"service_tier,omitempty"`
+	Result             string    `json:"result"`
+	usageCounters
+	LatencyTotal uint64 `json:"latency_total_ns"`
+	TTFTTotal    uint64 `json:"ttft_total_ns"`
+}
+
 type legacyMigrationStats struct {
 	requestCount  int
 	minuteCount   int
@@ -364,6 +379,11 @@ func importLegacyBbolt(sourcePath, temporaryPath string) (_ legacyMigrationStats
 	transaction, err := destination.Begin()
 	if err != nil {
 		return legacyMigrationStats{}, err
+	}
+	// Only the v0.3 converter must reproduce the original minute bucket for its parity check.
+	if _, err := transaction.Exec(`CREATE TABLE minute_aggregates (key BLOB PRIMARY KEY, minute_ns INTEGER NOT NULL, payload BLOB NOT NULL);
+		CREATE INDEX minute_aggregates_minute ON minute_aggregates(minute_ns)`); err != nil {
+		return legacyMigrationStats{}, errors.Join(err, transaction.Rollback())
 	}
 	stats, err := copyLegacyBuckets(transaction, source)
 	if err != nil {

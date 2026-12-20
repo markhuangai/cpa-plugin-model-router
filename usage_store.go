@@ -41,21 +41,6 @@ type usageStore struct {
 	activityOwners map[*sql.DB]*activityOwner
 }
 
-type minuteAggregate struct {
-	Minute             time.Time `json:"minute"`
-	Attribution        string    `json:"attribution"`
-	RouterModel        string    `json:"router_model,omitempty"`
-	ProviderModel      string    `json:"provider_model"`
-	ProviderModelState string    `json:"provider_model_state,omitempty"`
-	Provider           string    `json:"provider,omitempty"`
-	Source             string    `json:"source,omitempty"`
-	ServiceTier        string    `json:"service_tier,omitempty"`
-	Result             string    `json:"result"`
-	usageCounters
-	LatencyTotal uint64 `json:"latency_total_ns"`
-	TTFTTotal    uint64 `json:"ttft_total_ns"`
-}
-
 func openUsageStore(path string, retentionDays int) (*usageStore, error) {
 	store := &usageStore{}
 	if err := store.Reconfigure(path, retentionDays); err != nil {
@@ -182,12 +167,6 @@ func initializeSQLiteDatabase(database *sql.DB) error {
 			payload BLOB NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS requests_requested_at_sequence ON requests(requested_at_ns, sequence)`,
-		`CREATE TABLE IF NOT EXISTS minute_aggregates (
-			key BLOB PRIMARY KEY,
-			minute_ns INTEGER NOT NULL,
-			payload BLOB NOT NULL
-		)`,
-		`CREATE INDEX IF NOT EXISTS minute_aggregates_minute ON minute_aggregates(minute_ns)`,
 		`INSERT OR IGNORE INTO store_state(id, storage_schema_version, next_sequence) VALUES (1, ?, 0)`,
 	}
 	for _, statement := range statements[:len(statements)-1] {
@@ -243,7 +222,7 @@ func (store *usageStore) recordUsageWithClock(record storedUsageRecord, operatio
 	}
 	// A host callback can be valid RFC3339 and still overflow SQLite's
 	// signed Unix nanoseconds. Reject before opening a pool or allocating a
-	// sequence so the indexed time, payload and aggregate cannot diverge.
+	// sequence so the indexed time and payload cannot diverge.
 	if err := validateUsageTimestamp("requested_at", record.RequestedAt); err != nil {
 		return err
 	}
@@ -321,9 +300,6 @@ func (store *usageStore) recordUsageWithClock(record storedUsageRecord, operatio
 				return err
 			}
 		}
-		if err := updateMinuteAggregateSQLite(transaction, record); err != nil {
-			return err
-		}
 		if err := transaction.Commit(); err != nil {
 			return err
 		}
@@ -342,62 +318,6 @@ func (store *usageStore) recordUsageWithClock(record storedUsageRecord, operatio
 		}
 	}
 	return err
-}
-
-// Keep the aggregate identity and accumulator identical for normal writes, recovery
-// and reconstruction of the minute straddling the rolling cutoff.
-func minuteAggregateFor(record storedUsageRecord) ([]byte, minuteAggregate, error) {
-	minute := record.RequestedAt.UTC().Truncate(time.Minute)
-	values := []string{record.Attribution, record.RouterModel, record.ProviderModel, record.Provider, record.Source, record.ServiceTier, record.result()}
-	if record.ProviderModelState != "" {
-		values = append(values, record.ProviderModelState)
-	}
-	dimensions, err := json.Marshal(values)
-	return append(timestampPrefix(minute), dimensions...), minuteAggregate{
-		Minute: minute, Attribution: record.Attribution, RouterModel: record.RouterModel, ProviderModel: record.ProviderModel,
-		ProviderModelState: record.ProviderModelState, Provider: record.Provider, Source: record.Source, ServiceTier: record.ServiceTier, Result: record.result(),
-	}, err
-}
-
-func updateMinuteAggregateSQLite(transaction *sql.Tx, record storedUsageRecord) error {
-	key, aggregate, err := minuteAggregateFor(record)
-	if err != nil {
-		return err
-	}
-	read := `SELECT payload FROM minute_aggregates WHERE key = ?`
-	write := `INSERT INTO minute_aggregates(key, minute_ns, payload) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET payload = excluded.payload`
-	var raw []byte
-	err = transaction.QueryRow(read, key).Scan(&raw)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &aggregate); err != nil {
-			return invalidRetentionData("decode minute aggregate")
-		}
-	}
-	aggregate.usageCounters.add(record)
-	aggregate.LatencyTotal += record.LatencyNS
-	aggregate.TTFTTotal += record.TTFTNS
-	value, err := json.Marshal(aggregate)
-	if err != nil {
-		return err
-	}
-	_, err = transaction.Exec(write, key, aggregate.Minute.UnixNano(), value)
-	return err
-}
-
-func timestampPrefix(value time.Time) []byte {
-	key := make([]byte, 8)
-	putBigEndianUint64(key, uint64(value.UTC().UnixNano()))
-	return key
-}
-
-func putBigEndianUint64(destination []byte, value uint64) {
-	for index := 7; index >= 0; index-- {
-		destination[index] = byte(value)
-		value >>= 8
-	}
 }
 
 func (store *usageStore) readSnapshot(read func(*sql.Conn, int) error) error {
@@ -490,7 +410,11 @@ func (store *usageStore) ResetUsage() error {
 		_, err = transaction.Exec(`DELETE FROM requests`)
 	}
 	if err == nil {
-		_, err = transaction.Exec(`DELETE FROM minute_aggregates`)
+		var legacy bool
+		legacy, err = hasLegacyMinutes(transaction)
+		if err == nil && legacy {
+			_, err = transaction.Exec(`DELETE FROM minute_aggregates`)
+		}
 	}
 	if err == nil {
 		_, err = transaction.Exec(`DELETE FROM route_activity`)

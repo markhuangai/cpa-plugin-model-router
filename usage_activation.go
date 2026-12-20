@@ -128,7 +128,8 @@ func (u *usageUpgrade) prepare(ctx context.Context, source upgradeSource, attemp
 	captured := filepath.Join(root, "captured.json")
 	selected := root + ".selected"
 	committed := filepath.Join(root, "activated.json")
-	if absentRecoveryFile(captured) == nil {
+	fresh := absentRecoveryFile(captured) == nil
+	if fresh {
 		if err := absentRecoveryFile(selected); err != nil {
 			return nil, false, err
 		}
@@ -157,8 +158,13 @@ func (u *usageUpgrade) prepare(ctx context.Context, source upgradeSource, attemp
 			return nil, false, err
 		}
 	}
-	if err := readUpgradeReceipt(captured, &capture); err != nil || capture.Source != source || !validRecoveryID(capture.Attempt) || !capture.File.Present {
+	var receipt upgradeCapture
+	if err := readUpgradeReceipt(captured, &receipt); err != nil || fresh && receipt != capture {
 		return nil, false, errors.Join(errRecoveryIdentity, err)
+	}
+	capture = receipt
+	if capture.Source != source || !validRecoveryID(capture.Attempt) || !capture.File.Present {
+		return nil, false, errRecoveryIdentity
 	}
 	if absentRecoveryFile(selected) != nil {
 		var selection upgradeSelection
@@ -197,30 +203,14 @@ func (u *usageUpgrade) prepare(ctx context.Context, source upgradeSource, attemp
 	if err := absentRecoveryFile(committed); err != nil {
 		return nil, false, err
 	}
-	snapshot := filepath.Join(root, capture.Attempt, "snapshot.db")
-	if err := privateRecoveryDir(filepath.Dir(snapshot)); err != nil {
-		return nil, false, err
-	}
-	if id, err := privateImportID(snapshot); err != nil || id != capture.Identity || id == source.Identity {
-		return nil, false, errors.Join(errRecoveryIdentity, err)
-	}
-	if err := matchesRecoveryFile(snapshot, capture.File); err != nil {
-		return nil, false, err
-	}
 	u.mu.Lock()
 	if !u.stopped {
 		u.phase = "copy"
 	}
 	u.mu.Unlock()
 	u.log("captured", "captured", nil)
-	m, err := u.buildImport(ctx, snapshot, time.Now().UTC(), u.generation, attempt)
-	if err != nil {
-		return nil, false, err
-	}
-	if m.Snapshot != capture.File || m.SnapshotID != capture.Identity || m.SourceID != source.Identity {
-		return nil, false, errRecoveryIdentity
-	}
-	return m, false, nil
+	m, err := u.buildImport(ctx, capture, time.Now().UTC(), attempt, fresh)
+	return m, false, err
 }
 
 // Every updated image takes this exclusive lock before touching B and keeps it through the last SQLite close.

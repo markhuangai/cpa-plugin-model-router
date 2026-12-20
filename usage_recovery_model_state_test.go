@@ -11,55 +11,38 @@ import (
 func TestSQLiteUsageIdentityRequiresReleasedModelStateAndAttribution(t *testing.T) {
 	for _, tc := range []struct {
 		name, attribution, model, physical, state, explicitState string
-		detailOK, aggregateOK                                    bool
+		detailOK                                                 bool
 	}{
-		{"legacy-known-model", attributionRouted, "legacy-model", "", "", "", true, true},
-		{"legacy-literal-unknown-model", attributionDirect, "unknown", "", "", "", true, true},
-		{"identified-current-model", attributionUnresolved, "fixture/model", "model", "", "", true, true},
-		{"unqualified-current-model", attributionDirect, "model", "model", "", "", true, true},
-		{"identified-physical-with-empty-provider", attributionDirect, "", "model", "", "", false, true},
-		{"identified-physical-with-blank-provider", attributionDirect, " \t", "model", "", "", false, true},
-		{"unknown-no-model", attributionUnresolved, "", "", providerModelUnknown, "", true, true},
-		{"not-attempted-no-model", attributionRouted, "", "", providerModelNotAttempted, "", true, true},
-		{"legacy-model-absent", attributionDirect, "", "", "", "", true, true},
-		{"unknown-contradicts-provider-model", attributionDirect, "fixture", "", providerModelUnknown, "", false, false},
-		{"not-attempted-contradicts-provider-model", attributionRouted, "unknown", "", providerModelNotAttempted, "", false, false},
-		// A minute does not carry the physical-model field. The exact
-		// detail can refute that state even if the minute alone cannot.
-		{"unknown-contradicts-physical-model", attributionDirect, "", "fixture", providerModelUnknown, "", false, true},
-		{"malformed-present-state", attributionRouted, "fixture", "", "unknown_typo", "", false, false},
-		{"padded-present-state", attributionDirect, "", "", " unknown ", "", false, false},
-		{"explicit-empty-state", attributionDirect, "", "", "", `""`, false, false},
-		{"explicit-null-state", attributionDirect, "", "", "", "null", false, false},
-		{"padded-attribution", " routed ", "fixture", "", "", "", false, false},
-		{"unsupported-attribution", "other", "fixture", "", "", "", false, false},
-		{"empty-attribution", "", "fixture", "", "", "", false, false},
+		{"legacy-known-model", attributionRouted, "legacy-model", "", "", "", true},
+		{"legacy-literal-unknown-model", attributionDirect, "unknown", "", "", "", true},
+		{"identified-current-model", attributionUnresolved, "fixture/model", "model", "", "", true},
+		{"unqualified-current-model", attributionDirect, "model", "model", "", "", true},
+		{"identified-physical-with-empty-provider", attributionDirect, "", "model", "", "", false},
+		{"identified-physical-with-blank-provider", attributionDirect, " \t", "model", "", "", false},
+		{"unknown-no-model", attributionUnresolved, "", "", providerModelUnknown, "", true},
+		{"not-attempted-no-model", attributionRouted, "", "", providerModelNotAttempted, "", true},
+		{"legacy-model-absent", attributionDirect, "", "", "", "", true},
+		{"unknown-contradicts-provider-model", attributionDirect, "fixture", "", providerModelUnknown, "", false},
+		{"not-attempted-contradicts-provider-model", attributionRouted, "unknown", "", providerModelNotAttempted, "", false},
+		{"unknown-contradicts-physical-model", attributionDirect, "", "fixture", providerModelUnknown, "", false},
+		{"malformed-present-state", attributionRouted, "fixture", "", "unknown_typo", "", false},
+		{"padded-present-state", attributionDirect, "", "", " unknown ", "", false},
+		{"explicit-empty-state", attributionDirect, "", "", "", `""`, false},
+		{"explicit-null-state", attributionDirect, "", "", "", "null", false},
+		{"padded-attribution", " routed ", "fixture", "", "", "", false},
+		{"unsupported-attribution", "other", "fixture", "", "", "", false},
+		{"empty-attribution", "", "fixture", "", "", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			row := storedUsageRecord{Sequence: 1, RequestedAt: time.Now().UTC(),
 				Attribution: tc.attribution, ProviderModel: tc.model, PhysicalModel: tc.physical, ProviderModelState: tc.state}
-			_, aggregate, err := minuteAggregateFor(row)
-			if err != nil {
-				t.Fatal(err)
+			raw := recoveryFixtureJSON(t, row)
+			if tc.explicitState != "" {
+				raw = append(raw[:len(raw)-1], `,"provider_model_state":`+tc.explicitState+"}"...)
 			}
-			aggregate.usageCounters.add(row)
-			wire := func(v any) []byte {
-				raw := recoveryFixtureJSON(t, v)
-				if tc.explicitState != "" {
-					raw = append(raw[:len(raw)-1], `,"provider_model_state":`+tc.explicitState+"}"...)
-				}
-				return raw
-			}
-			for _, strict := range []bool{false, true} {
-				var decoded storedUsageRecord
-				ok := decodeRecoveryRequest(wire(row), &decoded, strict)
-				if ok != tc.detailOK {
-					t.Fatalf("detail strict=%v accepted=%v, want %v", strict, ok, tc.detailOK)
-				}
-				var minute minuteAggregate
-				if ok := decodeRecoveryAggregate(wire(aggregate), &minute, strict); ok != tc.aggregateOK {
-					t.Fatalf("minute strict=%v accepted=%v, want %v", strict, ok, tc.aggregateOK)
-				}
+			var decoded storedUsageRecord
+			if ok := decodeRecoveryRequest(raw, &decoded); ok != tc.detailOK {
+				t.Fatalf("detail accepted=%v, want %v", ok, tc.detailOK)
 			}
 		})
 	}
@@ -72,7 +55,7 @@ func TestSQLiteOrdinaryAndImportedModelStatePreservePricing(t *testing.T) {
 		model, physical, state string
 	}{
 		{"released", false, "", "", ""},
-		{"coherent-unverified-request-and-minute", true, "unknown", "", "unsupported"},
+		{"unrecognized-model-state", true, "unknown", "", "unsupported"},
 		{"identified-physical-without-provider", true, "", "unknown", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -104,16 +87,14 @@ func TestSQLiteOrdinaryAndImportedModelStatePreservePricing(t *testing.T) {
 					recoveryFixturePut(t, tx, row)
 				}
 				if tc.malformed {
-					// Build a matching real key and counter payload. It
-					// cannot be rejected merely for aggregate mismatch.
 					recoveryFixturePut(t, tx, bad)
 				}
 				recoveryFixtureExec(t, tx, "UPDATE store_state SET next_sequence=9,prices_json=?", recoveryFixtureJSON(t, book))
 			})
-			u, snapshot := detachedImportFixture(t, f)
+			u, capture := detachedImportFixture(t, f)
 			before := recoveryFixtureFile(t, path)
 			id := recoveryFixtureStat(t, path)
-			m, err := u.buildImport(t.Context(), snapshot, time.Now().UTC(), u.id, 1)
+			m, err := u.buildImport(t.Context(), capture, time.Now().UTC(), 1, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -148,8 +129,8 @@ func TestSQLiteOrdinaryAndImportedModelStatePreservePricing(t *testing.T) {
 				return
 			}
 			if recoveryFixtureInt(t, s.db, "SELECT next_sequence FROM store_state") != 9 ||
-				recoveryFixtureInt(t, s.db, "SELECT count(*) FROM minute_aggregates") != 3 {
-				t.Fatalf("wrong high-water or retained groups: %v", err)
+				recoveryFixtureInt(t, s.db, "SELECT count(*) FROM requests") != 3 {
+				t.Fatalf("wrong high-water or retained requests: %v", err)
 			}
 		})
 	}

@@ -139,30 +139,28 @@ func (m *usageImport) checkFiles() error {
 	return checkImportFile(m.snapshot(), m.SnapshotID, true)
 }
 
-func (u *usageUpgrade) buildImport(ctx context.Context, snapshot string, reference time.Time, generation string, attempt int) (*usageImport, error) {
-	source, err := canonicalUsagePathMode(u.source, false)
-	if err != nil {
+func (u *usageUpgrade) buildImport(ctx context.Context, capture upgradeCapture, reference time.Time, attempt int, fresh bool) (*usageImport, error) {
+	source := capture.Source.Path
+	if err := verifySnapshotIdentity(source, u.original); err != nil {
 		return nil, err
 	}
-	if err = verifySnapshotIdentity(source, u.original); err != nil {
-		return nil, err
-	}
-	m := &usageImport{ID: generation, Source: source, Reference: reference.UTC()}
-	m.CaptureID = filepath.Base(filepath.Dir(snapshot))
-	if !validRecoveryID(m.CaptureID) || !validRecoveryID(m.ID) || snapshot != m.snapshot() {
+	m := &usageImport{ID: u.generation, Source: source, SourceID: capture.Source.Identity, Reference: reference.UTC(),
+		CaptureID: capture.Attempt, SnapshotID: capture.Identity, Snapshot: capture.File}
+	if !validRecoveryID(m.CaptureID) || !validRecoveryID(m.ID) || m.SourceID == m.SnapshotID || !m.Snapshot.Present {
 		return nil, errRecoveryIdentity
 	}
-	if err = privateRecoveryDir(filepath.Dir(snapshot)); err != nil {
+	snapshot := m.snapshot()
+	if err := privateRecoveryDir(filepath.Dir(snapshot)); err != nil {
 		return nil, err
 	}
-	if m.SourceID, err = upgradeFileID(source, u.original); err != nil {
-		return nil, err
-	}
-	if m.SnapshotID, err = privateImportID(snapshot); err != nil || m.SnapshotID == m.SourceID {
-		return nil, errors.Join(errUsageOwnerIdentity, err)
-	}
-	if m.Snapshot, err = recoveryFingerprint(snapshot); err != nil || !m.Snapshot.Present {
+	id, err := privateImportID(snapshot)
+	if err != nil || id != m.SnapshotID {
 		return nil, errors.Join(errRecoveryIdentity, err)
+	}
+	if !fresh {
+		if err = matchesRecoveryFile(snapshot, m.Snapshot); err != nil {
+			return nil, err
+		}
 	}
 	if err = checkImportCapacity(snapshot, 3); err != nil {
 		return nil, err
@@ -313,7 +311,7 @@ func validateImportDB(ctx context.Context, tx *sql.Tx, source bool) (recoverySta
 	if bad {
 		return state, errInvalidSQLiteHistory
 	}
-	return state, verifyImportedMinutes(ctx, tx, state.Sequence)
+	return state, nil
 }
 
 func (m *usageImport) copy(ctx context.Context, db *sql.DB, op *recoverOp) error {
@@ -365,7 +363,7 @@ func (m *usageImport) acceptRow(ctx context.Context, tx *sql.Tx, table string, v
 		if seq > m.Sequence {
 			return false, errInvalidSQLiteHistory
 		}
-		_, valid = historyRequest(v, m.Sequence)
+		valid = validHistoryRequest(v, m.Sequence)
 		stamp, _ := v[1].(int64)
 		if valid && stamp < cutoff {
 			m.Expired++
@@ -432,7 +430,7 @@ func (m *usageImport) scan(ctx context.Context, tx *sql.Tx, dst *sql.DB, op *rec
 		if err != nil {
 			return nil, err
 		}
-		digest, err := m.scanTable(ctx, tx, rows, dst, op, spec, at)
+		digest, err := m.scanTable(ctx, tx, rows, dst, op, spec, !at.IsZero(), cutoff)
 		if err = errors.Join(err, rows.Close()); err != nil {
 			return nil, err
 		}
@@ -441,7 +439,7 @@ func (m *usageImport) scan(ctx context.Context, tx *sql.Tx, dst *sql.DB, op *rec
 	return tables, nil
 }
 
-func (m *usageImport) scanTable(ctx context.Context, tx *sql.Tx, rows *sql.Rows, db *sql.DB, op *recoverOp, spec importTable, at time.Time) (d recoveryDigest, retErr error) {
+func (m *usageImport) scanTable(ctx context.Context, tx *sql.Tx, rows *sql.Rows, db *sql.DB, op *recoverOp, spec importTable, source bool, cutoff int64) (d recoveryDigest, retErr error) {
 	n := strings.Count(spec.columns, ",") + 1
 	insert := "INSERT INTO " + spec.name + "(" + spec.columns + ") VALUES(?" + strings.Repeat(",?", n-1) + ")"
 	values, ptrs := make([]any, n), make([]any, n)
@@ -449,7 +447,7 @@ func (m *usageImport) scanTable(ctx context.Context, tx *sql.Tx, rows *sql.Rows,
 		ptrs[i] = &values[i]
 	}
 	var parent string
-	if !at.IsZero() && spec.parents != "" {
+	if source && spec.parents != "" {
 		ptrs = append(ptrs, &parent)
 	}
 	var batch *sql.Tx
@@ -484,8 +482,8 @@ func (m *usageImport) scanTable(ctx context.Context, tx *sql.Tx, rows *sql.Rows,
 		if err := rows.Scan(ptrs...); err != nil {
 			return d, err
 		}
-		if !at.IsZero() {
-			accept, err := m.acceptRow(ctx, tx, spec.name, values, parent, usageRetentionCutoff(at).UnixNano())
+		if source {
+			accept, err := m.acceptRow(ctx, tx, spec.name, values, parent, cutoff)
 			if err != nil {
 				return d, err
 			}
@@ -493,10 +491,10 @@ func (m *usageImport) scanTable(ctx context.Context, tx *sql.Tx, rows *sql.Rows,
 				continue
 			}
 		}
-		if err := d.add(values); err != nil {
-			return d, err
-		}
 		if db == nil {
+			if err := d.add(values); err != nil {
+				return d, err
+			}
 			continue
 		}
 		if batch == nil {
@@ -508,16 +506,7 @@ func (m *usageImport) scanTable(ctx context.Context, tx *sql.Tx, rows *sql.Rows,
 		if _, err := batch.ExecContext(ctx, insert, values...); err != nil {
 			return d, err
 		}
-		if spec.name == "requests" {
-			raw, ok := rawRecoveryJSON(values[2])
-			var record storedUsageRecord
-			if !ok || json.Unmarshal(raw, &record) != nil {
-				return d, errInvalidSQLiteHistory
-			}
-			if err := updateMinuteAggregateSQLite(batch, record); err != nil {
-				return d, err
-			}
-		}
+		d.Count++
 		if d.Count%retentionBatchSize == 0 {
 			if err := commit(); err != nil {
 				return d, err

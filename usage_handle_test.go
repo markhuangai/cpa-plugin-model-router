@@ -107,6 +107,7 @@ func sqlite071Writer(t *testing.T, path string) *sql.DB {
 	if err != nil {
 		t.Fatal(err)
 	}
+	recoveryFixtureExec(t, db, releasedMinuteDDL)
 	recoveryFixtureExec(t, db, "ALTER TABLE store_state DROP COLUMN retention_policy_version")
 	recoveryFixtureExec(t, db, "DROP INDEX route_activity_usage_sequence")
 	return db
@@ -122,7 +123,6 @@ func assertLegacyHotExpiryRemoved(t *testing.T, db *sql.DB, expired storedUsageR
 		arg any
 	}{
 		{"SELECT count(*) FROM requests WHERE sequence=?", expired.Sequence},
-		{"SELECT count(*) FROM minute_aggregates WHERE minute_ns=?", expired.RequestedAt.Truncate(time.Minute).UnixNano()},
 		{"SELECT count(*) FROM route_activity WHERE id=?", operation},
 		{"SELECT count(*) FROM route_activity_events WHERE operation_id=?", operation},
 		{"SELECT count(*) FROM route_activity_usage WHERE sequence=?", expired.Sequence},

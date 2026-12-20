@@ -19,14 +19,8 @@ func (p *retentionPass) run(ctx context.Context) error {
 	if err := p.loop(ctx, "minutes", p.removeMinutes); err != nil {
 		return err
 	}
-	if !p.cutoff.Equal(p.cutoff.Truncate(time.Minute)) {
-		if _, err := p.batch(ctx, "cutoff_minute_scan", p.rebuildPartialMinute); err != nil {
-			return err
-		}
-	}
 	_, err := p.batch(ctx, "day_marker", func(tx *sql.Tx) (retentionCounts, bool, error) {
-		// A compatible peer with an older clock may have written behind this
-		// pass, even if the boundary is exactly midnight (no partial minute).
+		// A compatible peer with an older clock may have written behind this pass.
 		// Check under the very same writer transaction that publishes the day.
 		var expired bool
 		if err := tx.QueryRow(retentionHasExpiredSQL, p.cutoff.UnixNano()).Scan(&expired); err != nil {
@@ -70,7 +64,16 @@ func (p *retentionPass) removeRequests(tx *sql.Tx) (c retentionCounts, more bool
 	return c, c.Requests == retentionBatchSize, err
 }
 
+func hasLegacyMinutes(tx *sql.Tx) (bool, error) {
+	var present bool
+	err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='minute_aggregates')").Scan(&present)
+	return present, err
+}
+
 func (p *retentionPass) removeMinutes(tx *sql.Tx) (c retentionCounts, more bool, err error) {
+	if present, err := hasLegacyMinutes(tx); err != nil || !present {
+		return c, false, err
+	}
 	c.Minutes, err = retentionExec(tx, `DELETE FROM minute_aggregates WHERE rowid IN (
  SELECT rowid FROM minute_aggregates WHERE minute_ns < ? ORDER BY minute_ns LIMIT ?)`, p.cutoff.Truncate(time.Minute).UnixNano(), retentionBatchSize)
 	return c, c.Minutes == retentionBatchSize, err
@@ -119,37 +122,4 @@ func (p *retentionPass) removeActivity(tx *sql.Tx) (c retentionCounts, more bool
 	}
 	c.Operations, err = retentionExec(tx, `DELETE FROM route_activity WHERE id IN (SELECT value FROM json_each(?))`, string(raw))
 	return c, len(ids) == retentionBatchSize, err
-}
-
-// Rebuild from surviving details under the same writer transaction as the delete.
-func (p *retentionPass) rebuildPartialMinute(tx *sql.Tx) (c retentionCounts, more bool, err error) {
-	minute := p.cutoff.Truncate(time.Minute)
-	if _, err = tx.Exec("DELETE FROM minute_aggregates WHERE minute_ns=?", minute.UnixNano()); err != nil {
-		return c, false, err
-	}
-	rows, err := tx.Query(`SELECT sequence,requested_at_ns,payload FROM requests
- WHERE requested_at_ns>=? AND requested_at_ns<? ORDER BY requested_at_ns,sequence`, p.cutoff.UnixNano(), minute.Add(time.Minute).UnixNano())
-	if err != nil {
-		return c, false, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var seq, stamp int64
-		var payload []byte
-		var r storedUsageRecord
-		if err = rows.Scan(&seq, &stamp, &payload); err != nil {
-			return c, false, err
-		}
-		if json.Unmarshal(payload, &r) != nil || seq < 1 || r.Sequence != uint64(seq) || r.RequestedAt.IsZero() || r.RequestedAt.UnixNano() != stamp {
-			return c, false, invalidRetentionData("invalid cutoff minute request")
-		}
-		if err = updateMinuteAggregateSQLite(tx, r); err != nil {
-			return c, false, err
-		}
-	}
-	if err = rows.Err(); err != nil {
-		return c, false, err
-	}
-	err = tx.QueryRow("SELECT count(*) FROM minute_aggregates WHERE minute_ns=?", minute.UnixNano()).Scan(&c.Rebuilt)
-	return c, false, err
 }

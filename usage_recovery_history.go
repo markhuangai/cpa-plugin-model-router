@@ -61,14 +61,6 @@ func (d *recoveryDigest) add(vals []any) error {
 	return nil
 }
 
-func aggregateIdentity(a minuteAggregate) []byte {
-	fields := []string{a.Attribution, a.RouterModel, a.ProviderModel, a.Provider, a.Source, a.ServiceTier, a.Result}
-	if a.ProviderModelState != "" {
-		fields = append(fields, a.ProviderModelState)
-	}
-	raw, _ := json.Marshal(fields)
-	return append(timestampPrefix(a.Minute), raw...)
-}
 func rawRecoveryJSON(v any) ([]byte, bool) {
 	switch b := v.(type) {
 	case []byte:
@@ -115,14 +107,13 @@ func validActivityLink(v []any) bool {
 	return true
 }
 
-func historyRequest(v []any, high int64) (storedUsageRecord, bool) {
+func validHistoryRequest(v []any, high int64) bool {
 	var r storedUsageRecord
 	seq, idOK := v[0].(int64)
 	stamp, timeOK := v[1].(int64)
 	raw, ok := rawRecoveryJSON(v[2])
 	if !idOK || seq <= 0 || seq > high || !timeOK || stamp <= 0 || !ok {
-		return r, false
+		return false
 	}
-	decoded := decodeRecoveryRequest(raw, &r, false)
-	return r, decoded && r.Sequence == uint64(seq) && r.RequestedAt.Equal(time.Unix(0, stamp))
+	return decodeRecoveryRequest(raw, &r) && r.Sequence == uint64(seq) && r.RequestedAt.Equal(time.Unix(0, stamp))
 }

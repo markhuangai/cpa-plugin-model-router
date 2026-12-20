@@ -67,7 +67,7 @@ func modelRouterManagementRegistration() managementRegistrationResponse {
 			{Method: http.MethodPost, Path: "/plugins/" + pluginID + "/usage/prices/sync", Description: "Synchronize CPA model prices from models.dev."},
 			{Method: http.MethodGet, Path: "/plugins/" + pluginID + "/usage/preferences", Description: "Read usage dashboard preferences."},
 			{Method: http.MethodPut, Path: "/plugins/" + pluginID + "/usage/preferences", Description: "Persist usage dashboard preferences."},
-			{Method: http.MethodPost, Path: "/plugins/" + pluginID + "/usage/reset", Description: "Clear usage aggregates and request history while preserving prices and preferences."},
+			{Method: http.MethodPost, Path: "/plugins/" + pluginID + "/usage/reset", Description: "Clear request history and routing activity while preserving prices and preferences."},
 		},
 		Resources: []resourceRoute{{
 			Path:        "/config",

@@ -41,17 +41,15 @@ func TestSQLiteRequestBillingSelectorsRequireReleasedValues(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := append(bytes.Clone(base[:len(base)-1]), tc.fields...)
 			raw = append(raw, '}')
-			for _, strict := range []bool{false, true} {
-				var row storedUsageRecord
-				ok := decodeRecoveryRequest(raw, &row, strict)
-				if ok != (tc.input != 0) {
-					t.Fatalf("strict=%v, accepted=%v", strict, ok)
-				}
-				if ok {
-					cost := estimateUsageCost(row, book)
-					if !cost.Priced || cost.BillableInputTokens != tc.input || cost.OutputUSD != tokenCostUSD(tc.output, 1) {
-						t.Fatalf("the released billing path disagrees with the accepted selector: %+v", cost)
-					}
+			var row storedUsageRecord
+			ok := decodeRecoveryRequest(raw, &row)
+			if ok != (tc.input != 0) {
+				t.Fatalf("accepted=%v", ok)
+			}
+			if ok {
+				cost := estimateUsageCost(row, book)
+				if !cost.Priced || cost.BillableInputTokens != tc.input || cost.OutputUSD != tokenCostUSD(tc.output, 1) {
+					t.Fatalf("the released billing path disagrees with the accepted selector: %+v", cost)
 				}
 			}
 		})

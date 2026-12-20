@@ -147,7 +147,6 @@ type retentionCounts struct {
 	Events     int64 `json:"events"`
 	Links      int64 `json:"links"`
 	Owners     int64 `json:"owners"`
-	Rebuilt    int64 `json:"rebuilt_minute_groups"`
 }
 
 func (c *retentionCounts) add(x retentionCounts) {
@@ -157,7 +156,6 @@ func (c *retentionCounts) add(x retentionCounts) {
 	c.Events += x.Events
 	c.Links += x.Links
 	c.Owners += x.Owners
-	c.Rebuilt += x.Rebuilt
 }
 
 // State for one scheduled day, including all safe contention retries. Only

@@ -320,7 +320,7 @@ func upgradeLogs(t *testing.T, f *routingFixture) string {
 }
 
 type rollbackRecord struct {
-	raw, aggregate, operation, activity, events string
+	raw, operation, activity, events string
 }
 
 type rollbackSnapshot struct {
@@ -339,7 +339,7 @@ func (before rollbackSnapshot) checkSurvivors(t *testing.T, phase string, after 
 		if actual, ok := after.records[seq]; !ok {
 			t.Errorf("%s: missing committed sequence %d inside the 30-day window", phase, seq)
 		} else if actual != expected {
-			t.Errorf("%s: changed request, aggregate or linked activity for sequence %d", phase, seq)
+			t.Errorf("%s: changed request or linked activity for sequence %d", phase, seq)
 		}
 	}
 }
@@ -371,42 +371,47 @@ func readRollbackSnapshot(t *testing.T, path string, records ...storedUsageRecor
 				return err
 			}
 		}
+		legacy, err := hasLegacyMinutes(tx)
+		if err != nil {
+			return err
+		}
 		for _, r := range records {
-			key, group, err := minuteAggregateFor(r)
-			if err != nil {
-				return err
-			}
 			var row rollbackRecord
-			err = tx.QueryRow(`SELECT r.payload,m.payload,a.id,json_array(a.owner_id,a.start_ns,a.finish_ns,a.route,a.stream,a.outcome,u.attempt)
+			err = tx.QueryRow(`SELECT r.payload,a.id,json_array(a.owner_id,a.start_ns,a.finish_ns,a.route,a.stream,a.outcome,u.attempt)
 				FROM requests r JOIN route_activity_usage u ON u.sequence=r.sequence
 				JOIN route_activity a ON a.id=u.operation_id
-				JOIN minute_aggregates m ON m.key=? AND m.minute_ns=?
 				WHERE r.sequence=? AND r.requested_at_ns=? AND a.route=? AND u.attempt=1 AND a.stream=0
 				AND a.finish_ns IS NOT NULL AND a.outcome='success'`,
-				key, group.Minute.UnixNano(), r.Sequence, r.RequestedAt.UnixNano(), r.RouterModel).
-				Scan(&row.raw, &row.aggregate, &row.operation, &row.activity)
+				r.Sequence, r.RequestedAt.UnixNano(), r.RouterModel).
+				Scan(&row.raw, &row.operation, &row.activity)
 			if err == sql.ErrNoRows {
-				t.Logf("sequence %d: requests=%d aggregates=%d linked activity=%d", r.Sequence,
+				t.Logf("sequence %d: requests=%d linked activity=%d", r.Sequence,
 					recoveryFixtureInt(t, tx, "SELECT count(*) FROM requests WHERE sequence=?", r.Sequence),
-					recoveryFixtureInt(t, tx, "SELECT count(*) FROM minute_aggregates WHERE key=?", key),
 					recoveryFixtureInt(t, tx, "SELECT count(*) FROM route_activity_usage WHERE sequence=?", r.Sequence))
 				continue
 			}
 			if err != nil {
 				return err
 			}
-			// Each fixture route has exactly one request in its own aggregate group.
-			group.usageCounters.add(r)
-			group.LatencyTotal, group.TTFTTotal = r.LatencyNS, r.TTFTNS
-			if row.raw != string(recoveryFixtureJSON(t, r)) || row.aggregate != string(recoveryFixtureJSON(t, group)) {
-				t.Errorf("payload or aggregate mismatch for sequence %d", r.Sequence)
+			if row.raw != string(recoveryFixtureJSON(t, r)) {
+				t.Errorf("payload mismatch for sequence %d", r.Sequence)
+			}
+			if legacy {
+				key, payload := legacyFixtureMinute(t, r)
+				if recoveryFixtureInt(t, tx, "SELECT count(*) FROM minute_aggregates WHERE key=? AND minute_ns=? AND payload=?", key, r.RequestedAt.Truncate(time.Minute).UnixNano(), payload) != 1 {
+					t.Errorf("legacy aggregate mismatch for sequence %d", r.Sequence)
+				}
 			}
 			if err = tx.QueryRow("SELECT json_group_array(json_array(ordinal,hex(payload)) ORDER BY ordinal) FROM route_activity_events WHERE operation_id=?", row.operation).Scan(&row.events); err != nil {
 				return err
 			}
 			snap.records[r.Sequence] = row
 		}
-		for _, table := range []string{"requests", "minute_aggregates", "route_activity_usage", "route_activity"} {
+		tables := []string{"requests", "route_activity_usage", "route_activity"}
+		if legacy {
+			tables = append(tables, "minute_aggregates")
+		}
+		for _, table := range tables {
 			want := int64(len(snap.records))
 			if table == "route_activity" {
 				want += active

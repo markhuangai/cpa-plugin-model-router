@@ -163,9 +163,7 @@ func TestSQLiteBoundedLinkedPruningAndPartialMinute(t *testing.T) {
 			tx.Rollback()
 			t.Fatal(err)
 		}
-		if _, err = tx.Exec(`INSERT INTO requests VALUES(?,?,?)`, i, stamp.UnixNano(), bytes); err == nil {
-			err = updateMinuteAggregateSQLite(tx, r)
-		}
+		_, err = tx.Exec(`INSERT INTO requests VALUES(?,?,?)`, i, stamp.UnixNano(), bytes)
 		if err == nil {
 			_, err = tx.Exec(`INSERT INTO route_activity_usage VALUES('alive-parent',1,?)`, i)
 		}
@@ -261,19 +259,19 @@ func TestSQLiteBoundedLinkedPruningAndPartialMinute(t *testing.T) {
 	if err = p.run(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if p.counts.Requests != n || p.counts.Links != 2*n || p.counts.Events != n+2 || p.counts.Owners != 0 || p.counts.Operations != 1 || p.counts.Rebuilt != 1 {
+	if p.counts.Requests != n || p.counts.Links != 2*n || p.counts.Events != n+2 || p.counts.Owners != 0 || p.counts.Operations != 1 {
 		t.Fatalf("wrong committed totals %+v", p.counts)
 	}
 	if retentionInt(t, db, `SELECT count(*) FROM route_activity_usage`) != 2 || retentionInt(t, db, `SELECT count(*) FROM route_activity WHERE id='late-heartbeat'`) != 1 || retentionInt(t, db, `SELECT next_sequence FROM store_state`) != n+2 || retentionInt(t, db, `SELECT last_prune_day=? FROM store_state`, now.Format(time.DateOnly)) != 1 || retentionInt(t, db, `SELECT count(*) FROM pragma_foreign_key_check`) != 0 {
 		t.Fatal("lost a retained relation, active route, marker or sequence")
 	}
-	var payload []byte
-	var a minuteAggregate
-	if err = db.QueryRow(`SELECT payload FROM minute_aggregates WHERE minute_ns=?`, cut.Truncate(time.Minute).UnixNano()).Scan(&payload); err != nil {
-		t.Fatal(err)
+	view, err := s.queryUsageAt(usageFilter{}, "minute", nil, nil, now)
+	if err != nil || len(view.Overview.Series) != 1 {
+		t.Fatal("missing retained minute", err)
 	}
-	if err = json.Unmarshal(payload, &a); err != nil || a.Requests != 2 || a.TotalTokens != 10 || a.FailedRequests != 2 || a.InputTokens != 4 || a.OutputTokens != 6 || a.EffectiveCacheReadTokens != 4 || a.LatencyTotal != 54 || a.TTFTTotal != 6 {
-		t.Fatalf("partial aggregate %#v, %v", a, err)
+	a := view.Overview.Series[0]
+	if a.Requests != 2 || a.TotalTokens != 10 || a.FailedRequests != 2 || a.InputTokens != 4 || a.OutputTokens != 6 || a.EffectiveCacheReadTokens != 4 || a.AverageLatencyNS != 27 || a.AverageTTFTNS != 3 {
+		t.Fatalf("partial minute %#v", a)
 	}
 	before := retentionInt(t, db, "PRAGMA freelist_count")
 	// SQLite reuses free pages for real retained history without a repeated
@@ -338,14 +336,14 @@ func TestSQLiteRetentionRunsIdleAtUTCMidnightAndStops(t *testing.T) {
 	}
 }
 
-func TestSQLiteRetentionResetAndWritersDoNotRaceBoundaryRebuild(t *testing.T) {
+func TestSQLiteRetentionAllowsConcurrentResetAndWrites(t *testing.T) {
 	s, now := newRetentionFixture(t)
 	cut := usageRetentionCutoff(now)
 	insertRetentionRecord(t, s, storedUsageRecord{RequestedAt: cut}, cut)
 	arrived := make(chan struct{})
 	resume := make(chan struct{})
 	p := &retentionPass{db: s.db, now: now, cutoff: cut, afterCommit: func(phase string) error {
-		if phase == "cutoff_minute_scan" {
+		if phase == "activity" {
 			close(arrived)
 			<-resume
 		}
@@ -354,8 +352,6 @@ func TestSQLiteRetentionResetAndWritersDoNotRaceBoundaryRebuild(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- p.run(context.Background()) }()
 	<-arrived
-	// The historical snapshot is complete. An ordinary write and ResetUsage
-	// may commit; the completed scan has no old aggregates to install.
 	current := make(chan error, 1)
 	go func() { current <- s.recordUsageAt(storedUsageRecord{RequestedAt: now}, "", 0, nil, now) }()
 	var currentErr error
@@ -380,7 +376,7 @@ func TestSQLiteRetentionResetAndWritersDoNotRaceBoundaryRebuild(t *testing.T) {
 	if err := <-reset; err != nil {
 		t.Fatal(err)
 	}
-	for _, q := range []string{`SELECT count(*) FROM requests`, `SELECT count(*) FROM minute_aggregates`, `SELECT next_sequence FROM store_state`} {
+	for _, q := range []string{`SELECT count(*) FROM requests`, `SELECT next_sequence FROM store_state`} {
 		if retentionInt(t, s.db, q) != 0 {
 			t.Fatalf("reset was partially undone: %s", q)
 		}
@@ -425,22 +421,19 @@ func foreignRetentionAppend(db *sql.DB, records ...storedUsageRecord) error {
 		if _, err := tx.Exec(`INSERT INTO requests(sequence,requested_at_ns,payload) VALUES(?,?,?)`, r.Sequence, r.RequestedAt.UnixNano(), b); err != nil {
 			return err
 		}
-		if err := updateMinuteAggregateSQLite(tx, r); err != nil {
-			return err
-		}
 	}
 	return tx.Commit()
 }
 
 func TestSQLiteRetentionIndependentBoundaryWritesResetAndNewerPrune(t *testing.T) {
-	const n = retentionBatchSize + 1 // force interleaving between two source reads
+	const n = retentionBatchSize + 1
 	for _, tc := range []struct {
-		name                      string
-		requests, dollars, groups int
+		name              string
+		requests, dollars int
 	}{
-		{"foreign-writer", n + 2, n + 5, 2},
-		{"foreign-reset-and-sequence-reuse", 1, 3, 1},
-		{"foreign-newer-prune", 0, 0, 0},
+		{"foreign-writer", n + 2, n + 5},
+		{"foreign-reset-and-sequence-reuse", 1, 3},
+		{"foreign-newer-prune", 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, now := newRetentionFixture(t)
@@ -470,7 +463,6 @@ func TestSQLiteRetentionIndependentBoundaryWritesResetAndNewerPrune(t *testing.T
 				}
 				switch tc.name {
 				case "foreign-writer":
-					// Reuse the key being rebuilt; also insert in a different minute.
 					return foreignRetentionAppend(foreign, row(cut, 2), row(now, 3))
 				case "foreign-reset-and-sequence-reuse":
 					// Ordinary public RESET on a separate pool; replace sequence 1
@@ -489,10 +481,7 @@ func TestSQLiteRetentionIndependentBoundaryWritesResetAndNewerPrune(t *testing.T
 			if sbatches != 1 {
 				t.Fatal("writer interleaving not exercised")
 			}
-			if retentionInt(t, s.db, "SELECT count(*) FROM requests") != tc.requests ||
-				retentionInt(t, s.db, "SELECT count(*) FROM minute_aggregates") != tc.groups ||
-				retentionInt(t, s.db, `SELECT coalesce(sum(json_extract(payload,'$.requests')),0) FROM minute_aggregates`) != tc.requests ||
-				retentionInt(t, s.db, `SELECT coalesce(sum(json_extract(payload,'$.total_tokens')),0) FROM minute_aggregates`) != tc.dollars*1_000_000 {
+			if retentionInt(t, s.db, "SELECT count(*) FROM requests") != tc.requests {
 				t.Fatal("lost a committed writer or resurrected historical data")
 			}
 			view, err := s.queryUsageAt(usageFilter{}, "hour", nil, nil, now)
@@ -552,26 +541,40 @@ func TestSQLiteRetentionForeignStalledOwnerAndPendingLinks(t *testing.T) {
 	}
 }
 
-func TestSQLiteRetentionRebuildsDivergentPartialMinute(t *testing.T) {
+func TestSQLiteExistingMinuteTableExpiresAndResets(t *testing.T) {
 	s, now := newRetentionFixture(t)
-	cut := usageRetentionCutoff(now)
-	insertRetentionRecord(t, s, storedUsageRecord{RequestedAt: cut, TotalTokens: 3}, now)
-	execRetention(t, s.db, `UPDATE store_state SET last_prune_day='2000-01-01'`)
-	execRetention(t, s.db, `UPDATE minute_aggregates SET payload=json_set(payload,'$.total_tokens',999)`)
-	err := pruneUsageRetention(t.Context(), s.db, now, "invalid-partial-minute")
-	if err != nil || retentionInt(t, s.db, `SELECT last_prune_day='2000-01-01' FROM store_state`) != 0 || retentionInt(t, s.db, `SELECT json_extract(payload,'$.total_tokens') FROM minute_aggregates`) != 3 {
-		t.Fatalf("partial minute was not rebuilt: %v", err)
+	path := s.path
+	if retentionInt(t, s.db, "SELECT count(*) FROM sqlite_schema WHERE name='minute_aggregates'") != 0 {
+		t.Fatal("fresh store has a minute table")
+	}
+	execRetention(t, s.db, releasedMinuteDDL)
+	execRetention(t, s.db, "INSERT INTO minute_aggregates VALUES('old',1,'{}'),('recent',?,'{}')", now.UnixNano())
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := openUsageStore(path, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if err := reopened.Record(recoveryFixtureRecord(0, now)); err != nil {
+		t.Fatal(err)
+	}
+	if retentionInt(t, reopened.db, "SELECT count(*) FROM minute_aggregates") != 1 || retentionInt(t, reopened.db, "SELECT count(*) FROM minute_aggregates WHERE key='recent'") != 1 {
+		t.Fatal("legacy minute cleanup or write isolation failed")
+	}
+	if err := reopened.ResetUsage(); err != nil || retentionInt(t, reopened.db, "SELECT count(*) FROM minute_aggregates") != 0 {
+		t.Fatal("legacy minute reset failed", err)
 	}
 }
 
-func TestSQLiteRetentionLateForeignExpiredDetailRetriesWithoutDoubleSubtraction(t *testing.T) {
+func TestSQLiteRetentionLateForeignExpiredDetailRetries(t *testing.T) {
 	for _, tc := range []struct {
 		name, phase string
 		aligned     bool
 	}{
-		{"before-partial-minute", "requests", false},
-		{"after-partial-minute", "cutoff_minute_scan", false},
-		{"exact-midnight-no-partial-minute", "activity", true},
+		{"after-requests", "requests", false},
+		{"exact-midnight", "activity", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, now := newRetentionFixture(t)
@@ -593,9 +596,8 @@ func TestSQLiteRetentionLateForeignExpiredDetailRetriesWithoutDoubleSubtraction(
 				t.Fatal(err)
 			}
 			if p.attempt != 2 || !injected || retentionInt(t, s.db, `SELECT count(*) FROM requests`) != 1 ||
-				retentionInt(t, s.db, `SELECT json_extract(payload,'$.total_tokens') FROM minute_aggregates`) != 3 ||
 				retentionInt(t, s.db, `SELECT last_prune_day=? FROM store_state`, now.Format(time.DateOnly)) != 1 {
-				t.Fatal("expired interleaved detail, double-subtracted aggregate or invalid day")
+				t.Fatal("expired interleaved detail or invalid day")
 			}
 		})
 	}
@@ -614,14 +616,13 @@ func TestSQLitePruneSQLFailureDoesNotAdvanceDayOrReplayCorruption(t *testing.T) 
 	if err == nil || retentionTransient(err) || isSQLiteCorruption(err) {
 		t.Fatalf("incorrectly classified operational failure: %v", err)
 	}
-	if retentionInt(t, s.db, `SELECT last_prune_day='2000-01-01' FROM store_state`) != 1 || retentionInt(t, s.db, `SELECT count(*) FROM requests`) != 1 || retentionInt(t, s.db, `SELECT json_extract(payload,'$.requests') FROM minute_aggregates`) != 1 {
-		t.Fatal("failure partially committed request, aggregate, or marker")
+	if retentionInt(t, s.db, `SELECT last_prune_day='2000-01-01' FROM store_state`) != 1 || retentionInt(t, s.db, `SELECT count(*) FROM requests`) != 1 {
+		t.Fatal("failure partially committed request or marker")
 	}
 	execRetention(t, s.db, `DROP TRIGGER synthetic_busy_message`)
-	execRetention(t, s.db, `UPDATE minute_aggregates SET payload='{}'`)
 	err = pruneUsageRetention(context.Background(), s.db, now, "synthetic")
-	if err != nil || retentionInt(t, s.db, `SELECT count(*) FROM requests`) != 0 || retentionInt(t, s.db, `SELECT count(*) FROM minute_aggregates`) != 0 {
-		t.Fatalf("expired detail or aggregate survived: %v", err)
+	if err != nil || retentionInt(t, s.db, `SELECT count(*) FROM requests`) != 0 {
+		t.Fatalf("expired detail survived: %v", err)
 	}
 }
 

@@ -117,9 +117,6 @@ func recoveryFixtureJSON(t *testing.T, v any) []byte {
 func recoveryFixturePut(t *testing.T, tx *sql.Tx, r storedUsageRecord) {
 	t.Helper()
 	recoveryFixtureExec(t, tx, "INSERT INTO requests(sequence,requested_at_ns,payload) VALUES(?,?,?)", r.Sequence, r.RequestedAt.UnixNano(), recoveryFixtureJSON(t, r))
-	if err := updateMinuteAggregateSQLite(tx, r); err != nil {
-		t.Fatal(err)
-	}
 }
 func recoveryFixtureTx(t *testing.T, db *sql.DB, fn func(*sql.Tx)) {
 	t.Helper()

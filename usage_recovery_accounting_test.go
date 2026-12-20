@@ -46,7 +46,7 @@ func TestSQLiteVerifiedRecoveryNeverInfersAccountingZeros(t *testing.T) {
 			recoveryFixtureExec(t, tx, "UPDATE requests SET payload=? WHERE sequence=?", raw, id)
 		}
 	})
-	u, snapshot := detachedImportFixture(t, f)
+	u, capture := detachedImportFixture(t, f)
 	original := recoveryFixtureFile(t, path)
 	identity := recoveryFixtureStat(t, path)
 	s, err := openUsageStore(path, 365)
@@ -58,7 +58,7 @@ func TestSQLiteVerifiedRecoveryNeverInfersAccountingZeros(t *testing.T) {
 		!bytes.Equal(original, recoveryFixtureFile(t, path)) || len(recoveryFixtureArchives(t, path)) != 0 {
 		t.Fatalf("ordinary verification did not preserve the malformed history: %v", err)
 	}
-	m, err := u.buildImport(t.Context(), snapshot, time.Now().UTC(), u.id, 1)
+	m, err := u.buildImport(t.Context(), capture, time.Now().UTC(), 1, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,9 +70,7 @@ func TestSQLiteVerifiedRecoveryNeverInfersAccountingZeros(t *testing.T) {
 	if recoveryFixtureInt(t, s.db, "SELECT count(*) FROM requests") != 2 ||
 		recoveryFixtureInt(t, s.db, "SELECT count(*) FROM requests WHERE sequence=1 AND payload=?", recoveryFixtureJSON(t, row(1))) != 1 ||
 		recoveryFixtureInt(t, s.db, "SELECT count(*) FROM requests WHERE sequence=7 AND payload=?", opaque) != 1 ||
-		recoveryFixtureInt(t, s.db, "SELECT next_sequence FROM store_state") != 31 ||
-		recoveryFixtureInt(t, s.db, "SELECT json_extract(payload,'$.requests') FROM minute_aggregates") != 2 ||
-		recoveryFixtureInt(t, s.db, "SELECT json_extract(payload,'$.total_tokens') FROM minute_aggregates") != 0 {
+		recoveryFixtureInt(t, s.db, "SELECT next_sequence FROM store_state") != 31 {
 		t.Fatal("valid explicit zero, raw extension or sequence was changed, or invalid rows were counted as success")
 	}
 	if m.Skipped["requests"] != 5 {

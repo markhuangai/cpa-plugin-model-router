@@ -22,7 +22,7 @@ The plugin does not call providers directly. For each selected physical model it
 - Select CPA-managed models, exact provider/model pairs, or matching OpenAI-compatible connections.
 - Follow live requests and inspect saved routing decisions in the CPA management page.
 - Track routed attempts and direct provider requests with separate router-model and provider-model identities.
-- Persist request usage, minute aggregates, USD model prices, and dashboard preferences in a dedicated SQLite database with WAL enabled.
+- Persist request usage, USD model prices, and dashboard preferences in a dedicated SQLite database with WAL enabled.
 - Review tokens, estimated cost, latency, TTFT, throughput, failures, and pricing coverage without replacing visible data during refreshes.
 
 ## Compatibility
@@ -86,7 +86,7 @@ Version 0.4.2 keeps configuration actions out of the way until the draft differs
 
 The router keeps a rolling 30 days of usage in UTC. Prices, preferences and route configuration are independent of that window. Accepted usage and edits commit synchronously. Mount the entire database directory persistently.
 
-A live update from v0.7.1 keeps routing available while tracking and editing pause. Starting with a closed v0.4.0–v0.7.1 database uses the same importer. The router copies readable history into a separate dated SQLite database and leaves the original in place. It skips malformed history records, rebuilds minute totals and reports omissions in Usage. Invalid settings, incomplete reads or failed verification block activation. Requests during the pause are not replayed.
+A live update from v0.7.1 keeps routing available while tracking and editing pause. Starting with a closed v0.4.0–v0.7.1 database uses the same importer. The router copies readable history into a separate dated SQLite database and leaves the original in place. It skips malformed history records and reports omissions in Usage. Invalid settings, incomplete reads or failed verification block activation. Requests during the pause are not replayed.
 
 Keep the configured path, original files, dated database and `.router-upgrade-v1*` files together. See [verified open and recovery](docs/usage-tracking.md#verified-open-and-recovery) for checks, limits and retry instructions.
 
@@ -141,7 +141,7 @@ Usage tracking stores one row for each delivered CPA record, including failed at
 
 The dashboard provides preset or custom time ranges, minute/hour/day trends, router/provider/source/tier/result filters, USD cost estimates, configurable columns, server-side sorting and pagination, and model pricing with optional models.dev synchronization. Both usage tables start at 50 rows, and Router model joins Provider, Source, Service tier, and Result in the hidden Usage breakdown defaults; existing saved column and page-size preferences remain authoritative. Token trends use packet columns, cost and efficiency use halo lines, and provider share uses a gapped donut. Every chart has stronger pointer and keyboard hover/focus states while preserving the existing tooltips and filter actions. Manual prices take precedence over synchronized catalog prices, and the pricing dialog closes after a successful save. Pricing units are USD per one million tokens; context tiers, service tiers, and cache accounting modes are supported.
 
-Refreshes keep the previous dashboard visible while three fenced requests load in parallel. Starting a newer refresh aborts the older one, and only the newest generation may update the page. Automatic refresh runs every 15 seconds only while Usage tracking is selected and the document is visible. Reset deletes usage history, aggregates, and routing activity. Prices and dashboard preferences are preserved.
+Refreshes keep the previous dashboard visible while three fenced requests load in parallel. Starting a newer refresh aborts the older one, and only the newest generation may update the page. Automatic refresh runs every 15 seconds only while Usage tracking is selected and the document is visible. Reset deletes usage history and routing activity. Prices and dashboard preferences are preserved.
 
 The plugin persists CPA's normalized `usage_plugin` record as its sole usage source. CPA supplies token counters, cache-read and cache-creation counters, timing, provider metadata, and failure state; the plugin only correlates the record to a routed or direct marker, persists it, and applies its local pricing and aggregation. A dispatch can appear in Routing activity even when CPA sends no usage callback.
 

@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -425,6 +426,21 @@ func assertHotSwapSettingsDecode(t *testing.T, raw hotSwapSettings, price modelP
 	}
 }
 
+// The released writer stored one aggregate per model group in each fixture minute.
+func legacyFixtureMinute(t *testing.T, r storedUsageRecord) ([]byte, []byte) {
+	t.Helper()
+	m := minuteAggregate{Minute: r.RequestedAt.UTC().Truncate(time.Minute), Attribution: r.Attribution, RouterModel: r.RouterModel,
+		ProviderModel: r.ProviderModel, ProviderModelState: r.ProviderModelState, Provider: r.Provider,
+		Source: r.Source, ServiceTier: r.ServiceTier, Result: r.result(), LatencyTotal: r.LatencyNS, TTFTTotal: r.TTFTNS}
+	m.usageCounters.add(r)
+	fields := []string{m.Attribution, m.RouterModel, m.ProviderModel, m.Provider, m.Source, m.ServiceTier, m.Result}
+	if m.ProviderModelState != "" {
+		fields = append(fields, m.ProviderModelState)
+	}
+	key := binary.BigEndian.AppendUint64(nil, uint64(m.Minute.UnixNano()))
+	return append(key, recoveryFixtureJSON(t, fields)...), recoveryFixtureJSON(t, m)
+}
+
 func assertStockHotSwapSeed(t *testing.T, path string, record storedUsageRecord, wantAggregate int64) {
 	t.Helper()
 	db, err := sql.Open("sqlite3", sqliteReadOnlyDSN(path))
@@ -432,10 +448,7 @@ func assertStockHotSwapSeed(t *testing.T, path string, record storedUsageRecord,
 		t.Fatal(err)
 	}
 	defer recoveryFixtureClose(t, db)
-	key, _, err := minuteAggregateFor(record)
-	if err != nil {
-		t.Fatal(err)
-	}
+	key, _ := legacyFixtureMinute(t, record)
 	if recoveryFixtureInt(t, db, "SELECT count(*) FROM requests WHERE sequence=?", record.Sequence) != 1 ||
 		recoveryFixtureInt(t, db, "SELECT count(*) FROM minute_aggregates WHERE key=?", key) != wantAggregate {
 		t.Fatalf("stock native fixture did not prove raw history and aggregate presence=%d before update", wantAggregate)
@@ -458,6 +471,8 @@ func seedStockHotSwapUsage(t *testing.T, path string, stamp time.Time, model str
 		expired = recoveryFixtureRecord(int(next), stamp)
 		expired.RouterModel = model
 		recoveryFixturePut(t, tx, expired)
+		key, payload := legacyFixtureMinute(t, expired)
+		recoveryFixtureExec(t, tx, "INSERT INTO minute_aggregates VALUES(?,?,?)", key, stamp.Truncate(time.Minute).UnixNano(), payload)
 		recoveryFixtureOperation(t, tx, expired)
 		recoveryFixtureExec(t, tx, "UPDATE store_state SET next_sequence=?", next)
 	})

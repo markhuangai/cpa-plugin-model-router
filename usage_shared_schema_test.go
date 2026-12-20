@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS requests (
 			payload BLOB NOT NULL
 		);
 CREATE INDEX IF NOT EXISTS requests_requested_at_sequence ON requests(requested_at_ns, sequence);
-CREATE TABLE IF NOT EXISTS minute_aggregates (
+` + releasedMinuteDDL
+const releasedMinuteDDL = `CREATE TABLE IF NOT EXISTS minute_aggregates (
 			key BLOB PRIMARY KEY,
 			minute_ns INTEGER NOT NULL,
 			payload BLOB NOT NULL
@@ -57,10 +58,10 @@ CREATE TABLE IF NOT EXISTS route_activity_usage (
 	)`
 
 type releasedUsageFixture struct {
-	path                   string
-	db                     *sql.DB
-	stamp                  time.Time
-	key, record, aggregate []byte
+	path        string
+	db          *sql.DB
+	stamp       time.Time
+	key, record []byte
 }
 
 const releasedUsageFixturePrices = `{"schema_version":1,"revision":17,"prices":{"fixture/model":{"input":1.25,"output":0,"cache_read":0,"cache_creation":0}},"sync_settings":{"provider_priority":null,"ignored_suffixes":null,"mappings":null}}`
@@ -110,7 +111,7 @@ func seedReleasedUsageFixtureAt(t *testing.T, layout string, stamp time.Time) re
 			recoveryFixtureOperation(t, tx, recoveryFixtureRecord(7, stamp))
 		}
 	})
-	return releasedUsageFixture{path: path, db: db, stamp: stamp, key: key, record: record, aggregate: aggregate}
+	return releasedUsageFixture{path: path, db: db, stamp: stamp, key: key, record: record}
 }
 
 func TestMigrationColdReleasedLayouts(t *testing.T) {
@@ -128,20 +129,17 @@ func TestMigrationColdReleasedLayouts(t *testing.T) {
 			}
 			store := plugin.store
 			var err error
-			var rawRequest, rawMinute, prices, prefs []byte
+			var rawRequest, prices, prefs []byte
 			if err = store.db.QueryRow("SELECT payload FROM requests WHERE sequence=7").Scan(&rawRequest); err != nil {
-				t.Fatal(err)
-			}
-			if err = store.db.QueryRow("SELECT payload FROM minute_aggregates WHERE key=?", fixture.key).Scan(&rawMinute); err != nil {
 				t.Fatal(err)
 			}
 			if err = store.db.QueryRow("SELECT prices_json,preferences_json FROM store_state WHERE id=1").Scan(&prices, &prefs); err != nil {
 				t.Fatal(err)
 			}
-			if !bytes.Equal(rawRequest, fixture.record) || !bytes.Equal(rawMinute, fixture.aggregate) ||
+			if !bytes.Equal(rawRequest, fixture.record) || recoveryFixtureInt(t, store.db, "SELECT count(*) FROM sqlite_schema WHERE name='minute_aggregates'") != 0 ||
 				string(prices) != releasedUsageFixturePrices || string(prefs) != releasedUsageFixturePrefs ||
 				recoveryFixtureInt(t, store.db, "SELECT next_sequence FROM store_state WHERE id=1") != 27 {
-				t.Fatal("historic request, minute, price, preferences or sequence changed")
+				t.Fatal("historic request, schema, price, preferences or sequence changed")
 			}
 			page, err := store.Requests(usageFilter{From: fixture.stamp.Add(-time.Minute), To: fixture.stamp.Add(time.Minute)}, "time", "asc", 0, 10)
 			if err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].Sequence != 7 {

@@ -108,8 +108,12 @@ func readUsageSchema(tx *sql.Tx) (recoverySchema, error) {
 	if err = rows.Err(); err != nil {
 		return nil, err
 	}
-	if !s["store_state"] || !s["requests"] || !s["minute_aggregates"] || !s["index:requests_requested_at_sequence"] || !s["index:minute_aggregates_minute"] {
+	if !s["store_state"] || !s["requests"] || !s["index:requests_requested_at_sequence"] {
 		return nil, invalidRecoveryState("incomplete usage schema")
+	}
+	// Released SQLite stores require both objects. Current stores may predate their retirement.
+	if s["minute_aggregates"] != s["index:minute_aggregates_minute"] || !s["policy"] && !s["minute_aggregates"] {
+		return nil, invalidRecoveryState("incomplete legacy minute schema")
 	}
 	activity := 0
 	for _, name := range []string{"route_activity_owners", "route_activity", "route_activity_events", "route_activity_usage"} {

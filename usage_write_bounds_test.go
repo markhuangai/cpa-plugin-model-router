@@ -18,8 +18,6 @@ func snapshotUsageCallbackStorage(t *testing.T, db *sql.DB) (durable, pruneDay s
 		storage_schema_version, retention_policy_version, next_sequence, hex(prices_json), hex(preferences_json),
 		(SELECT count(*) FROM requests), (SELECT requested_at_ns FROM requests WHERE sequence=1),
 		(SELECT hex(payload) FROM requests WHERE sequence=1),
-		(SELECT count(*) FROM minute_aggregates), (SELECT minute_ns FROM minute_aggregates LIMIT 1),
-		(SELECT hex(key) FROM minute_aggregates LIMIT 1), (SELECT hex(payload) FROM minute_aggregates LIMIT 1),
 		(SELECT count(*) FROM route_activity_usage)), coalesce(last_prune_day,'')
 		FROM store_state WHERE id=1`).Scan(&durable, &pruneDay)
 	if err != nil {
@@ -62,7 +60,7 @@ func TestSQLiteUsageCallbackRefusesUnrepresentableTimestampWithoutChangingStore(
 		plugin.HandleUsage(t.Context(), record)
 		got, day := snapshotUsageCallbackStorage(t, store.db)
 		if got != original || day != originalDay || status != store.LastError() {
-			t.Fatal("invalid callback changed request, aggregate, sequence, settings or storage health")
+			t.Fatal("invalid callback changed request, sequence, settings or storage health")
 		}
 	}
 

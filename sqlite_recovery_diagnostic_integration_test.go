@@ -442,14 +442,8 @@ func nativeStoragePrune(t *testing.T, f nativeStorageFixture, library string) {
 		t.Fatal(err)
 	}
 	defer recoveryFixtureClose(t, active)
-	if recoveryFixtureInt(t, active, "SELECT count(*) FROM requests") != 1 || recoveryFixtureInt(t, active, "SELECT count(*) FROM requests WHERE sequence=8 AND requested_at_ns=? AND payload=?", keep.RequestedAt.UnixNano(), recoveryFixtureJSON(t, keep)) != 1 || recoveryFixtureInt(t, active, "SELECT count(*) FROM minute_aggregates") != 1 {
-		t.Fatal("incorrect surviving detail or minute count")
-	}
-	var raw []byte
-	var group minuteAggregate
-	minute := keep.RequestedAt.Truncate(time.Minute)
-	if err = active.QueryRow("SELECT payload FROM minute_aggregates WHERE minute_ns=?", minute.UnixNano()).Scan(&raw); err != nil || json.Unmarshal(raw, &group) != nil || !group.Minute.Equal(minute) || group.Requests != 1 || group.InputTokens != keep.InputTokens || group.OutputTokens != keep.OutputTokens || group.TotalTokens != keep.TotalTokens || group.LatencyTotal != keep.LatencyNS || group.TTFTTotal != keep.TTFTNS || group.Attribution != keep.Attribution || group.Provider != keep.Provider || group.ProviderModel != keep.ProviderModel || group.RouterModel != keep.RouterModel || group.Result != "success" {
-		t.Fatal("wrong surviving minute", err)
+	if recoveryFixtureInt(t, active, "SELECT count(*) FROM requests") != 1 || recoveryFixtureInt(t, active, "SELECT count(*) FROM requests WHERE sequence=8 AND requested_at_ns=? AND payload=?", keep.RequestedAt.UnixNano(), recoveryFixtureJSON(t, keep)) != 1 {
+		t.Fatal("incorrect surviving request")
 	}
 	recoveryFixtureIntegrity(t, active)
 	var durableDay string

@@ -267,7 +267,7 @@ func writeLegacyUsageDatabase(t *testing.T, path string) ([]byte, []storedUsageR
 				return err
 			}
 			minute := record.RequestedAt.Truncate(time.Minute)
-			minuteKey := append(timestampPrefix(minute), dimensions...)
+			minuteKey := append(binary.BigEndian.AppendUint64(nil, uint64(minute.UnixNano())), dimensions...)
 			aggregate := minuteAggregate{Minute: minute, Attribution: record.Attribution, RouterModel: record.RouterModel, ProviderModel: record.ProviderModel, Provider: record.Provider, Result: record.result()}
 			aggregate.usageCounters.add(record)
 			aggregateJSON, err := json.Marshal(aggregate)

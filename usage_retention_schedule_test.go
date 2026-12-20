@@ -29,7 +29,7 @@ func TestSQLiteInterruptedRetentionCatchesUpOnOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer next.Close()
-	if !os.SameFile(h.file, next.current.Load().file) || retentionInt(t, next.db, "SELECT count(*) FROM requests") != 0 || retentionInt(t, next.db, "SELECT count(*) FROM minute_aggregates") != 0 {
+	if !os.SameFile(h.file, next.current.Load().file) || retentionInt(t, next.db, "SELECT count(*) FROM requests") != 0 {
 		t.Fatal("incomplete startup cleanup")
 	}
 	if retentionInt(t, next.db, "SELECT count(*) FROM sqlite_schema WHERE name=?", retentionScheduleTable) != 0 {
