@@ -14,16 +14,8 @@ import (
 
 func TestActivityLeasesResetAndReconfigure(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "history.db")
-	store, err := openUsageStore(path, 30)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
-	other, err := openUsageStore(path, 30)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer other.Close()
+	store := openTestUsageStore(t, path)
+	other := openTestUsageStore(t, path)
 	now := time.Now().UTC()
 	first, err := store.beginActivity("first", "parent", true, now)
 	if err != nil {
@@ -49,10 +41,10 @@ func TestActivityLeasesResetAndReconfigure(t *testing.T) {
 		t.Fatalf("live page = %#v, %v", live, err)
 	}
 	history, err := other.listActivity(false, 0, 5, now.Add(activityLease+time.Second))
-	if err != nil || history.Total != 2 || history.Items[0].Outcome != "unknown" {
-		t.Fatalf("expired page = %#v, %v", history, err)
+	if err != nil || history.Total != 0 {
+		t.Fatalf("a delayed heartbeat hid an admitted operation: %#v, %v", history, err)
 	}
-	if err := store.Reconfigure(filepath.Join(t.TempDir(), "replacement.db"), 30); err != nil {
+	if err := store.Reconfigure(filepath.Join(t.TempDir(), "replacement.db")); err != nil {
 		t.Fatal(err)
 	}
 	if err := first.append(activityEvent{Event: "dispatch", Attempt: 1}); err != nil {
@@ -95,40 +87,40 @@ func TestActivityLeasesResetAndReconfigure(t *testing.T) {
 }
 
 func TestActivityUsageLinkAndSQLUpgrade(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "v1.db")
+	path := filepath.Join(privateOfflineTestDirectory(t), "v1.db")
 	db, err := sql.Open("sqlite3", sqliteDSN(path, "WAL"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = db.Exec(`CREATE TABLE store_state (
-		id INTEGER PRIMARY KEY, storage_schema_version INTEGER NOT NULL, next_sequence INTEGER NOT NULL,
-		last_prune_day TEXT, prices_json BLOB, preferences_json BLOB
-	); INSERT INTO store_state VALUES (1,1,1,NULL,'{"revision":1,"prices":{"physical":{"input":1}}}',NULL);
-	CREATE TABLE requests (sequence INTEGER PRIMARY KEY, requested_at_ns INTEGER NOT NULL, payload BLOB NOT NULL);
-	INSERT INTO requests VALUES (1, ?, '{"sequence":1,"provider_model":"legacy","total_tokens":4}');`, time.Now().UnixNano())
-	if err != nil {
-		t.Fatal(err)
+	book := modelPriceBook{SchemaVersion: usageSchemaVersion, Revision: 1,
+		Prices: map[string]modelPrice{"physical": {tokenRates: tokenRates{Input: 1}}}}
+	recoveryFixtureExec(t, db, releasedPreActivityFixtureDDL)
+	recoveryFixtureExec(t, db, "INSERT INTO store_state VALUES (1,1,1,NULL,?,NULL)", recoveryFixtureJSON(t, book))
+	recoveryFixtureTx(t, db, func(tx *sql.Tx) {
+		recoveryFixturePut(t, tx, storedUsageRecord{Sequence: 1, RequestedAt: time.Now().UTC(), Attribution: attributionDirect, ProviderModel: "legacy", InputTokens: 4, TotalTokens: 4})
+	})
+	recoveryFixtureClose(t, db)
+	resetModelRouterABIState(t)
+	plugin := selectUpgradeFixture(t, path)
+	if plugin.store == nil {
+		t.Fatal("cold upgrade failed")
 	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
-	store, err := openUsageStore(path, 30)
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := plugin.store
+	path = store.path
 	now := time.Now().UTC()
 	activity, err := store.beginActivity("linked", "parent", false, now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	record := storedUsageRecord{RequestedAt: now, Provider: "codex", ExecutorType: "CodexExecutor",
-		PhysicalModel: "physical", ProviderModel: "physical", InputTokens: 8, TotalTokens: 8}
+	record := storedUsageRecord{RequestedAt: now, Attribution: attributionRouted, RouterModel: "parent",
+		Provider: "codex", ExecutorType: "CodexExecutor", PhysicalModel: "physical", ProviderModel: "physical", InputTokens: 8, TotalTokens: 8}
 	if err := store.recordUsage(record, "linked", 1, activity); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.recordUsage(record, "linked", 1, activity); err != nil {
 		t.Fatal(err)
 	}
+	record.Attribution, record.RouterModel = attributionDirect, ""
 	if err := store.Record(record); err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +131,7 @@ func TestActivityUsageLinkAndSQLUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	store, err = openUsageStore(path, 30)
+	store, err = openUsageStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,6 +144,15 @@ func TestActivityUsageLinkAndSQLUpgrade(t *testing.T) {
 	page, err := store.Requests(usageFilter{From: now.Add(-time.Minute), To: now.Add(time.Minute)}, "time", "asc", 0, 10)
 	if err != nil || page.Total != 4 || page.Items[0].TotalTokens != 4 {
 		t.Fatalf("legacy or official rows changed: %#v, %v", page, err)
+	}
+	recoveryFixtureExec(t, store.db, "UPDATE requests SET payload='bad' WHERE sequence=2")
+	detail, err = store.activityDetail("linked", now)
+	if err != nil || detail.StorageError == "" || len(detail.Usage) != 1 || detail.Usage[0].TotalTokens != 8 {
+		t.Fatal("malformed link hid valid usage or went unreported", err)
+	}
+	page, err = store.Requests(usageFilter{Attribution: attributionRouted}, "time", "asc", 0, 10)
+	if err != nil || page.Total != 1 || page.StorageError == "" || page.Items[0].Sequence != 3 {
+		t.Fatal("routed filter counted malformed usage", err)
 	}
 }
 

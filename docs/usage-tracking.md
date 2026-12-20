@@ -36,14 +36,12 @@ plugins:
     model-router:
       enabled: true
       data_path: "/CLIProxyAPI/plugins/model-router.db"
-      retention_days: 365
       routes: []
 ```
 
 | Field | Default | Validation |
 | --- | --- | --- |
 | `data_path` | CPA root plus `plugins/model-router.db` | Converted to a clean absolute path; the parent directory is created with mode `0700` |
-| `retention_days` | `365` | Integer from 1 through 3650 |
 
 `data_path` is a filesystem path, not a `file://` URI. Windows examples are `plugins/model-router.db`, `D:/CLIProxyAPI/plugins/model-router.db`, and `'D:\CLIProxyAPI\plugins\model-router.db'` in YAML. Relative paths resolve from the CPA process working directory. Configure drive-letter paths without an extra leading slash; SQLite URI encoding is handled internally.
 
@@ -54,11 +52,11 @@ If `data_path` is absent, resolution checks:
 3. the current working directory for a `plugins` directory;
 4. `<absolute working directory>/plugins/model-router.db` when no CPA layout is found.
 
-The resolver does not inspect, copy, or migrate the former default at `<CPA root>/data/model-router-usage.db`. An upgrade with no explicit `data_path` starts a new database. Configure the former path explicitly when its history must remain active.
+The resolver does not inspect, copy, or migrate the former default at `<CPA root>/data/model-router-usage.db`. A fresh install uses the resolved default. Configure the former path explicitly when its history must remain active.
 
-The plugins directory must be writable and persistently mounted. Use an explicit absolute path elsewhere when production mounts plugin binaries read-only. Process restart persistence requires the next process to open the same file. Container replacement persistence requires that file's parent directory to be mounted outside the disposable container layer.
+The plugins directory must be writable and persistently mounted. Use an explicit absolute path elsewhere when production mounts plugin binaries read-only. Keep the entire parent directory mounted outside the disposable container layer across restarts and replacements.
 
-The database is dedicated to Model Router and uses SQLite WAL with file mode `0600`. A successful record, price edit, or preference edit commits before its API call returns. There is no in-memory write batch to flush during shutdown. WAL permits an old and a new plugin generation to overlap during a hot update without holding a process-lifetime bbolt lock.
+The database is dedicated to Model Router and uses SQLite WAL with file mode `0600`. A successful record, price edit, or preference edit commits before its API call returns. There is no in-memory write batch to flush during shutdown.
 
 The SQLite schema contains:
 
@@ -67,22 +65,47 @@ model-router.db
 ├── store_state
 │   ├── storage_schema_version
 │   ├── next_sequence
+│   ├── retention_policy_version (absent from older stores)
 │   ├── last_prune_day
 │   ├── prices_json
 │   └── preferences_json
 ├── requests
-└── minute_aggregates
+├── route_activity_owners
+├── route_activity
+├── route_activity_events
+└── route_activity_usage
 ```
 
-`requests` stores request/attempt details. `minute_aggregates` stores UTC minute aggregates keyed by attribution, router model, provider model, provider, source, service tier, and result. Overview queries currently read request records so filtering and price changes are reflected consistently; the aggregate table is retained for durable minute-level accounting and future query optimization.
+The dashboard calculates totals and trends from `requests` using the current filters and prices. Older stores and bbolt conversions may contain `minute_aggregates`. The router cleans up those rows on expiry and reset. New requests and SQLite imports write only request details for usage accounting.
 
-Retention pruning runs when the database opens or is reconfigured and then at most once per UTC day during writes. SQLite may retain reusable pages after deletes and WAL checkpoints, so disk planning must account for peak retained request volume, including failed routed attempts.
+Usage and completed routes are retained for 30 × 24 hours in UTC. A request exactly at the cutoff stays. The router accepts the old YAML key `retention_days` for compatibility and preserves it on save, but ignores its value. Reads exclude expired history immediately.
+
+One runtime holds the database lock until its last SQLite connection closes. Local users of the same database share a pool and one timer. On open and at UTC midnight, the router deletes expired requests, links and activity in batches. Active routes are protected. A failed pass leaves reusable SQLite pages and the next open retries cleanup. Keep the lock beside the database and mount the entire directory.
+
+### Verified open and recovery
+
+Startup checks the storage version, required columns, request sequence key, saved prices and preferences. Extra tables and indexes are allowed. The router also runs SQLite `quick_check` on the active database. Custom constraints and triggers can still change write behavior. Keep a consistent backup before upgrading.
+
+#### Upgrading a legacy SQLite database
+
+1. Keep the same `data_path`. Use CPA’s plugin update flow for a running v0.7.1 installation or start CPA with the new plugin for a closed v0.4.0–v0.7.1 database. Allow space for both databases and their SQLite sidecars.
+2. Routing continues. A dashboard alert explains the temporary pause in tracking and edits. Locked operations return HTTP 423. Avoid direct CPA configuration writes during preparation because CPA can persist them independently. Requests during the pause are not buffered. Late writes to the old library may remain only in the original.
+3. The router reads the original through the verified live SQLite owner or locks the closed file for a read transaction. It verifies the price book, sync settings, preferences and request sequence, then publishes `<data_path>.router-upgrade-v1/usage.db` with `selection.json`. New requests use sequence numbers above the original range. Confirm a new request appears in Usage.
+4. Tracking and edits are available while the router imports individual requests in batches. Only **Reset usage** stays locked. The import preserves original request IDs and includes the exact 30-day cutoff. Old activity, events, links, owners and minute totals stay in the original. The dashboard reports progress and skipped malformed requests.
+
+**If migration stops**, check `model_router.storage.migration` logs for the operation ID. Invalid settings, an unsafe sequence or unverified ownership block activation. Physical corruption in the active database stops tracking and edits. Routing remains available. Preserve all files and inspect a consistent backup before attempting repairs.
+
+An interrupted setup can leave unpublished `<data_path>.router-upgrade-v1.pending-<id>` directories. Stop CPA and back up the full set before moving confirmed staging directories off the volume. Leave the active `<data_path>.router-upgrade-v1` directory intact.
+
+**If history is pending**, correct transient issues such as low disk space and reload the plugin through CPA’s plugin update flow or restart CPA. Editing configuration alone does not retry the import. Keep `data_path` unchanged until history finishes. The router reopens the active database immediately and rescans the original up to the saved sequence limit. It skips existing IDs and leaves live requests and settings alone. A missing source or one below the saved limit keeps reset locked. If a legacy page is unreadable, the router saves the readable rows returned before the error and displays a partial-history warning. Reset becomes available once the complete or partial outcome is saved. Neither outcome replays after reset.
+
+**When restoring a backup**, close the plugin and restore the original, the entire `<data_path>.router-upgrade-v1*` set and SQLite sidecars from one backup. Preserve private permissions. The router derives the active path from `data_path` and accepts new file IDs after a restore. It cannot tell whether otherwise compatible files came from different backups. Dated databases from unpublished builds are unsupported. If the active database is missing or selection records conflict, preserve the files and check the dashboard warning. Never delete markers to force a retry or revert to the original, which can lack later usage and edits.
 
 ### v0.3 to v0.4 migration
 
 When the configured path is a v0.3 bbolt file, v0.4 creates `<data_path>.migration-v1.json`, copies the source into `<data_path>.sqlite-v1.migrating`, validates row counts, sequence state, metadata, and SHA-256 content digests, then renames the source to `<data_path>.bbolt-v1.bak` before installing the SQLite file. The marker is removed only after the installed database passes `PRAGMA quick_check` and the same parity checks. If CPA or the plugin is interrupted, reopening the same path resumes the recorded phase. A changed source, invalid marker, mismatched digest, or ambiguous artifact set stops with an error and leaves the source/backup available for diagnosis.
 
-The v0.3 to v0.4 update requires one controlled plugin unload/delete/reinstall while CPA remains running so the old bbolt handle is closed. Do not delete the configured data path. After that transition, v0.4.x updates can overlap generations through SQLite WAL. To roll back a failed migration while the plugin is unloaded:
+The v0.3 to v0.4 update requires one controlled plugin unload/delete/reinstall while CPA remains running so the old bbolt handle is closed. Do not delete the configured data path. To roll back a failed migration while the plugin is unloaded:
 
 ```bash
 cp -- "<data_path>.bbolt-v1.bak" "<data_path>"
@@ -91,11 +114,11 @@ rm -f -- "<data_path>.migration-v1.json" "<data_path>.sqlite-v1.migrating"
 
 The backup is the original bbolt file and must not be overwritten with an unverified copy.
 
-**Reset usage** clears request records, minute aggregates, routing activity, and activity-to-usage links. The price book and dashboard preferences stay in `store_state`.
+**Reset usage** clears request records, legacy minute totals, routing activity, and activity-to-usage links. The price book and dashboard preferences stay in `store_state`.
 
 ### Routing activity
 
-The plugin stores route operations, decision events, and links to CPA usage in additive tables in the existing SQLite database. Existing history, prices, and preferences can be read after upgrading. The same retention setting applies to usage and routing. Route events and uniquely linked usage stay in the database where the route started, even when `data_path` changes before the callback arrives. A late callback cannot recreate a route or its usage after reset. A request is live while it is unfinished and its writer renewed its lease within 20 seconds. After the lease expires, unfinished requests show **Completion unknown**.
+The plugin stores route operations, decision events, and links to CPA usage in additive tables in the existing SQLite database. After a legacy SQLite upgrade, the activity list starts with new operations. The same fixed 30-day retention applies to usage and routing. Route events and uniquely linked usage stay in the database where the route started, even when `data_path` changes before the callback arrives. A late callback cannot recreate a route or its usage after reset. A locally admitted unfinished request stays **Live** even if its heartbeat is delayed. For other unfinished requests, a visible owner heartbeat within 20 seconds is evidence of liveness. When that heartbeat is stale or absent and the router no longer has local admission evidence, it can show **Completion unknown** in retained history; expiration does not itself authorize deleting a possibly active foreign route.
 
 The authenticated management prefix is `/v0/management/plugins/model-router`. `GET /catalog` returns registered provider/model pairs. `GET /activity?view=live|history&offset=0&limit=25` lists request summaries. `GET /activity/detail?id=<operation-id>` includes the recorded decisions and uniquely linked CPA usage. A dispatch can produce zero or several usage records. Ambiguous links are left empty.
 
@@ -234,7 +257,7 @@ The token chart shows cache reads and writes separately. It subtracts each visib
 
 All four charts expose a viewport-clamped tooltip on pointer hover or keyboard focus. Arrow keys and Home/End move between buckets or provider segments; Escape dismisses the active readout. Token tooltips show visible token series, the visible total, request count, and estimated cost. Cost and efficiency tooltips show the values represented by their lines. Provider-share tooltips show requests, share, tokens, and cost. Clicking an exact provider segment or legend entry, or pressing Enter/Space on a focused segment, toggles the existing provider-model filter. The aggregate Other segment is inspectable but not filterable.
 
-The browser loads overview, groups, and request details through one dashboard query. All three use one SQLite read snapshot and one price-book revision. The query streams matching records into summaries and groups instead of retaining the full history in memory. Unfiltered, time-sorted request pages use the existing timestamp/sequence index; other request sorts retain only the pagination prefix needed to select the requested page. Dimensional filters still scan their selected time window. These paths apply to every range and granularity.
+The browser loads overview, groups, and request details through one dashboard query. All three use one SQLite read snapshot and one price-book revision. The query streams matching records into summaries and groups instead of retaining the full history in memory. The router skips malformed requests and shows a warning. It validates the selected time window before counting, filtering and paging so skipped records cannot distort totals or leave gaps. Even a time-sorted page scans that window. Narrow the range to reduce read time.
 
 Range and filter changes are debounced for 250 ms. Changing granularity refreshes only overview; sorting, grouping, and pagination refresh only the affected table. Partial refreshes reuse the displayed time interval. When another change overlaps unfinished work, the latest state receives a complete refresh. Existing metrics, charts, and rows stay mounted during a refresh. Each refresh owns an `AbortController` and generation number; only the newest active generation can render. Browser cancellation does not cancel native query execution. Table scroll positions are restored after row replacement.
 
@@ -258,6 +281,7 @@ All endpoints require CPA Management API authentication.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
+| `GET` | `/v0/management/plugins/model-router/usage/status` | Storage alert, edit lock and pending history status |
 | `GET` | `/v0/management/plugins/model-router/usage/dashboard` | Overview and both tables from one read snapshot |
 | `GET` | `/v0/management/plugins/model-router/usage/overview` | Summary, series, filter values, and storage status |
 | `GET` | `/v0/management/plugins/model-router/usage/groups` | Sorted and paginated grouped usage |
@@ -303,11 +327,9 @@ Before publishing changes to this feature, run:
 ```bash
 make check
 make build
-CPA_SOURCE=../CLIProxyAPI \
-  go test -tags=integration ./... -count=1
 ```
 
-Public CI runs this suite against the exact CPA v8.1.12 commit so the minimum supported delivery contract remains covered.
+Prepare the [pinned integration fixtures](../README.md#integration-fixtures) and run the full integration command there. Public CI uses the same CPA v8.1.12 commit.
 
 For repeatable query performance comparisons, point the optional benchmark at a representative SQLite database:
 
@@ -317,7 +339,7 @@ CPA_USAGE_BENCH_DB=/path/to/usage-copy.db \
   -benchmem -benchtime=1x -count=5 -timeout=45m
 ```
 
-The benchmark opens the supplied database in read-only mode without initialization, migration, pruning, or reset. It fixes ranges relative to the newest stored request and compares the original bulk-query algorithm with the streaming implementation. Its cases cover short, weekly, monthly, custom, and full-retained ranges; all granularities and filters; combined and empty searches; every group dimension and request sort; and pagination. Output includes response serialization, elapsed time, and allocations. Record five-run medians, browser rendering time, and end-to-end time separately; local database results do not establish production performance under unknown container limits.
+Use a closed, expendable copy, not an active database or the only backup. The benchmark opens it in SQLite read-only mode without initialization, migration, pruning, or reset. Both algorithms use one fixed UTC reference immediately after the newest stored request and the same 30-day intersection for all ranges. It compares every ordered request cohort outside the timed work and refuses to benchmark mismatches. It compares the original bulk-query algorithm with the streaming implementation. Its cases cover short, weekly, monthly, custom, and full-retained ranges; all granularities and filters; combined and empty searches; every group dimension and request sort; and pagination. Output includes response serialization, elapsed time, and allocations. Record five-run medians, browser rendering time, and end-to-end time separately; local database results do not establish production performance under unknown container limits.
 
 Then install the built library in a disposable CPA instance and verify:
 

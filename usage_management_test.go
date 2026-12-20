@@ -13,11 +13,7 @@ import (
 )
 
 func TestUsageManagementOverviewRequestsPricesPreferencesAndReset(t *testing.T) {
-	store, err := openUsageStore(filepath.Join(t.TempDir(), "usage.db"), 365)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := openTestUsageStore(t, filepath.Join(t.TempDir(), "usage.db"))
 	now := time.Now().UTC().Add(-time.Minute)
 	if err := store.Record(storedUsageRecord{
 		RequestedAt: now, Attribution: attributionRouted, RouterModel: "auto", ProviderModel: "gpt-5.4", Provider: "openai",
@@ -148,11 +144,7 @@ func TestUsageManagementDashboardRejectsInvalidOptions(t *testing.T) {
 }
 
 func TestUsageManagementNamespacesRouterAliasesAndAttribution(t *testing.T) {
-	store, err := openUsageStore(filepath.Join(t.TempDir(), "usage.db"), 365)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := openTestUsageStore(t, filepath.Join(t.TempDir(), "usage.db"))
 	now := time.Now().UTC()
 	for _, record := range []storedUsageRecord{
 		{RequestedAt: now, Attribution: attributionRouted, RouterModel: "direct", ProviderModel: "routed-direct"},
@@ -227,11 +219,7 @@ func TestUsageManagementNamespacesRouterAliasesAndAttribution(t *testing.T) {
 }
 
 func TestUsageManagementRejectsBadQueriesBodiesAndMethods(t *testing.T) {
-	store, err := openUsageStore(filepath.Join(t.TempDir(), "usage.db"), 365)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := openTestUsageStore(t, filepath.Join(t.TempDir(), "usage.db"))
 	plugin := &modelRouterPlugin{store: store, attribution: newAttributionTracker(nil)}
 	tests := []pluginapi.ManagementRequest{
 		{Method: http.MethodGet, Path: modelRouterUsageBasePath + "/overview", Query: url.Values{"from": {"bad"}}},
@@ -252,11 +240,7 @@ func TestUsageManagementRejectsBadQueriesBodiesAndMethods(t *testing.T) {
 }
 
 func TestUsageOverviewListsResultsOutsideRequestPage(t *testing.T) {
-	store, err := openUsageStore(filepath.Join(t.TempDir(), "usage.db"), 365)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := openTestUsageStore(t, filepath.Join(t.TempDir(), "usage.db"))
 	now := time.Now().UTC()
 	for _, record := range []storedUsageRecord{
 		{RequestedAt: now.Add(-time.Minute), Attribution: attributionDirect, ProviderModel: "model", Failed: true, StatusCode: http.StatusTooManyRequests},

@@ -324,7 +324,12 @@ func TestWorkflowPinsMinimumCPAIntegration(t *testing.T) {
 		"repository: router-for-me/CLIProxyAPI",
 		"ref: 1c0d1cd5fea1cb2aeda5a06358bf74ae9277a3cd",
 		"path: .cpa-source",
-		`CPA_SOURCE="$GITHUB_WORKSPACE/.cpa-source" go test -tags=integration ./... -count=1`,
+		"ref: 5fc1bdc70047df08950ac3855b1af2fb69ea1357",
+		"path: .router-v071",
+		`CPA_SOURCE: ${{ github.workspace }}/.cpa-source`,
+		`MODEL_ROUTER_V071_SOURCE: ${{ github.workspace }}/.router-v071`,
+		`MODEL_ROUTER_RELEASE_BIN: ${{ runner.temp }}/model-router-v071.so`,
+		"run: go test -tags=integration ./... -count=1",
 	} {
 		if !strings.Contains(workflow, required) {
 			t.Errorf("test workflow is missing %q", required)

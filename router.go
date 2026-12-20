@@ -23,7 +23,13 @@ func (p *modelRouterPlugin) RouteModel(_ context.Context, request pluginapi.Mode
 
 func (p *modelRouterPlugin) RegisterModels(_ context.Context, _ pluginapi.ModelRegistrationRequest) (pluginapi.ModelRegistrationResponse, error) {
 	response := pluginapi.ModelRegistrationResponse{Provider: pluginID}
-	if p == nil || !p.config.Enabled {
+	if p == nil {
+		return response, nil
+	}
+	if !p.quiesced.Load() {
+		p.upgrade.start()
+	}
+	if !p.config.Enabled {
 		return response, nil
 	}
 	response.Models = make([]pluginapi.ModelInfo, 0, len(p.config.Routes))

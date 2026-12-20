@@ -311,6 +311,10 @@ async function loadConfiguration(){
     updateModelStatus();
     renderRoutes();
     workspaceEl.hidden=false;
+    if(migrationAlert.textContent){
+      workspaceEl.inert=true;
+      await checkMigration();
+    }
     captureConfigurationBaseline();
     hideFallbackKeyInput();
     setAuthNote(context.mode==='bridge'?'Connected with the CPAMP Manager session.':'Connected with the CPAMC session.');
@@ -675,7 +679,7 @@ function validateClient(routes){
   return errors;
 }
 async function saveConfiguration(){
-  if(state.busy||!state.dirty)return;
+  if(workspaceEl.inert||state.busy||!state.dirty)return;
   if(!configETag){showToast('Copy your edits, discard and reload, then reapply them before saving.','error');return}
   const routes=serializeRoutes();
   const errors=validateClient(routes);

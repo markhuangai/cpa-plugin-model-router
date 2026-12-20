@@ -307,7 +307,7 @@ const watchdog=setTimeout(()=>{console.error('transport checks stalled');process
     assert.equal(direct.mode(),'direct','the bridge origin rule must not block direct CPA');
   }
   const t=transport();
-  assert.equal(routes.length,14);
+  assert.equal(routes.length,15);
   for(const {method,path} of routes){
     const query='?item=a%2Fb&item=a+b';
     const options={method,cache:'no-cache',headers:{'X-Fixture-Sentinel':'retained'}};

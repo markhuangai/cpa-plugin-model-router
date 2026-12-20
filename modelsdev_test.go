@@ -51,11 +51,7 @@ func TestModelsDevFetcherDecodesTLSCatalog(t *testing.T) {
 }
 
 func TestModelsDevSyncPersistsTiersAndPreservesManualPrices(t *testing.T) {
-	store, err := openUsageStore(filepath.Join(t.TempDir(), "usage.db"), 365)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := openTestUsageStore(t, filepath.Join(t.TempDir(), "usage.db"))
 
 	book, err := store.SavePriceBook(saveModelPricesRequest{Prices: map[string]modelPrice{
 		"manual-model": {tokenRates: tokenRates{Input: 9, Output: 10}},
@@ -167,11 +163,7 @@ func TestModelsDevSyncImportsMatchingCacheWriteLifetimes(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	store, err := openUsageStore(filepath.Join(t.TempDir(), "usage.db"), 365)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := openTestUsageStore(t, filepath.Join(t.TempDir(), "usage.db"))
 	overridden := 9.0
 	book, err := store.SavePriceBook(saveModelPricesRequest{Prices: map[string]modelPrice{
 		"manual": {tokenRates: tokenRates{CacheCreation1h: &overridden}},

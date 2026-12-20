@@ -109,6 +109,7 @@ func TestQualifiedRoutingWithCLIProxyAPI(t *testing.T) {
 		pending <- err
 	}()
 	live := waitForActivity(t, fixture.baseURL, "live", "held")
+	waitForHeldDispatch(t, fixture)
 	detailPath := modelRouterManagementPath + "/activity/detail?id=" + url.QueryEscape(live.ID)
 	detail := getSmokeManagementJSON[activityDetail](t, fixture.baseURL, detailPath)
 	if detail.Outcome != "live" || len(detail.Events) == 0 || detail.Events[0].Event != "dispatch" {
@@ -355,6 +356,17 @@ func TestRoutingDashboardBrowserWithCLIProxyAPI(t *testing.T) {
 	}
 }
 
+func waitForHeldDispatch(t *testing.T, f *routingFixture) {
+	t.Helper()
+	// The live row is visible before the separate dispatch event commits.
+	for deadline := time.Now().Add(5 * time.Second); !slices.Contains(f.calls(), "west/held"); {
+		if time.Now().After(deadline) {
+			t.Fatal("held request never reached the loopback provider")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
 func waitForActivity(t *testing.T, baseURL, view, route string) activitySummary {
 	t.Helper()
 	path := modelRouterManagementPath + "/activity?view=" + view
@@ -471,6 +483,15 @@ type routingFixture struct {
 
 func newRoutingFixture(t *testing.T, routes string) *routingFixture {
 	t.Helper()
+	return newRoutingFixtureFrom(t, ".", "", routes)
+}
+func newRoutingFixtureFrom(t *testing.T, routerSource, releaseVersion, routes string) *routingFixture {
+	t.Helper()
+	return launchRoutingFixture(t, routerSource, releaseVersion, routes, nil)
+}
+
+func launchRoutingFixture(t *testing.T, routerSource, releaseVersion, routes string, published []byte) *routingFixture {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("native fixtures use Unix")
 	}
@@ -489,7 +510,15 @@ func newRoutingFixture(t *testing.T, routes string) *routingFixture {
 	}
 	artifact := filepath.Join(pluginDir, "model-router"+sharedLibraryExtension())
 	binary := filepath.Join(dir, "cli-proxy-api")
-	runSmokeCommand(t, ".", "go", "build", "-buildmode=c-shared", "-o", artifact, ".")
+	args := []string{"build", "-buildmode=c-shared"}
+	if releaseVersion != "" {
+		args = append(args, "-trimpath", "-ldflags", "-s -w -X main.pluginVersion="+releaseVersion)
+	}
+	if published != nil {
+		recoveryFixtureWriteNew(t, artifact, published)
+	} else {
+		runSmokeCommand(t, routerSource, "go", append(args, "-o", artifact, ".")...)
+	}
 	runSmokeCommand(t, source, "go", "build", "-o", binary, "./cmd/server")
 	var lock sync.Mutex
 	var calls []string
@@ -570,6 +599,14 @@ func newRoutingFixture(t *testing.T, routes string) *routingFixture {
 			if body.Model == "detach" {
 				<-r.Context().Done()
 				close(cancelled)
+			} else if body.Model == "sibling" {
+				_, _ = fmt.Fprintf(w, `data: {"id":"fixture","object":"chat.completion.chunk","model":%q,"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: {"id":"fixture","object":"chat.completion.chunk","model":%q,"choices":[],"usage":%s}
+
+data: [DONE]
+
+`, body.Model, body.Model, usage)
 			} else if body.Model == "stream-check" || strings.HasPrefix(body.Model, "cache-litellm") {
 				_, _ = fmt.Fprintf(w, "data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"model\":%q,\"choices\":[],\"usage\":%s}\n\ndata: [DONE]\n\n", body.Model, usage)
 			}

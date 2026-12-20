@@ -23,6 +23,20 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
+func openTestUsageStore(t testing.TB, path string) *usageStore {
+	t.Helper()
+	store, err := openUsageStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return store
+}
+
 func TestSQLiteDSNPaths(t *testing.T) {
 	root := t.TempDir()
 	t.Chdir(root)
@@ -78,11 +92,7 @@ func TestSQLiteDSNPaths(t *testing.T) {
 
 func TestSQLiteReadOnlyAccess(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage 日本語 100% # &.db")
-	store, err := openUsageStore(path, 365)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
+	store := openTestUsageStore(t, path)
 	if err := store.Record(storedUsageRecord{RequestedAt: time.Now().UTC(), Attribution: attributionDirect, ProviderModel: "read-only", TotalTokens: 1}); err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +201,7 @@ func TestUsageStoreDataPaths(t *testing.T) {
 
 func TestUsageStorePersistsAndResetPreservesSettings(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage.db")
-	store, err := openUsageStore(path, 365)
+	store, err := openUsageStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +239,7 @@ func TestUsageStorePersistsAndResetPreservesSettings(t *testing.T) {
 		t.Fatal("database did not persist the display-only API-key mask")
 	}
 
-	store, err = openUsageStore(path, 365)
+	store, err = openUsageStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,11 +350,7 @@ func TestStoredRecordFromUsageSynthesizesMissingTotal(t *testing.T) {
 }
 
 func TestHandleUsagePersistsAuthoritativeCPARecord(t *testing.T) {
-	store, err := openUsageStore(filepath.Join(t.TempDir(), "usage.db"), 30)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := openTestUsageStore(t, filepath.Join(t.TempDir(), "usage.db"))
 	now := time.Now().UTC()
 	plugin := &modelRouterPlugin{
 		config:      routerConfig{Enabled: true},
@@ -367,11 +373,7 @@ func TestHandleUsagePersistsAuthoritativeCPARecord(t *testing.T) {
 }
 
 func TestUsageRouterProviderSubtotals(t *testing.T) {
-	store, err := openUsageStore(filepath.Join(t.TempDir(), "usage.db"), 30)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := openTestUsageStore(t, filepath.Join(t.TempDir(), "usage.db"))
 	now := time.Now().UTC()
 	plugin := &modelRouterPlugin{config: routerConfig{Enabled: true}, store: store, attribution: newAttributionTracker(func() time.Time { return now })}
 	prices := map[string]modelPrice{
@@ -434,11 +436,7 @@ func TestUsageRouterProviderSubtotals(t *testing.T) {
 
 func TestUsageHistoricalModelRecoveryAndGroupingUpgrade(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage.db")
-	store, err := openUsageStore(path, 30)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
+	store := openTestUsageStore(t, path)
 	now := time.Now().UTC()
 	for _, record := range []storedUsageRecord{
 		{RequestedAt: now, Attribution: attributionRouted, RouterModel: "auto", ProviderModel: "vendor/gpt", ProviderAlias: "west/vendor/gpt"},
@@ -482,22 +480,15 @@ func TestUsageHistoricalModelRecoveryAndGroupingUpgrade(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	store, err = openUsageStore(path, 30)
-	if err != nil {
-		t.Fatal(err)
-	}
-	preferences, err := store.QueryPreferences()
+	reopened := openTestUsageStore(t, path)
+	preferences, err := reopened.QueryPreferences()
 	if err != nil || preferences.GroupDimension != "provider_model" {
 		t.Fatalf("explicit grouping after restart = %#v, %v", preferences, err)
 	}
 }
 
 func TestHandleUsageStoresAmbiguousRecordAsUnattributed(t *testing.T) {
-	store, err := openUsageStore(filepath.Join(t.TempDir(), "usage.db"), 30)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := openTestUsageStore(t, filepath.Join(t.TempDir(), "usage.db"))
 	now := time.Now().UTC()
 	tracker := newAttributionTracker(func() time.Time { return now })
 	tracker.MarkRouted("first", "provider/model", mapHeader("X-Api-Key", "client-secret"), 1, "")
@@ -516,7 +507,7 @@ func TestUsageStorePathSwitchDoesNotMigrate(t *testing.T) {
 	root := t.TempDir()
 	firstPath := filepath.Join(root, "first.db")
 	secondPath := filepath.Join(root, "second.db")
-	store, err := openUsageStore(firstPath, 365)
+	store, err := openUsageStore(firstPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -524,7 +515,7 @@ func TestUsageStorePathSwitchDoesNotMigrate(t *testing.T) {
 	if err := store.Record(storedUsageRecord{RequestedAt: now, Attribution: attributionDirect, ProviderModel: "model", TotalTokens: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Reconfigure(secondPath, 30); err != nil {
+	if err := store.Reconfigure(secondPath); err != nil {
 		t.Fatal(err)
 	}
 	page, err := store.Requests(usageFilter{From: now.Add(-time.Hour), To: now.Add(time.Hour)}, "time", "desc", 0, 10)
@@ -534,11 +525,7 @@ func TestUsageStorePathSwitchDoesNotMigrate(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	oldStore, err := openUsageStore(firstPath, 365)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer oldStore.Close()
+	oldStore := openTestUsageStore(t, firstPath)
 	page, err = oldStore.Requests(usageFilter{From: now.Add(-time.Hour), To: now.Add(time.Hour)}, "time", "desc", 0, 10)
 	if err != nil || page.Total != 1 {
 		t.Fatalf("old path requests = %#v, %v", page, err)
@@ -556,7 +543,7 @@ func TestUsageStoreRelativePathPersists(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chdir(workingDirectory) })
 
-	store, err := openUsageStore("usage.db", 365)
+	store, err := openUsageStore("usage.db")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -568,11 +555,7 @@ func TestUsageStoreRelativePathPersists(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	reopened, err := openUsageStore("usage.db", 365)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = reopened.Close() })
+	reopened := openTestUsageStore(t, "usage.db")
 	page, err := reopened.Requests(usageFilter{}, "time", "asc", 0, 10)
 	if err != nil || page.Total != 1 || page.Items[0].ProviderModel != "relative" {
 		t.Fatalf("relative path requests = %#v, %v", page, err)
@@ -581,7 +564,7 @@ func TestUsageStoreRelativePathPersists(t *testing.T) {
 
 func TestUsageStoreRestrictsExistingDatabasePermissions(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage.db")
-	store, err := openUsageStore(path, 365)
+	store, err := openUsageStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -591,7 +574,7 @@ func TestUsageStoreRestrictsExistingDatabasePermissions(t *testing.T) {
 	if err := os.Chmod(path, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	store, err = openUsageStore(path, 365)
+	store, err = openUsageStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -605,9 +588,13 @@ func TestUsageStoreRestrictsExistingDatabasePermissions(t *testing.T) {
 	}
 }
 
-func TestUsageStorePrunesOldRecordsOnReopen(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "usage.db")
-	store, err := openUsageStore(path, 1)
+func TestSQLiteLegacyOneDayDoesNotShortenRetentionOnReopen(t *testing.T) {
+	cfg, err := decodeRouterConfig([]byte(fmt.Sprintf("data_path: %q\nretention_days: 1\nroutes: []", filepath.Join(t.TempDir(), "usage.db"))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := cfg.DataPath
+	store, err := openUsageStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -618,23 +605,19 @@ func TestUsageStorePrunesOldRecordsOnReopen(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	store, err = openUsageStore(path, 1)
+	store, err = openUsageStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer store.Close()
 	page, err := store.Requests(usageFilter{From: old.Add(-time.Hour), To: time.Now().UTC().Add(time.Hour)}, "time", "desc", 0, 10)
-	if err != nil || page.Total != 0 {
+	if err != nil || page.Total != 1 {
 		t.Fatalf("pruned page = %#v, %v", page, err)
 	}
 }
 
 func TestUsageOverviewIncludesEfficiencyAverages(t *testing.T) {
-	store, err := openUsageStore(filepath.Join(t.TempDir(), "usage.db"), 365)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := openTestUsageStore(t, filepath.Join(t.TempDir(), "usage.db"))
 	now := time.Now().UTC().Truncate(time.Hour).Add(time.Minute)
 	for _, record := range []storedUsageRecord{
 		{RequestedAt: now, Attribution: attributionDirect, ProviderModel: "model", InputTokens: 10, OutputTokens: 10, TotalTokens: 20, LatencyNS: uint64(2 * time.Second), TTFTNS: uint64(500 * time.Millisecond)},
@@ -658,11 +641,7 @@ func TestUsageOverviewIncludesEfficiencyAverages(t *testing.T) {
 }
 
 func TestUsageOverviewTracksCacheAccountingModes(t *testing.T) {
-	store, err := openUsageStore(filepath.Join(t.TempDir(), "usage.db"), 365)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := openTestUsageStore(t, filepath.Join(t.TempDir(), "usage.db"))
 	now := time.Now().UTC().Truncate(time.Hour).Add(time.Minute)
 	if _, err := store.SavePriceBook(saveModelPricesRequest{Prices: map[string]modelPrice{
 		"openai/model":    {tokenRates: tokenRates{Input: 1}, AccountingMode: accountingModeInputIncludesCache},
@@ -702,11 +681,7 @@ func TestHistoricalAccountingSurvivesPriceChanges(t *testing.T) {
 		{"missing stored anthropic", "anthropic", "", accountingModeInputExcludesCache},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			store, err := openUsageStore(filepath.Join(t.TempDir(), "usage.db"), 365)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer store.Close()
+			store := openTestUsageStore(t, filepath.Join(t.TempDir(), "usage.db"))
 			now := time.Now().UTC().Truncate(time.Hour).Add(time.Minute)
 			record := storedUsageRecord{RequestedAt: now, Provider: test.provider, ProviderModel: "legacy-model", AccountingMode: test.stored, InputTokens: 100, CacheReadTokens: 20, CacheCreationTokens: 5}
 			if err := store.Record(record); err != nil {
@@ -765,11 +740,7 @@ func TestHistoricalAccountingSurvivesPriceChanges(t *testing.T) {
 }
 
 func TestUsageTimingEdgesAcrossQueries(t *testing.T) {
-	store, err := openUsageStore(filepath.Join(t.TempDir(), "usage.db"), 365)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := openTestUsageStore(t, filepath.Join(t.TempDir(), "usage.db"))
 	now := time.Now().UTC().Truncate(time.Hour).Add(time.Minute)
 	tests := []struct {
 		latency, ttft, generation uint64
@@ -823,11 +794,7 @@ func TestUsageTimingEdgesAcrossQueries(t *testing.T) {
 }
 
 func TestUsageAggregatesEffectiveCacheReadAliases(t *testing.T) {
-	store, err := openUsageStore(filepath.Join(t.TempDir(), "usage.db"), 365)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := openTestUsageStore(t, filepath.Join(t.TempDir(), "usage.db"))
 	now := time.Now().UTC().Truncate(time.Hour).Add(time.Minute)
 	for _, record := range []storedUsageRecord{
 		{RequestedAt: now, ProviderModel: "cached-only", CachedTokens: 4},
@@ -874,11 +841,7 @@ func TestUsageAggregatesEffectiveCacheReadAliases(t *testing.T) {
 }
 
 func TestUsageOverviewTracksReasoningAccountingModes(t *testing.T) {
-	store, err := openUsageStore(filepath.Join(t.TempDir(), "usage.db"), 365)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := openTestUsageStore(t, filepath.Join(t.TempDir(), "usage.db"))
 	now := time.Now().UTC().Truncate(time.Hour).Add(time.Minute)
 	for _, record := range []storedUsageRecord{
 		{RequestedAt: now, Provider: "openai", ProviderModel: "openai/model", OutputTokens: 7, ReasoningTokens: 2},
@@ -898,11 +861,7 @@ func TestUsageOverviewTracksReasoningAccountingModes(t *testing.T) {
 }
 
 func TestUsageEfficiencyAveragesIgnoreUnmeasuredTTFT(t *testing.T) {
-	store, err := openUsageStore(filepath.Join(t.TempDir(), "usage.db"), 365)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := openTestUsageStore(t, filepath.Join(t.TempDir(), "usage.db"))
 	now := time.Now().UTC().Truncate(time.Hour).Add(time.Minute)
 	for _, record := range []storedUsageRecord{
 		{RequestedAt: now, Attribution: attributionDirect, ProviderModel: "model", OutputTokens: 10, LatencyNS: uint64(2 * time.Second), TTFTNS: uint64(time.Second)},
@@ -925,7 +884,7 @@ func TestUsageEfficiencyAveragesIgnoreUnmeasuredTTFT(t *testing.T) {
 
 func TestUsageStoreConcurrentRecordQueryReconfigureAndClose(t *testing.T) {
 	root := t.TempDir()
-	store, err := openUsageStore(filepath.Join(root, "first.db"), 365)
+	store, err := openUsageStore(filepath.Join(root, "first.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -963,7 +922,7 @@ func TestUsageStoreConcurrentRecordQueryReconfigureAndClose(t *testing.T) {
 			if index%2 == 1 {
 				path = filepath.Join(root, "second.db")
 			}
-			if err := store.Reconfigure(path, 30+index); err != nil {
+			if err := store.Reconfigure(path); err != nil {
 				errorsSeen <- err
 			}
 		}
@@ -1000,11 +959,7 @@ func mapHeader(name, value string) map[string][]string {
 
 func usageQueryFixture(t testing.TB) (*usageStore, usageFilter) {
 	t.Helper()
-	store, err := openUsageStore(filepath.Join(t.TempDir(), "usage.db"), 3650)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
+	store := openTestUsageStore(t, filepath.Join(t.TempDir(), "usage.db"))
 	start := time.Now().UTC().Truncate(24 * time.Hour).Add(-7*24*time.Hour + 23*time.Hour + 30*time.Minute)
 	for index := 0; index < 72; index++ {
 		record := storedUsageRecord{
@@ -1214,17 +1169,17 @@ func TestUsageQuerySortingAndPaginationMatchOriginal(t *testing.T) {
 
 func TestUsageSnapshotAllowsConcurrentWriterAndKeepsPricesAndRows(t *testing.T) {
 	store, filter := usageQueryFixture(t)
-	writer, err := openUsageStore(store.path, 3650)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer writer.Close()
-	err = store.readSnapshot(func(connection *sql.Conn, _ int) error {
+	writer := openTestUsageStore(t, store.path)
+	err := store.readSnapshot(func(connection *sql.Conn) error {
 		before, err := priceBookFromSQLite(connection)
 		if err != nil {
 			return err
 		}
-		count, err := countUsageRecords(connection, filter)
+		bounds, err := newUsageReadBounds(filter, usageRetentionCutoff(time.Now()))
+		if err != nil {
+			return err
+		}
+		count, err := countUsageRecords(connection, bounds)
 		if err != nil {
 			return err
 		}
@@ -1238,7 +1193,8 @@ func TestUsageSnapshotAllowsConcurrentWriterAndKeepsPricesAndRows(t *testing.T) 
 		if err != nil {
 			return err
 		}
-		rows, err := indexedUsageRequestPage(connection, filter, usagePageOptions{"time", "desc", 0, 500}, newModelPriceResolver(after.Prices, after.SyncSettings))
+		var rows []storedUsageRecord
+		_, err = scanUsageRecords(connection, bounds, filter, func(r storedUsageRecord) { rows = append(rows, r) })
 		if err != nil {
 			return err
 		}
@@ -1259,10 +1215,10 @@ func TestUsageSnapshotAllowsConcurrentWriterAndKeepsPricesAndRows(t *testing.T) 
 func TestUsageSnapshotReleasesConnectionAfterFailures(t *testing.T) {
 	store, filter := usageQueryFixture(t)
 	marker := errors.New("reader failed")
-	if err := store.readSnapshot(func(*sql.Conn, int) error { return marker }); !errors.Is(err, marker) {
+	if err := store.readSnapshot(func(*sql.Conn) error { return marker }); !errors.Is(err, marker) {
 		t.Fatalf("snapshot error = %v", err)
 	}
-	if err := store.readSnapshot(func(connection *sql.Conn, _ int) error {
+	if err := store.readSnapshot(func(connection *sql.Conn) error {
 		_, err := connection.ExecContext(context.Background(), "SELECT * FROM missing_usage_table")
 		return err
 	}); err == nil {
@@ -1271,8 +1227,12 @@ func TestUsageSnapshotReleasesConnectionAfterFailures(t *testing.T) {
 	if _, err := store.db.Exec(`UPDATE requests SET payload = ? WHERE sequence = 1`, []byte("invalid JSON")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Overview(filter, "day"); err == nil {
-		t.Fatal("record decode error was suppressed")
+	if v, err := store.Overview(filter, "day"); err != nil || v.Summary.Requests != 71 || v.StorageError == "" {
+		t.Fatalf("malformed row affected overview or went unreported: %d %v", v.Summary.Requests, err)
+	}
+	page, err := store.Requests(filter, "time", "asc", 1, 2)
+	if err != nil || page.Total != 71 || page.StorageError == "" || len(page.Items) != 2 || page.Items[0].Sequence != 3 || page.Items[1].Sequence != 4 {
+		t.Fatalf("invalid pagination after skipping malformed request: total=%d err=%v", page.Total, err)
 	}
 	if store.db.Stats().InUse != 0 {
 		t.Fatal("failed read retained a database connection")
@@ -1286,7 +1246,7 @@ func TestUsageSnapshotReleasesConnectionAfterFailures(t *testing.T) {
 	if err := store.Record(storedUsageRecord{RequestedAt: filter.From, ProviderModel: "after-error"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Reconfigure(filepath.Join(t.TempDir(), "next.db"), 365); err != nil {
+	if err := store.Reconfigure(filepath.Join(t.TempDir(), "next.db")); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Close(); err != nil {
@@ -1294,6 +1254,31 @@ func TestUsageSnapshotReleasesConnectionAfterFailures(t *testing.T) {
 	}
 	if _, err := store.Requests(filter, "time", "desc", 0, 1); err == nil {
 		t.Fatal("closed storage returned success")
+	}
+}
+
+func TestUsageBenchmarkCohortUsesFixedHistoricalClock(t *testing.T) {
+	asOf := time.Date(2021, time.March, 18, 12, 0, 0, 0, time.UTC)
+	cutoff := usageRetentionCutoff(asOf)
+	db := recoveryFixtureNew(t, filepath.Join(t.TempDir(), "historical.db"), false)
+	recoveryFixtureTx(t, db, func(tx *sql.Tx) {
+		for i, stamp := range []time.Time{cutoff.Add(-time.Nanosecond), cutoff, asOf.Add(-time.Nanosecond)} {
+			recoveryFixturePut(t, tx, recoveryFixtureRecord(i+1, stamp))
+		}
+	})
+	store := &usageStore{db: db}
+	fromTooFar := usageFilter{From: cutoff.Add(-time.Hour), To: asOf}
+	if _, err := verifyBenchmarkUsageCohort(store, fromTooFar, asOf); err == nil {
+		t.Fatal("benchmark accepted cohorts measured over unequal retention windows")
+	}
+	filter := benchmarkRetainedUsageFilter(fromTooFar, asOf)
+	if count, err := verifyBenchmarkUsageCohort(store, filter, asOf); err != nil || count != 2 {
+		t.Fatalf("matching historical 30-day cohort = %d, err=%v", count, err)
+	}
+	got, err := store.queryUsageAt(filter, "", nil, &usagePageOptions{"time", "asc", 0, 5}, asOf)
+	if err != nil || got.Requests.Total != 2 || len(got.Requests.Items) != 2 ||
+		got.Requests.Items[0].Sequence != 2 || got.Requests.Items[1].Sequence != 3 {
+		t.Fatalf("benchmark did not preserve the planned identical cohort and inclusive cutoff: total=%d err=%v", got.Requests.Total, err)
 	}
 }
 
@@ -1314,14 +1299,17 @@ func BenchmarkUsageQueries(b *testing.B) {
 	}
 	database.SetMaxOpenConns(1)
 	database.SetMaxIdleConns(1)
-	store := &usageStore{db: database, retentionDays: 3650}
+	store := &usageStore{db: database}
 	b.Cleanup(func() { _ = store.Close() })
 	var first, last int64
 	if err := database.QueryRow(`SELECT MIN(requested_at_ns), MAX(requested_at_ns) FROM requests`).Scan(&first, &last); err != nil {
 		b.Fatal(err)
 	}
+	if last == maxSQLiteUsageTime.UnixNano() {
+		b.Fatal("benchmark snapshot needs a representable exclusive upper bound")
+	}
 	end := time.Unix(0, last+1).UTC()
-	base := usageFilter{From: end.Add(-30 * 24 * time.Hour), To: end}
+	base := usageFilter{From: usageRetentionCutoff(end), To: end}
 	type queryCase struct {
 		name, endpoint, granularity string
 		filter                      usageFilter
@@ -1402,7 +1390,21 @@ func BenchmarkUsageQueries(b *testing.B) {
 	}
 	cases = append(cases, queryCase{name: "filtered_page", endpoint: "requests", filter: usageFilter{From: base.From, To: base.To, ProviderModel: samples["provider_model"]}, request: usagePageOptions{"time", "desc", 50, 50}})
 	cases = append(cases, queryCase{name: "overview_minute", endpoint: "overview", filter: base, granularity: "minute"})
+	cohorts := make(map[usageFilter]int)
+	for i := range cases {
+		test := &cases[i]
+		test.filter = benchmarkRetainedUsageFilter(test.filter, end)
+		if _, checked := cohorts[test.filter]; checked {
+			continue
+		}
+		size, err := verifyBenchmarkUsageCohort(store, test.filter, end)
+		if err != nil {
+			b.Fatalf("benchmark %s has unequal request populations: %v", test.name, err)
+		}
+		cohorts[test.filter] = size
+	}
 	for _, test := range cases {
+		size := cohorts[test.filter]
 		if test.endpoint == "" {
 			test.endpoint = "dashboard"
 		}
@@ -1419,35 +1421,42 @@ func BenchmarkUsageQueries(b *testing.B) {
 			}
 			b.Run(test.endpoint+"/"+test.name+"/"+implementation, func(b *testing.B) {
 				b.ReportAllocs()
+				b.ReportMetric(float64(size), "cohort_rows")
 				for index := 0; index < b.N; index++ {
 					var result any
 					var err error
 					switch test.endpoint {
 					case "overview":
 						if original {
-							result, err = store.referenceUsageOverview(test.filter, test.granularity)
+							result, err = store.referenceUsageOverviewAt(test.filter, test.granularity, end)
 						} else {
-							result, err = store.Overview(test.filter, test.granularity)
+							var report usageDashboard
+							report, err = store.queryUsageAt(test.filter, test.granularity, nil, nil, end)
+							result = report.Overview
 						}
 					case "groups":
 						options := test.group
 						if original {
-							result, err = store.referenceUsageGroups(test.filter, options.Dimension, options.Sort, options.Order, options.Offset, options.Limit)
+							result, err = store.referenceUsageGroupsAt(test.filter, options.Dimension, options.Sort, options.Order, options.Offset, options.Limit, end)
 						} else {
-							result, err = store.Groups(test.filter, options.Dimension, options.Sort, options.Order, options.Offset, options.Limit)
+							var report usageDashboard
+							report, err = store.queryUsageAt(test.filter, "", &options, nil, end)
+							result = report.Groups
 						}
 					case "requests":
 						options := test.request
 						if original {
-							result, err = store.referenceUsageRequests(test.filter, options.Sort, options.Order, options.Offset, options.Limit)
+							result, err = store.referenceUsageRequestsAt(test.filter, options.Sort, options.Order, options.Offset, options.Limit, end)
 						} else {
-							result, err = store.Requests(test.filter, options.Sort, options.Order, options.Offset, options.Limit)
+							var report usageDashboard
+							report, err = store.queryUsageAt(test.filter, "", nil, &options, end)
+							result = report.Requests
 						}
 					default:
 						if original {
-							result, err = store.referenceUsageDashboard(test.filter, test.granularity, test.group, test.request)
+							result, err = store.referenceUsageDashboardAt(test.filter, test.granularity, test.group, test.request, end)
 						} else {
-							result, err = store.Dashboard(test.filter, test.granularity, test.group, test.request)
+							result, err = store.queryUsageAt(test.filter, test.granularity, &test.group, &test.request, end)
 						}
 					}
 					if err != nil {
@@ -1462,7 +1471,53 @@ func BenchmarkUsageQueries(b *testing.B) {
 	}
 }
 
-func (store *usageStore) referenceUsageDashboard(filter usageFilter, granularity string, groups usageGroupOptions, requests usagePageOptions) (usageDashboard, error) {
+func benchmarkRetainedUsageFilter(filter usageFilter, asOf time.Time) usageFilter {
+	if cutoff := usageRetentionCutoff(asOf); filter.From.Before(cutoff) {
+		filter.From = cutoff
+	}
+	if filter.To.IsZero() || filter.To.After(asOf) {
+		filter.To = asOf
+	}
+	return filter
+}
+
+func verifyBenchmarkUsageCohort(store *usageStore, filter usageFilter, asOf time.Time) (int, error) {
+	original, err := store.referenceUsageRecords(filter)
+	if err != nil {
+		return 0, err
+	}
+	bounds, err := newUsageReadBounds(filter, usageRetentionCutoff(asOf))
+	if err != nil {
+		return 0, err
+	}
+	n, mismatch := 0, false
+	err = store.readSnapshot(func(conn *sql.Conn) error {
+		if _, err := scanUsageRecords(conn, bounds, filter, func(item storedUsageRecord) {
+			if n >= len(original) || item.Sequence != original[n].Sequence || !item.RequestedAt.Equal(original[n].RequestedAt) {
+				mismatch = true
+			}
+			n++
+		}); err != nil {
+			return err
+		}
+		if mismatch || n != len(original) {
+			return fmt.Errorf("original count %d, streaming count %d or ordered identities differ", len(original), n)
+		}
+		if !filter.hasDimensions() {
+			indexed, err := countUsageRecords(conn, bounds)
+			if err != nil {
+				return err
+			}
+			if indexed != n {
+				return fmt.Errorf("indexed request count %d differs from the checked cohort %d", indexed, n)
+			}
+		}
+		return nil
+	})
+	return n, err
+}
+
+func (store *usageStore) referenceUsageDashboardAt(filter usageFilter, granularity string, groups usageGroupOptions, requests usagePageOptions, now time.Time) (usageDashboard, error) {
 	var result usageDashboard
 	var workers sync.WaitGroup
 	errorsSeen := make(chan error, 3)
@@ -1470,19 +1525,19 @@ func (store *usageStore) referenceUsageDashboard(filter usageFilter, granularity
 	go func() {
 		defer workers.Done()
 		var err error
-		result.Overview, err = store.referenceUsageOverview(filter, granularity)
+		result.Overview, err = store.referenceUsageOverviewAt(filter, granularity, now)
 		errorsSeen <- err
 	}()
 	go func() {
 		defer workers.Done()
 		var err error
-		result.Groups, err = store.referenceUsageGroups(filter, groups.Dimension, groups.Sort, groups.Order, groups.Offset, groups.Limit)
+		result.Groups, err = store.referenceUsageGroupsAt(filter, groups.Dimension, groups.Sort, groups.Order, groups.Offset, groups.Limit, now)
 		errorsSeen <- err
 	}()
 	go func() {
 		defer workers.Done()
 		var err error
-		result.Requests, err = store.referenceUsageRequests(filter, requests.Sort, requests.Order, requests.Offset, requests.Limit)
+		result.Requests, err = store.referenceUsageRequestsAt(filter, requests.Sort, requests.Order, requests.Offset, requests.Limit, now)
 		errorsSeen <- err
 	}()
 	workers.Wait()
@@ -1497,6 +1552,10 @@ func (store *usageStore) referenceUsageDashboard(filter usageFilter, granularity
 
 // The bulk queries below preserve the original algorithm for real-data parity checks and benchmarks.
 func (store *usageStore) referenceUsageOverview(filter usageFilter, granularity string) (usageOverview, error) {
+	return store.referenceUsageOverviewAt(filter, granularity, time.Now().UTC())
+}
+
+func (store *usageStore) referenceUsageOverviewAt(filter usageFilter, granularity string, now time.Time) (usageOverview, error) {
 	records, err := store.referenceUsageRecords(filter)
 	if err != nil {
 		return usageOverview{}, err
@@ -1506,13 +1565,12 @@ func (store *usageStore) referenceUsageOverview(filter usageFilter, granularity 
 		return usageOverview{}, err
 	}
 	resolver := newModelPriceResolver(book.Prices, book.SyncSettings)
-	now := time.Now().UTC()
 	overview := usageOverview{
 		SchemaVersion: usageSchemaVersion,
 		GeneratedAt:   now,
 		From:          filter.From,
 		To:            filter.To,
-		RetainedSince: store.RetainedSince(now),
+		RetainedSince: usageRetentionCutoff(now),
 		StorageError:  store.LastError(),
 	}
 	series := make(map[string]*usageSeriesPoint)
@@ -1615,6 +1673,10 @@ func (store *usageStore) referenceUsageOverview(filter usageFilter, granularity 
 }
 
 func (store *usageStore) referenceUsageGroups(filter usageFilter, dimension, sortField, order string, offset, limit int) (usageGroupPage, error) {
+	return store.referenceUsageGroupsAt(filter, dimension, sortField, order, offset, limit, time.Now().UTC())
+}
+
+func (store *usageStore) referenceUsageGroupsAt(filter usageFilter, dimension, sortField, order string, offset, limit int, now time.Time) (usageGroupPage, error) {
 	records, err := store.referenceUsageRecords(filter)
 	if err != nil {
 		return usageGroupPage{}, err
@@ -1683,10 +1745,14 @@ func (store *usageStore) referenceUsageGroups(filter usageFilter, dimension, sor
 	})
 	total := len(items)
 	items = paginateGroups(items, offset, limit)
-	return usageGroupPage{SchemaVersion: usageSchemaVersion, GeneratedAt: time.Now().UTC(), Dimension: dimension, Total: total, Offset: offset, Limit: limit, Items: items}, nil
+	return usageGroupPage{SchemaVersion: usageSchemaVersion, GeneratedAt: now, Dimension: dimension, Total: total, Offset: offset, Limit: limit, Items: items}, nil
 }
 
 func (store *usageStore) referenceUsageRequests(filter usageFilter, sortField, order string, offset, limit int) (usageRequestPage, error) {
+	return store.referenceUsageRequestsAt(filter, sortField, order, offset, limit, time.Now().UTC())
+}
+
+func (store *usageStore) referenceUsageRequestsAt(filter usageFilter, sortField, order string, offset, limit int, now time.Time) (usageRequestPage, error) {
 	records, err := store.referenceUsageRecords(filter)
 	if err != nil {
 		return usageRequestPage{}, err
@@ -1720,7 +1786,7 @@ func (store *usageStore) referenceUsageRequests(filter usageFilter, sortField, o
 		}
 		items = items[offset:end]
 	}
-	return usageRequestPage{SchemaVersion: usageSchemaVersion, GeneratedAt: time.Now().UTC(), PriceBookRevision: book.Revision, Total: total, Offset: offset, Limit: limit, Items: items}, nil
+	return usageRequestPage{SchemaVersion: usageSchemaVersion, GeneratedAt: now, PriceBookRevision: book.Revision, Total: total, Offset: offset, Limit: limit, Items: items}, nil
 }
 
 func compareReferenceRequests(left, right usageRequestDetail, field string) int {
@@ -1847,7 +1913,7 @@ func TestNormalizeCallbackCacheAccounting(t *testing.T) {
 
 func TestCacheWriteVisibilitySurvivesStoreReopen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage.db")
-	store, err := openUsageStore(path, 365)
+	store, err := openUsageStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1860,11 +1926,7 @@ func TestCacheWriteVisibilitySurvivesStoreReopen(t *testing.T) {
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	reopened, err := openUsageStore(path, 365)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reopened.Close()
+	reopened := openTestUsageStore(t, path)
 	saved, err := reopened.QueryPreferences()
 	if err != nil || !slices.Equal(saved.HiddenTokenSeries, []string{"cache_creation", "reasoning"}) {
 		t.Fatalf("cache series preferences = %v, %v", saved.HiddenTokenSeries, err)

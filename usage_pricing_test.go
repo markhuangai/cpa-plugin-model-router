@@ -165,11 +165,7 @@ func TestNormalizeModelPriceRejectsNormalizedDuplicateServiceTiers(t *testing.T)
 }
 
 func TestPriceBookRevisionAndManualSyncPrecedence(t *testing.T) {
-	store, err := openUsageStore(t.TempDir()+"/usage.db", 365)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := openTestUsageStore(t, t.TempDir()+"/usage.db")
 	now := time.Now().UTC()
 	book, err := store.SavePriceBook(saveModelPricesRequest{Prices: map[string]modelPrice{"manual": {tokenRates: tokenRates{Input: 1}}}}, now)
 	if err != nil || book.Revision != 1 {
@@ -191,11 +187,7 @@ func TestPriceBookRevisionAndManualSyncPrecedence(t *testing.T) {
 }
 
 func TestApplyPriceSyncPreservesCaseInsensitiveManualPrice(t *testing.T) {
-	store, err := openUsageStore(t.TempDir()+"/usage.db", 365)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := openTestUsageStore(t, t.TempDir()+"/usage.db")
 	now := time.Now().UTC()
 	book, err := store.SavePriceBook(saveModelPricesRequest{Prices: map[string]modelPrice{
 		"GPT-5": {tokenRates: tokenRates{Input: 1}},
@@ -215,11 +207,7 @@ func TestApplyPriceSyncPreservesCaseInsensitiveManualPrice(t *testing.T) {
 }
 
 func TestApplyPriceSyncRejectsNormalizedIncomingDuplicates(t *testing.T) {
-	store, err := openUsageStore(t.TempDir()+"/usage.db", 365)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := openTestUsageStore(t, t.TempDir()+"/usage.db")
 	book, err := store.QueryPriceBook()
 	if err != nil {
 		t.Fatal(err)

@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -750,12 +751,15 @@ func TestNativeUnloadAndAccountingDiagnostics(t *testing.T) {
 			usagePath := filepath.Join(pluginsDir, defaultDataFileName)
 			now := time.Now().UTC().Add(-time.Minute)
 			const groups = 300
-			store, err := openUsageStore(usagePath, 365)
+			store, err := openUsageStore(usagePath)
 			if err != nil {
 				t.Fatal(err)
 			}
 			for index := 0; index < groups; index++ {
-				if err := store.Record(storedUsageRecord{RequestedAt: now, Provider: "openai", ExecutorType: "openai", ProviderModel: fmt.Sprintf("legacy-model-%03d", index), AccountingMode: accountingModeInputExcludesCache, InputTokens: 100, CacheReadTokens: 20, CacheCreationTokens: 5}); err != nil {
+				row := storedUsageRecord{RequestedAt: now, Attribution: attributionDirect,
+					Provider: "openai", ExecutorType: "openai", ProviderModel: fmt.Sprintf("legacy-model-%03d", index),
+					AccountingMode: accountingModeInputExcludesCache, InputTokens: 100, CacheReadTokens: 20, CacheCreationTokens: 5}
+				if err := store.Record(row); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -1320,14 +1324,37 @@ func TestModelRouterFallbackStatusesWithCLIProxyAPI(t *testing.T) {
 	cpaBinary := filepath.Join(workDir, "cli-proxy-api")
 	runSmokeCommand(t, cpaSource, "go", "build", "-o", cpaBinary, "./cmd/server")
 	for _, scenario := range scenarios {
+		var cleanupErr error
 		t.Run(scenario.name, func(t *testing.T) {
-			caseDir := filepath.Join(workDir, scenario.name)
-			pluginsDir := filepath.Join(caseDir, "plugins")
+			// Keep the shared build artifacts, not 20 CPA plugin shadows and databases.
+			// Use the same system temp filesystem as t.TempDir for the artifact hard link,
+			// but not its parent-owned tree: an unreaped host must keep its case directory.
+			caseDir, err := os.MkdirTemp("", "model-router-fallback-"+scenario.name+"-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var cpa *smokeCPAProcess
+			var aliasReady bool
+			t.Cleanup(func() {
+				// launchSmokeCPA registers Stop later, so it runs before this cleanup.
+				cleanupErr = removeFallbackCaseDir(caseDir, cpa, aliasReady)
+				if cleanupErr != nil {
+					t.Errorf("cleanup of %s: %v", caseDir, cleanupErr)
+				}
+			})
+			pluginPath := fallbackCasePluginPath(caseDir)
+			pluginsDir := filepath.Dir(pluginPath)
 			if err := os.MkdirAll(pluginsDir, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.Link(pluginArtifact, filepath.Join(pluginsDir, "model-router"+sharedLibraryExtension())); err != nil {
+			if err := os.Link(pluginArtifact, pluginPath); err != nil {
 				t.Fatalf("link plugin for %s: %v", scenario.name, err)
+			}
+			// CPA re-executes os.Executable for its native loader preflight.
+			// Retain that name as well if this case cannot be shut down cleanly.
+			caseBinary := filepath.Join(caseDir, filepath.Base(cpaBinary))
+			if err := os.Link(cpaBinary, caseBinary); err != nil {
+				t.Fatalf("link CPA host for %s: %v", scenario.name, err)
 			}
 			port := reserveLocalPort(t)
 			configPath := filepath.Join(caseDir, "config.yaml")
@@ -1354,11 +1381,15 @@ openai-compatibility:%s`, port, filepath.Join(caseDir, "auth"), pluginsDir, scen
 				t.Fatal(err)
 			}
 			baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
-			cpa := startSmokeCPA(t, cpaBinary, configPath, baseURL)
-			defer cpa.Stop()
+			cpa = launchSmokeCPA(t, caseBinary, configPath, fallbackCaseChildEnvironment)
+			waitSmokeCPAReady(t, cpa, baseURL)
 			if !waitForSmokeModel(t, baseURL, scenario.name, 10*time.Second) {
-				t.Fatalf("model route alias %s was not registered", scenario.name)
+				logs := cpa.logs.String()
+				t.Fatalf("model route alias %s was not registered before sending a request; captured CPA logs contain plugin-load warning=%t, no-space message=%t", scenario.name,
+					strings.Contains(logs, "pluginhost: failed to load plugin model-router from "),
+					strings.Contains(logs, "no space left on device"))
 			}
+			aliasReady = true
 			for attempt := range 2 {
 				status, body := postSmokeChatResponse(t, baseURL, scenario.name, scenario.stream)
 				wantStatus := scenario.wantStatus
@@ -1396,6 +1427,151 @@ openai-compatibility:%s`, port, filepath.Join(caseDir, "auth"), pluginsDir, scen
 			}
 			if firstCalls != wantFirstCalls || secondCalls != wantSecondCalls {
 				t.Fatalf("target calls = (%d, %d), want (%d, %d)", firstCalls, secondCalls, wantFirstCalls, wantSecondCalls)
+			}
+		})
+		if cleanupErr != nil {
+			t.Fatal("stopping before allocating another fallback fixture")
+		}
+	}
+}
+
+func fallbackCaseChildEnvironment(t *testing.T, caseDir string) []string {
+	t.Helper()
+	// Neither the child home/cache nor os.TempDir (also used by CPA's native
+	// preflight) may have a separate t.TempDir cleanup on an uncertain exit.
+	return recoveryFixtureChildEnvironmentAt(t, filepath.Join(caseDir, "environment"))
+}
+
+func fallbackCasePluginPath(dir string) string {
+	return filepath.Join(dir, "plugins", "model-router"+sharedLibraryExtension())
+}
+
+// CPA v8.1.12 logs the original source path, not the dlopen shadow path.
+// The fixed unversioned fixture filename produces only plugin_id and path.
+var fallbackCPAHostInfoHeader = regexp.MustCompile(`^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] \[--------\] \[info \] \[host\.go:[0-9]+\]$`)
+
+func fallbackCaseOwnedPluginLoaded(logs, path string) bool {
+	suffix := " pluginhost: plugin loaded plugin_id=model-router path=" + path
+	for {
+		line, rest, complete := strings.Cut(logs, "\n")
+		if !complete {
+			return false
+		}
+		if header, ok := strings.CutSuffix(line, suffix); ok && fallbackCPAHostInfoHeader.MatchString(header) {
+			return true
+		}
+		logs = rest
+	}
+}
+
+// Even a clean CPA exit can abandon an asynchronous startup load. In this
+// static case (no config, plugin or auth file changes), require both the
+// existing alias gate and the owned successful load record, then a clean wait.
+func removeFallbackCaseDir(dir string, process *smokeCPAProcess, aliasReady bool) error {
+	if process != nil {
+		select {
+		case <-process.done:
+			if process.command == nil || process.command.ProcessState == nil {
+				return fmt.Errorf("CPA wait did not confirm exit; preserving this fixture")
+			}
+			if process.waitErr != nil {
+				return fmt.Errorf("CPA did not exit cleanly; preserving this fixture: %w", process.waitErr)
+			}
+		default:
+			return fmt.Errorf("CPA exit was not confirmed; preserving this fixture")
+		}
+		if !aliasReady {
+			return fmt.Errorf("CPA alias readiness was not confirmed; preserving this fixture")
+		}
+		// Cmd.Wait has also drained the captured stdout and stderr by this point.
+		if process.logs == nil || !fallbackCaseOwnedPluginLoaded(process.logs.String(), fallbackCasePluginPath(dir)) {
+			return fmt.Errorf("CPA did not confirm loading the case-owned plugin; preserving this fixture")
+		}
+	}
+	return os.RemoveAll(dir)
+}
+
+func TestFallbackCaseDirectoryRequiresStartupAndCleanExit(t *testing.T) {
+	done := make(chan struct{})
+	close(done)
+	cleanExit := func() *smokeCPAProcess {
+		return &smokeCPAProcess{done: done, command: &exec.Cmd{ProcessState: &os.ProcessState{}}}
+	}
+	abnormalExit := cleanExit()
+	abnormalExit.waitErr = fmt.Errorf("simulated abnormal exit")
+	ownedLoad := func(dir string) string {
+		return "[2026-01-01 00:00:00] [--------] [info ] [host.go:429] pluginhost: plugin loaded plugin_id=model-router path=" + fallbackCasePluginPath(dir) + "\n"
+	}
+	for _, tc := range []struct {
+		name       string
+		process    *smokeCPAProcess
+		aliasReady bool
+		loadLog    func(string) string
+		remove     bool
+	}{
+		{"never_started", nil, false, nil, true},
+		{"still_running", &smokeCPAProcess{done: make(chan struct{})}, true, ownedLoad, false},
+		{"wait_without_exit_state", &smokeCPAProcess{done: done, command: &exec.Cmd{}}, true, ownedLoad, false},
+		{"abnormal_exit", abnormalExit, true, ownedLoad, false},
+		{"no_alias", cleanExit(), false, ownedLoad, false},
+		{"no_load_record", cleanExit(), true, nil, false},
+		{"other_case_path", cleanExit(), true, func(dir string) string {
+			return ownedLoad(filepath.Join(filepath.Dir(dir), "other-case"))
+		}, false},
+		{"other_plugin_id", cleanExit(), true, func(dir string) string {
+			return strings.Replace(ownedLoad(dir), "plugin_id=model-router", "plugin_id=other-plugin", 1)
+		}, false},
+		{"different_event", cleanExit(), true, func(dir string) string {
+			return strings.Replace(ownedLoad(dir), "plugin loaded", "plugin registered", 1)
+		}, false},
+		{"path_prefix_alone", cleanExit(), true, func(dir string) string {
+			return strings.TrimSuffix(ownedLoad(dir), "\n") + ".other\n"
+		}, false},
+		{"truncated_record", cleanExit(), true, func(dir string) string {
+			return strings.TrimSuffix(ownedLoad(dir), "\n")
+		}, false},
+		{"unframed_text", cleanExit(), true, func(dir string) string {
+			return "pluginhost: plugin loaded plugin_id=model-router path=" + fallbackCasePluginPath(dir) + "\n"
+		}, false},
+		{"owned_load_alias_clean_exit", cleanExit(), true, ownedLoad, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "case with space")
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if tc.loadLog != nil {
+				tc.process.logs = &smokeSyncBuffer{}
+				_, _ = io.WriteString(tc.process.logs, tc.loadLog(dir))
+			}
+			var env []string
+			var cleanupErr error
+			t.Run("child", func(t *testing.T) {
+				t.Cleanup(func() { cleanupErr = removeFallbackCaseDir(dir, tc.process, tc.aliasReady) })
+				env = fallbackCaseChildEnvironment(t, dir)
+			})
+			if (cleanupErr == nil) != tc.remove {
+				t.Fatalf("cleanup error = %v, want remove = %t", cleanupErr, tc.remove)
+			}
+			checkPath := func(path string) {
+				t.Helper()
+				_, err := os.Lstat(path)
+				if (tc.remove && !os.IsNotExist(err)) || (!tc.remove && err != nil) {
+					t.Fatalf("fixture path %q: stat = %v, want remove = %t", path, err, tc.remove)
+				}
+			}
+			checkPath(dir)
+			for _, expected := range []struct{ name, subdir string }{
+				{"HOME", "home"}, {"USERPROFILE", "home"},
+				{"XDG_CONFIG_HOME", "config"}, {"XDG_CACHE_HOME", "cache"},
+				{"XDG_DATA_HOME", "data"}, {"XDG_STATE_HOME", "state"},
+				{"TMPDIR", "tmp"}, {"TMP", "tmp"}, {"TEMP", "tmp"},
+			} {
+				path := filepath.Join(dir, "environment", expected.subdir)
+				if !slices.Contains(env, expected.name+"="+path) {
+					t.Fatalf("%s was not bound to the guarded fixture directory", expected.name)
+				}
+				checkPath(path)
 			}
 		})
 	}
@@ -1796,30 +1972,66 @@ func verifyModelRouterManagementUI(t *testing.T, baseURL string, logs *smokeSync
 	}
 }
 
+const smokeOutputLimit = 4 << 20
+const smokeOutputOmitted = "[earlier fixture output omitted]\n"
+
+// A named buffer is intentional. Embedding bytes.Buffer would expose its
+// unsynchronized ReadFrom/WriteString and let io.Copy bypass the bound.
 type smokeSyncBuffer struct {
-	sync.Mutex
-	bytes.Buffer
+	mu             sync.Mutex
+	data           bytes.Buffer
+	omitted        bool
+	partialInitial bool
 }
 
 func (buffer *smokeSyncBuffer) Write(payload []byte) (int, error) {
-	buffer.Lock()
-	defer buffer.Unlock()
-	return buffer.Buffer.Write(payload)
+	buffer.mu.Lock()
+	defer buffer.mu.Unlock()
+	n := len(payload)
+	if buffer.omitted || n > smokeOutputLimit-buffer.data.Len() {
+		buffer.omitted = true
+		limit := smokeOutputLimit - len(smokeOutputOmitted)
+		switch {
+		case n > limit:
+			cut := n - limit
+			buffer.data.Reset()
+			buffer.partialInitial = payload[cut-1] != '\n'
+			payload = payload[cut:]
+		case buffer.data.Len() > limit-n:
+			cut := buffer.data.Len() - (limit - n)
+			discarded := buffer.data.Next(cut)
+			buffer.partialInitial = discarded[len(discarded)-1] != '\n'
+		}
+	}
+	_, err := buffer.data.Write(payload)
+	return n, err
 }
 
 func (buffer *smokeSyncBuffer) String() string {
-	buffer.Lock()
-	defer buffer.Unlock()
-	return buffer.Buffer.String()
+	buffer.mu.Lock()
+	defer buffer.mu.Unlock()
+	data := buffer.data.Bytes()
+	if !buffer.omitted {
+		return string(data)
+	}
+	// Avoid presenting the partial first line as a complete diagnostic.
+	// Still show a useful raw tail if the entire recent output is one line.
+	if buffer.partialInitial {
+		if newline := bytes.IndexByte(data, '\n'); newline >= 0 {
+			data = data[newline+1:]
+		}
+	}
+	return smokeOutputOmitted + string(data)
 }
 
 func runSmokeCommand(t *testing.T, dir, name string, arguments ...string) {
 	t.Helper()
 	command := exec.Command(name, arguments...)
 	command.Dir = dir
-	output, err := command.CombinedOutput()
-	if err != nil {
-		t.Fatalf("%s %s failed: %v\n%s", name, strings.Join(arguments, " "), err, output)
+	var output smokeSyncBuffer
+	command.Stdout, command.Stderr = &output, &output
+	if err := command.Run(); err != nil {
+		t.Fatalf("%s %s failed: %v\n%s", name, strings.Join(arguments, " "), err, output.String())
 	}
 }
 
@@ -1985,7 +2197,8 @@ func reserveLocalPort(t *testing.T) int {
 
 type smokeCPAProcess struct {
 	command  *exec.Cmd
-	done     chan error
+	done     chan struct{} // closed after the one command.Wait
+	waitErr  error         // read only after observing done
 	logs     *smokeSyncBuffer
 	stopOnce sync.Once
 }
@@ -2014,6 +2227,13 @@ func (process *smokeCPAProcess) Stop() {
 
 func startSmokeCPA(t *testing.T, binary, configPath, baseURL string, extraArgs ...string) *smokeCPAProcess {
 	t.Helper()
+	process := launchSmokeCPA(t, binary, configPath, nil, extraArgs...)
+	waitSmokeCPAReady(t, process, baseURL)
+	return process
+}
+
+func launchSmokeCPA(t *testing.T, binary, configPath string, fixtureEnv func(*testing.T, string) []string, extraArgs ...string) *smokeCPAProcess {
+	t.Helper()
 	logs := &smokeSyncBuffer{}
 	// Keep fixture traffic on loopback. CPA also starts background version
 	// checks independently of its bundled model catalog and panel settings.
@@ -2024,15 +2244,20 @@ func startSmokeCPA(t *testing.T, binary, configPath, baseURL string, extraArgs .
 	t.Cleanup(denyExternal.Close)
 	command := exec.Command(binary, append([]string{"--config", configPath, "-local-model"}, extraArgs...)...)
 	command.Dir = filepath.Dir(configPath)
-	for _, entry := range command.Environ() {
-		key, _, _ := strings.Cut(entry, "=")
-		switch strings.ToUpper(key) {
-		case "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY":
-			continue
-		}
-		command.Env = append(command.Env, entry)
+	// Pinned CPA loads .env in its working directory before selecting token
+	// stores. Never inherit a HOME, store DSN, deployment flag, or secrets;
+	// PostgreSQL and similar transports do not honor HTTP proxy settings.
+	if _, err := os.Lstat(filepath.Join(command.Dir, ".env")); !os.IsNotExist(err) {
+		t.Fatal("the CPA fixture working directory must not contain .env")
 	}
-	command.Env = append(command.Env,
+	var childEnv []string
+	if fixtureEnv == nil {
+		childEnv = recoveryFixtureChildEnvironment(t)
+	} else {
+		childEnv = fixtureEnv(t, command.Dir)
+	}
+	command.Env = append(childEnv,
+		"WRITABLE_PATH="+command.Dir,
 		"HTTP_PROXY="+denyExternal.URL,
 		"HTTPS_PROXY="+denyExternal.URL,
 		"ALL_PROXY="+denyExternal.URL,
@@ -2043,16 +2268,23 @@ func startSmokeCPA(t *testing.T, binary, configPath, baseURL string, extraArgs .
 	if err := command.Start(); err != nil {
 		t.Fatal(err)
 	}
-	process := &smokeCPAProcess{command: command, done: make(chan error, 1), logs: logs}
-	go func() { process.done <- command.Wait() }()
+	process := &smokeCPAProcess{command: command, done: make(chan struct{}), logs: logs}
+	go func() {
+		process.waitErr = command.Wait()
+		close(process.done)
+	}()
 	t.Cleanup(process.Stop)
+	return process
+}
 
+func waitSmokeCPAReady(t *testing.T, process *smokeCPAProcess, baseURL string) {
+	t.Helper()
 	client := &http.Client{Timeout: time.Second}
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
 		select {
-		case err := <-process.done:
-			t.Fatalf("CLIProxyAPI exited before becoming ready: %v\n%s", err, logs.String())
+		case <-process.done:
+			t.Fatalf("CLIProxyAPI exited before becoming ready: %v\n%s", process.waitErr, process.logs.String())
 		default:
 		}
 		request, err := http.NewRequest(http.MethodGet, baseURL+"/v1/models", nil)
@@ -2064,13 +2296,12 @@ func startSmokeCPA(t *testing.T, binary, configPath, baseURL string, extraArgs .
 		if err == nil {
 			_ = response.Body.Close()
 			if response.StatusCode == http.StatusOK {
-				return process
+				return
 			}
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	t.Fatalf("CLIProxyAPI did not become ready at %s\n%s", baseURL, logs.String())
-	return process
+	t.Fatalf("CLIProxyAPI did not become ready at %s\n%s", baseURL, process.logs.String())
 }
 
 func copySmokeCPASource(t *testing.T, source, destination string) {

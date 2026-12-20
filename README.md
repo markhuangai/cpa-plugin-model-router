@@ -22,12 +22,12 @@ The plugin does not call providers directly. For each selected physical model it
 - Select CPA-managed models, exact provider/model pairs, or matching OpenAI-compatible connections.
 - Follow live requests and inspect saved routing decisions in the CPA management page.
 - Track routed attempts and direct provider requests with separate router-model and provider-model identities.
-- Persist request usage, minute aggregates, USD model prices, and dashboard preferences in a dedicated SQLite database with WAL enabled.
+- Persist request usage, USD model prices, and dashboard preferences in a dedicated SQLite database with WAL enabled.
 - Review tokens, estimated cost, latency, TTFT, throughput, failures, and pricing coverage without replacing visible data during refreshes.
 
 ## Compatibility
 
-The plugin uses the CLIProxyAPI v8.1.12 SDK and requires CPA v8.1.12 or newer. This release provides the provider/model catalog, caller scope, usage trace IDs, and ownership of upstream model streams during plugin reload. The plugin requests the host's raw JSON management schema when available. Upgrade CPA before replacing the plugin library. The new library opens existing routes and usage databases in place.
+The plugin uses the CLIProxyAPI v8.1.12 SDK and requires CPA v8.1.12 or newer. This release provides the provider/model catalog, caller scope, usage trace IDs, and ownership of upstream model streams during plugin reload. The plugin requests the host's raw JSON management schema when available. Upgrade CPA before replacing the plugin library. Keep the same route configuration and `data_path` during a hot update.
 
 Build the plugin for the same operating system and architecture as CPA. A Go `c-shared` library is not portable across OS or CPU targets.
 
@@ -44,7 +44,6 @@ plugins:
       enabled: true
       priority: 100
       data_path: "/CLIProxyAPI/plugins/model-router.db"
-      retention_days: 365
       routes:
         - alias: auto
           strategy: priority
@@ -69,12 +68,13 @@ plugins:
 
 `plugins.enabled` and `plugins.configs.model-router.enabled` must both be true. The library basename must be exactly `model-router` with the host extension: `.so`, `.dylib`, or `.dll`.
 
-Only two usage-storage settings are supported:
+The only effective usage-storage setting is `data_path`:
 
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `data_path` | CPA `plugins/model-router.db` | Dedicated SQLite database path. Explicit relative paths resolve from the CPA process working directory. |
-| `retention_days` | `365` | UTC days of usage details, aggregates, and routing history to retain, from 1 through 3650. |
+
+Existing `retention_days` YAML is accepted but ignored. The fixed window is 30 days.
 
 `data_path` accepts filesystem paths, not `file://` URIs. On Windows, use a relative path such as `plugins/model-router.db`, an absolute path such as `D:/CLIProxyAPI/plugins/model-router.db`, or a single-quoted YAML path such as `'D:\CLIProxyAPI\plugins\model-router.db'`. Relative paths resolve from the CPA process working directory; do not add a slash before a Windows drive letter.
 
@@ -84,13 +84,17 @@ Version 0.4.0 opens the configured path as SQLite in WAL mode. When that path co
 
 Version 0.4.2 keeps configuration actions out of the way until the draft differs from the loaded CPA configuration. Version 0.4.1 added weighted ordered targets for round-robin routes; the weight is a manual outer-routing share, and CPA still selects the credential behind the chosen model.
 
-Every usage record received by the plugin is committed synchronously. On supported CPA versions, asynchronous native usage delivery survives request completion. Usage history, prices, and dashboard preferences therefore survive a normal CPA restart when the same database file remains mounted and writable. WAL allows an old and a new plugin generation to overlap while CPA hot-loads a compatible update. Retention deletes expired rows; SQLite may retain reusable pages, so high-volume installations should monitor the database file and choose retention based on request rate and available storage.
+The router keeps a rolling 30 days of usage in UTC. Prices, preferences and route configuration are independent of that window. Accepted usage and edits commit synchronously. Mount the entire database directory persistently.
+
+Routing continues during a live v0.7.1 update. The router verifies settings and reserves the legacy request sequence before it starts tracking in `<data_path>.router-upgrade-v1/usage.db`. Usage during preparation can be missed. Dashboard edits resume with tracking. Only reset stays locked while the router imports individual requests from the last 30 days in the background. The same process applies to a closed v0.4.0–v0.7.1 database.
+
+The dashboard reports skipped malformed requests and incomplete history. Invalid saved settings block activation. Keep the configured path, original files and entire `.router-upgrade-v1*` set together. See [verified open and recovery](docs/usage-tracking.md#verified-open-and-recovery) for checks, limits and retry instructions.
 
 ### Updating from v0.3.x
 
-The bbolt-to-SQLite transition is the only controlled interruption required by this plugin. Keep CPA running, stop new requests, and use CPA's plugin management update flow to unload and replace the loaded `model-router` library once. Do not delete `model-router.db`; it is the migration source. After the new library registers, verify that `<data_path>.bbolt-v1.bak` exists and that the Usage tracking page still shows the previous history. Future v0.4.x updates use SQLite WAL and can hot-load while generations overlap.
+The v0.3.x bbolt-to-SQLite transition requires a controlled interruption. Keep CPA running, stop new requests, and use CPA's plugin management update flow to unload and replace the loaded `model-router` library once. Do not delete `model-router.db`; it is the migration source. After the new library registers, verify that `<data_path>.bbolt-v1.bak` exists and that the Usage tracking page still shows the previous history.
 
-If migration reports a source-digest, corruption, or registration error, leave the marker and backup files in place and restore the previous artifact. The exact rollback is:
+If migration reports a source-digest, corruption, or registration error, leave the marker and backup files in place and restore the previous artifact. A v1 copying marker cannot establish ownership of a leftover staging file or an older marker temporary file. The router preserves those artifacts; inspect the complete offline set before a retry. Verified ready, backed-up and installed migration phases can still resume. The exact rollback is:
 
 ```bash
 cp -- "<data_path>.bbolt-v1.bak" "<data_path>"
@@ -137,7 +141,7 @@ Usage tracking stores one row for each delivered CPA record, including failed at
 
 The dashboard provides preset or custom time ranges, minute/hour/day trends, router/provider/source/tier/result filters, USD cost estimates, configurable columns, server-side sorting and pagination, and model pricing with optional models.dev synchronization. Both usage tables start at 50 rows, and Router model joins Provider, Source, Service tier, and Result in the hidden Usage breakdown defaults; existing saved column and page-size preferences remain authoritative. Token trends use packet columns, cost and efficiency use halo lines, and provider share uses a gapped donut. Every chart has stronger pointer and keyboard hover/focus states while preserving the existing tooltips and filter actions. Manual prices take precedence over synchronized catalog prices, and the pricing dialog closes after a successful save. Pricing units are USD per one million tokens; context tiers, service tiers, and cache accounting modes are supported.
 
-Refreshes keep the previous dashboard visible while three fenced requests load in parallel. Starting a newer refresh aborts the older one, and only the newest generation may update the page. Automatic refresh runs every 15 seconds only while Usage tracking is selected and the document is visible. Reset deletes usage history, aggregates, and routing activity. Prices and dashboard preferences are preserved.
+Refreshes keep the previous dashboard visible while the overview and both tables load from a single snapshot. Starting a newer refresh aborts the older one, and only the newest generation may update the page. Automatic refresh runs every 15 seconds only while Usage tracking is selected and the document is visible. Reset deletes usage history and routing activity. Prices and dashboard preferences are preserved.
 
 The plugin persists CPA's normalized `usage_plugin` record as its sole usage source. CPA supplies token counters, cache-read and cache-creation counters, timing, provider metadata, and failure state; the plugin only correlates the record to a routed or direct marker, persists it, and applies its local pricing and aggregation. A dispatch can appear in Routing activity even when CPA sends no usage callback.
 
@@ -307,11 +311,17 @@ make build
 
 `make build` writes the host-platform library to `dist/model-router.<ext>`. The default suite covers strict config parsing, priority and round-robin state, reconfiguration, failure classification, header sanitization, model rewriting, non-stream failover, stream boundaries, CPA usage attribution, persistence, pricing, management endpoints, the management page, and native RPC registration.
 
-Run the opt-in black-box test against a local CPA source checkout:
+### Integration fixtures
+
+Use clean, separate checkouts of [CPA v8.1.12](https://github.com/router-for-me/CLIProxyAPI/commit/1c0d1cd5fea1cb2aeda5a06358bf74ae9277a3cd) at `1c0d1cd5fea1cb2aeda5a06358bf74ae9277a3cd` and [Model Router v0.7.1](https://github.com/markhuangai/cpa-plugin-model-router/commit/5fc1bdc70047df08950ac3855b1af2fb69ea1357) at `5fc1bdc70047df08950ac3855b1af2fb69ea1357`. Download the [v0.7.1 release](https://github.com/markhuangai/cpa-plugin-model-router/releases/tag/v0.7.1) for your platform and extract the library beside the unchanged `model-router_0.7.1_<goos>_<goarch>.zip`. The suite verifies both files.
+
+Set absolute paths. For example, on Linux amd64:
 
 ```bash
-CPA_SOURCE=../CLIProxyAPI \
-  go test -tags=integration ./... -count=1 -v
+export CPA_SOURCE=/absolute/path/to/CLIProxyAPI
+export MODEL_ROUTER_V071_SOURCE=/absolute/path/to/model-router-v071
+export MODEL_ROUTER_RELEASE_BIN=/absolute/path/to/release/model-router.so
+go test -tags=integration ./... -count=1 -timeout=20m -v
 ```
 
 The black-box test builds CPA and the native plugin in a temporary directory, starts logical providers on a local mock OpenAI-compatible server, loads the library through CPA, and verifies all of the following without real provider credentials. Public CI runs it against the minimum supported CPA v8.1.12 commit:

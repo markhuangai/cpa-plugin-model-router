@@ -42,6 +42,28 @@ const keyEl=document.getElementById('management-key');
 const connectEl=document.getElementById('connect');
 const authNoteEl=document.getElementById('auth-note');
 const workspaceEl=document.getElementById('workspace');
+const migrationAlert=document.getElementById('migration-alert');
+let migrationTimer;
+function showStorageStatus({message,locked,pending}){
+  migrationAlert.textContent=message;
+  document.getElementById('usage-reset').disabled=locked||pending;
+  if(locked&&!workspaceEl.inert){
+    document.querySelectorAll('dialog[open]').forEach(dialog=>dialog.close());
+    migrationAlert.scrollIntoView({block:'nearest'});
+  }
+  workspaceEl.inert=locked;
+  clearTimeout(migrationTimer);
+  if((locked||pending)&&!workspaceEl.hidden)migrationTimer=window.setTimeout(checkMigration,3000);
+}
+async function checkMigration(){
+  try{
+    const status=await requestManagementJSON(USAGE_API+'/status',{cache:'no-store'});
+    if(typeof status.locked!=='boolean'||typeof status.pending!=='boolean')throw new Error('Invalid storage status');
+    showStorageStatus(status);
+  }catch{
+    showStorageStatus({message:'Unable to confirm storage status. Reconnecting…',locked:workspaceEl.inert,pending:true});
+  }
+}
 const enabledEl=document.getElementById('plugin-enabled');
 const priorityEl=document.getElementById('plugin-priority');
 const saveStateEl=document.getElementById('save-state');
@@ -232,7 +254,7 @@ const PLUGIN_ROOT='/v0/management/plugins/model-router';
 const PLUGIN_LIST='/v8/management/plugins';
 const SCOPED_ROOT='/v8/management/plugin-routes/model-router';
 const pluginMethods=new Map([
-  ['GET',new Set(['catalog','activity','activity/detail','usage/dashboard','usage/overview','usage/groups','usage/requests','usage/prices','usage/preferences'])],
+  ['GET',new Set(['catalog','activity','activity/detail','usage/status','usage/dashboard','usage/overview','usage/groups','usage/requests','usage/prices','usage/preferences'])],
   ['POST',new Set(['validate','usage/prices/sync','usage/reset'])],
   ['PUT',new Set(['usage/prices','usage/preferences'])]
 ]);
@@ -389,7 +411,12 @@ function copyResponseMetadata(response,meta,fields){
 async function readManagementResponse(response){
   const text=await response.text();
   if(!text)return {};
-  try{return JSON.parse(text)}catch(_error){return {message:text}}
+  let payload;
+  try{payload=JSON.parse(text)}catch(_error){return {message:text}}
+  if(response.status===423&&['migration_locked','history_pending'].includes(payload?.error)){
+    showStorageStatus({message:payload.message,locked:payload.error==='migration_locked',pending:true});
+  }
+  return payload;
 }
 async function directRequest(url,key,options,metadata){
   const headers=Object.assign({Accept:'application/json'},options.headers||{});
@@ -631,6 +658,7 @@ async function requestManagementJSON(url,options={},metadata={}){
   const operation=Number.isSafeInteger(metadata.operation_id)&&metadata.operation_id>0?metadata.operation_id:++operationSequence;
   const context=currentManagementContext(operation);
   const method=String(options.method??'GET').toUpperCase(),route=routeInfo(url,method);
+  if(workspaceEl.inert&&method!=='GET')throw Object.assign(new Error(migrationAlert.textContent),{status:423});
   if(context.mode==='direct'){
     if(!route)throw new Error('Unknown Model Router management route.');
     const key=directManagementKey();

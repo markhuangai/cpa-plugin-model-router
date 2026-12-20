@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"strings"
@@ -57,6 +58,7 @@ func modelRouterManagementRegistration() managementRegistrationResponse {
 			{Method: http.MethodGet, Path: "/plugins/" + pluginID + "/catalog", Description: "Read registered CPA provider and model pairs."},
 			{Method: http.MethodGet, Path: "/plugins/" + pluginID + "/activity", Description: "List live or historical routing activity."},
 			{Method: http.MethodGet, Path: "/plugins/" + pluginID + "/activity/detail", Description: "Read a routing timeline with linked usage."},
+			{Method: http.MethodGet, Path: "/plugins/" + pluginID + "/usage/status", Description: "Read tracking, migration and editing status."},
 			{Method: http.MethodGet, Path: "/plugins/" + pluginID + "/usage/dashboard", Description: "Read usage summaries and both tables from one snapshot."},
 			{Method: http.MethodGet, Path: "/plugins/" + pluginID + "/usage/overview", Description: "Read usage summaries, trends, costs, and model breakdowns."},
 			{Method: http.MethodGet, Path: "/plugins/" + pluginID + "/usage/groups", Description: "Read paginated usage dimension groups."},
@@ -66,7 +68,7 @@ func modelRouterManagementRegistration() managementRegistrationResponse {
 			{Method: http.MethodPost, Path: "/plugins/" + pluginID + "/usage/prices/sync", Description: "Synchronize CPA model prices from models.dev."},
 			{Method: http.MethodGet, Path: "/plugins/" + pluginID + "/usage/preferences", Description: "Read usage dashboard preferences."},
 			{Method: http.MethodPut, Path: "/plugins/" + pluginID + "/usage/preferences", Description: "Persist usage dashboard preferences."},
-			{Method: http.MethodPost, Path: "/plugins/" + pluginID + "/usage/reset", Description: "Clear usage aggregates and request history while preserving prices and preferences."},
+			{Method: http.MethodPost, Path: "/plugins/" + pluginID + "/usage/reset", Description: "Clear request history and routing activity while preserving prices and preferences."},
 		},
 		Resources: []resourceRoute{{
 			Path:        "/config",
@@ -76,8 +78,41 @@ func modelRouterManagementRegistration() managementRegistrationResponse {
 	}
 }
 
+func (u *usageUpgrade) lockMessage() string {
+	if u == nil {
+		return "Storage is switching. Tracking and edits are paused."
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if hasSQLiteCorruptionEvidence(u.failure) {
+		return usageCorruptionWarning
+	}
+	if errors.Is(u.failure, errCriticalSQLiteState) {
+		return "Stored settings or database layout are invalid. Tracking and edits are paused. Repair the original database and reload the plugin."
+	}
+	if u.failure != nil || u.stopped {
+		return "Migration stopped. Tracking and edits remain paused. Check model_router.storage.migration for operation " + u.id + ", fix the cause and reload with the same data_path."
+	}
+	return "Migration in progress. Tracking and edits are paused. Editing will resume when settings are ready."
+}
+
 func handleModelRouterManagement(plugin *modelRouterPlugin, request pluginapi.ManagementRequest) pluginapi.ManagementResponse {
 	path := strings.TrimRight(strings.TrimSpace(request.Path), "/")
+	if path == modelRouterUsageBasePath+"/status" && request.Method == http.MethodGet {
+		return modelRouterJSONResponse(http.StatusOK, plugin.storageStatus())
+	}
+	if plugin != nil && path != modelRouterDashboardPath && path != modelRouterManagementPath+"/catalog" {
+		status := plugin.storageStatus()
+		if status.Pending && path == modelRouterUsageBasePath+"/reset" {
+			return modelRouterJSONResponse(http.StatusLocked, map[string]string{"error": "history_pending", "message": status.Message})
+		}
+		if status.Locked || plugin.store != nil && !plugin.store.admit() {
+			return modelRouterJSONResponse(http.StatusLocked, map[string]string{"error": "migration_locked", "message": status.Message})
+		}
+		if plugin.store != nil {
+			defer plugin.store.admissions.RUnlock()
+		}
+	}
 	if strings.HasPrefix(path, modelRouterUsageBasePath+"/") {
 		return handleUsageManagement(plugin, path, request)
 	}
@@ -110,6 +145,11 @@ func handleModelRouterManagement(plugin *modelRouterPlugin, request pluginapi.Ma
 				"message": configDashboardError.Error(),
 			})
 		}
+		body := bytes.Clone(configDashboardHTML)
+		if status := plugin.storageStatus(); status.Message != "" {
+			const alert = `<div id="migration-alert" role="alert">`
+			body = bytes.Replace(body, []byte(alert), []byte(alert+html.EscapeString(status.Message)), 1)
+		}
 		return pluginapi.ManagementResponse{
 			StatusCode: http.StatusOK,
 			Headers: http.Header{
@@ -119,7 +159,7 @@ func handleModelRouterManagement(plugin *modelRouterPlugin, request pluginapi.Ma
 				"Referrer-Policy":         {"no-referrer"},
 				"X-Content-Type-Options":  {"nosniff"},
 			},
-			Body: append([]byte(nil), configDashboardHTML...),
+			Body: body,
 		}
 	case modelRouterValidationPath:
 		if !strings.EqualFold(request.Method, http.MethodPost) {

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,8 +18,6 @@ const (
 	routeStrategyPriority   = "priority"
 	routeStrategyRoundRobin = "round-robin"
 	defaultCooldownSeconds  = 60
-	defaultRetentionDays    = 365
-	maxRetentionDays        = 3650
 	defaultTargetWeight     = 1
 	maxTargetWeight         = 1_000_000
 )
@@ -69,7 +66,6 @@ type modelRouteYAML struct {
 type routerConfig struct {
 	Enabled            bool
 	DataPath           string
-	RetentionDays      int
 	Routes             []modelRoute
 	FallbackOnStatus   []int
 	NoFallbackOnStatus []int
@@ -97,7 +93,7 @@ type routerConfigYAML struct {
 	Priority      int                 `yaml:"priority,omitempty"`
 	Store         yaml.Node           `yaml:"store,omitempty"`
 	DataPath      string              `yaml:"data_path,omitempty"`
-	RetentionDays *int                `yaml:"retention_days,omitempty"`
+	RetentionDays yaml.Node           `yaml:"retention_days,omitempty"` // legacy, deliberately ignored
 	Routes        *[]modelRouteYAML   `yaml:"routes,omitempty"`
 	LegacyRoutes  *[]modelRouteYAML   `yaml:"model-routes,omitempty"`
 	Fallback      *fallbackConfigYAML `yaml:"fallback,omitempty"`
@@ -122,20 +118,15 @@ func decodeRouterConfig(raw []byte) (routerConfig, error) {
 	if wire.Routes != nil && wire.LegacyRoutes != nil {
 		return routerConfig{}, errors.New("model-router config must not contain both routes and model-routes")
 	}
-	dataPath := strings.TrimSpace(wire.DataPath)
+	rawDataPath := wire.DataPath
+	dataPath := strings.TrimSpace(rawDataPath)
 	if dataPath == "" {
 		dataPath = defaultDataPathResolver()
+		rawDataPath = dataPath
 	}
-	absoluteDataPath, err := filepath.Abs(filepath.Clean(dataPath))
+	absoluteDataPath, err := resolveUsageInputAbsolutePath(rawDataPath, dataPath)
 	if err != nil {
 		return routerConfig{}, fmt.Errorf("resolve data_path: %w", err)
-	}
-	retentionDays := defaultRetentionDays
-	if wire.RetentionDays != nil {
-		retentionDays = *wire.RetentionDays
-	}
-	if retentionDays < 1 || retentionDays > maxRetentionDays {
-		return routerConfig{}, fmt.Errorf("retention_days must be between 1 and %d", maxRetentionDays)
 	}
 	enabled := true
 	if wire.Enabled != nil {
@@ -214,7 +205,6 @@ func decodeRouterConfig(raw []byte) (routerConfig, error) {
 	return routerConfig{
 		Enabled:            enabled,
 		DataPath:           absoluteDataPath,
-		RetentionDays:      retentionDays,
 		Routes:             routes,
 		FallbackOnStatus:   fallbackOnStatus,
 		NoFallbackOnStatus: noFallbackOnStatus,

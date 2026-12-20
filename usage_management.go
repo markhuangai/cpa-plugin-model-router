@@ -14,6 +14,44 @@ import (
 
 const maxPriceRequestBytes = 2 << 20
 
+type storageStatus struct {
+	Message string `json:"message"`
+	Locked  bool   `json:"locked"`
+	Pending bool   `json:"pending"`
+}
+
+func (p *modelRouterPlugin) storageStatus() storageStatus {
+	if p == nil {
+		return storageStatus{}
+	}
+	if p.store != nil && p.store.corrupt() {
+		return storageStatus{Message: usageCorruptionWarning, Locked: true}
+	}
+	if p.upgrade != nil || p.quiesced.Load() {
+		return storageStatus{Message: p.upgrade.lockMessage(), Locked: true}
+	}
+	u := p.history
+	if u == nil {
+		return storageStatus{}
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	var status storageStatus
+	switch u.phase {
+	case "complete":
+	case "partial":
+		status.Message = "Legacy history is incomplete. The old database is damaged. New usage is being recorded."
+	case "failed":
+		return storageStatus{Message: "History import stopped. Fix the storage issue and reload the plugin to retry. Usage reset is paused.", Pending: true}
+	default:
+		return storageStatus{Message: fmt.Sprintf("Importing history. %d requests copied. Tracking and editing are available. Usage reset is paused.", u.copied), Pending: true}
+	}
+	if u.skipped > 0 {
+		status.Message = strings.TrimSpace(fmt.Sprintf("%s History import skipped %d malformed requests.", status.Message, u.skipped))
+	}
+	return status
+}
+
 func handleUsageManagement(plugin *modelRouterPlugin, path string, request pluginapi.ManagementRequest) pluginapi.ManagementResponse {
 	if plugin == nil || plugin.store == nil {
 		return modelRouterJSONResponse(http.StatusServiceUnavailable, map[string]string{"error": "usage_storage_unavailable", "message": "usage storage is not initialized"})
@@ -43,6 +81,7 @@ func handleUsageManagement(plugin *modelRouterPlugin, path string, request plugi
 		if err != nil {
 			return usageStorageError(err)
 		}
+		result.Overview.StorageError = strings.TrimSpace(result.Overview.StorageError + " " + plugin.storageStatus().Message)
 		return modelRouterJSONResponse(http.StatusOK, result)
 	case modelRouterUsageBasePath + "/overview":
 		if !strings.EqualFold(request.Method, http.MethodGet) {
@@ -60,6 +99,7 @@ func handleUsageManagement(plugin *modelRouterPlugin, path string, request plugi
 		if err != nil {
 			return usageStorageError(err)
 		}
+		overview.StorageError = strings.TrimSpace(overview.StorageError + " " + plugin.storageStatus().Message)
 		return modelRouterJSONResponse(http.StatusOK, overview)
 	case modelRouterUsageBasePath + "/groups":
 		if !strings.EqualFold(request.Method, http.MethodGet) {
@@ -233,23 +273,32 @@ func handleUsageReset(plugin *modelRouterPlugin, request pluginapi.ManagementReq
 	return modelRouterJSONResponse(http.StatusOK, map[string]any{"reset": true})
 }
 
+func parseUsageFilterTime(field, raw string) (time.Time, error) {
+	stamp, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("%s must be RFC3339", field)
+	}
+	if err := validateUsageTimestamp(field, stamp); err != nil {
+		return time.Time{}, err
+	}
+	return stamp.UTC(), nil
+}
+
 func parseUsageFilter(query map[string][]string) (usageFilter, error) {
 	now := time.Now().UTC()
 	filter := usageFilter{From: now.Add(-24 * time.Hour), To: now}
 	var err error
 	if raw := strings.TrimSpace(firstQuery(query, "from")); raw != "" {
-		filter.From, err = time.Parse(time.RFC3339, raw)
+		filter.From, err = parseUsageFilterTime("from", raw)
 		if err != nil {
-			return usageFilter{}, fmt.Errorf("from must be RFC3339")
+			return usageFilter{}, err
 		}
-		filter.From = filter.From.UTC()
 	}
 	if raw := strings.TrimSpace(firstQuery(query, "to")); raw != "" {
-		filter.To, err = time.Parse(time.RFC3339, raw)
+		filter.To, err = parseUsageFilterTime("to", raw)
 		if err != nil {
-			return usageFilter{}, fmt.Errorf("to must be RFC3339")
+			return usageFilter{}, err
 		}
-		filter.To = filter.To.UTC()
 	}
 	if !filter.From.Before(filter.To) {
 		return usageFilter{}, errors.New("from must be earlier than to")

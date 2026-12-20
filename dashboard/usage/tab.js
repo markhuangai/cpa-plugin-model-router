@@ -163,7 +163,7 @@ async function refreshUsage(resetOffsets=false,scope='all'){
     }
     const updated=new Date(result.generated_at);
     const updatedText=Number.isNaN(updated.getTime())?'now':updated.toLocaleTimeString();
-    const storageError=usageState.overview&&usageState.overview.storage_error;
+    const storageError=result.storage_error||usageState.overview?.storage_error;
     setUsageStatus(range.label+' · updated '+updatedText+(storageError?' · storage warning: '+storageError:''),storageError?'error':'info');
     usageLiveEl.hidden=false;
   }catch(error){

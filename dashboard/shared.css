@@ -293,6 +293,18 @@ h1 {
 .auth-row button:active:not(:disabled), .primary:active:not(:disabled) { transform: scale(.98); }
 .auth-note { min-height: 18px; margin: 8px 0 0; color: var(--text-secondary); font-size: 12px; line-height: 1.4; }
 .auth-note[data-tone="error"] { color: var(--failure-badge-text); }
+#migration-alert:empty { display: none; }
+#migration-alert {
+  margin-bottom: 18px;
+  padding: 14px 18px;
+  border: 1px solid var(--warning-border);
+  border-radius: 10px;
+  background: var(--warning-bg);
+  color: var(--warning-text);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.workspace[inert] { opacity: .6; }
 .workspace[hidden] { display: none; }
 .workspace-sheet {
   display: flex;

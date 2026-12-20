@@ -6,11 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/mattn/go-sqlite3"
 	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
+	"runtime"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -139,6 +143,8 @@ func nativeDiagnosticsAvailable() bool {
 	return modelRouterABIState.hostAttached
 }
 
+var diagnosticCode = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$`)
+
 func diagnosticErrorFields(err error) map[string]any {
 	fields := map[string]any{}
 	if err == nil {
@@ -146,14 +152,62 @@ func diagnosticErrorFields(err error) map[string]any {
 	}
 	fields["error_kind"] = fmt.Sprintf("%T", err)
 	fields["status_code"] = statusFromError(err)
-	fields["error_code"] = codeFromError(err, "")
-	if errors.Is(err, context.Canceled) {
-		fields["cause"] = "cancelled"
-	} else if errors.Is(err, context.DeadlineExceeded) {
-		fields["cause"] = "deadline_exceeded"
-	} else {
-		fields["cause"] = "operation_failed"
+	// Codes emitted by the local route layer are identifiers, not messages.
+	code := codeFromError(err, "")
+	if len(code) <= 64 && diagnosticCode.MatchString(code) && !hasCredentialPrefix(code) {
+		fields["error_code"] = code
 	}
+	cause, action := "operation_failed", "inspect_operation"
+	var sq sqlite3.Error
+	var sqp *sqlite3.Error
+	if errors.As(err, &sq) || (errors.As(err, &sqp) && sqp != nil) {
+		if sqp != nil {
+			sq = *sqp
+		}
+		fields["sqlite_code"], fields["sqlite_extended_code"] = int(sq.Code), int(sq.ExtendedCode)
+		switch sq.Code {
+		case sqlite3.ErrCorrupt:
+			cause, action = "database_corrupt", "reopen_for_verification"
+		case sqlite3.ErrNotADB:
+			cause, action = "unrecognized_format", "inspect_store_before_retry"
+		case sqlite3.ErrFull:
+			cause, action = "disk_full", "restore_free_space"
+		case sqlite3.ErrBusy, sqlite3.ErrLocked:
+			cause, action = "contention", "retry_after_owner_stops"
+		case sqlite3.ErrIoErr:
+			cause, action = "io_failure", "inspect_storage"
+		case sqlite3.ErrPerm, sqlite3.ErrReadonly, sqlite3.ErrAuth:
+			cause, action = "permission_denied", "check_permissions"
+		case sqlite3.ErrCantOpen:
+			cause, action = "cannot_open", "inspect_store_before_retry"
+		}
+	} else {
+		switch {
+		case errors.Is(err, context.Canceled):
+			cause, action = "cancelled", "none"
+		case errors.Is(err, context.DeadlineExceeded):
+			cause, action = "deadline_exceeded", "inspect_operation"
+		case errors.Is(err, errUsageOwnerBusy):
+			cause, action = "ownership_contended", "retry_after_owner_stops"
+		case errors.Is(err, errUsageOwnerIdentity):
+			cause, action = "identity_mismatch", "inspect_store_before_retry"
+		case errors.Is(err, errUsageOwnerClose):
+			cause, action = "close_uncertain", "restart_and_inspect"
+		case errors.Is(err, os.ErrPermission):
+			cause, action = "permission_denied", "check_permissions"
+		case errors.Is(err, syscall.ENOSPC) || (runtime.GOOS == "windows" && (errors.Is(err, syscall.Errno(112)) || errors.Is(err, syscall.Errno(39)))):
+			cause, action = "disk_full", "restore_free_space"
+		case errors.Is(err, syscall.EIO):
+			cause, action = "io_failure", "inspect_storage"
+		case errors.Is(err, os.ErrNotExist):
+			cause, action = "not_found", "inspect_store_before_retry"
+		case errors.Is(err, syscall.ENOTDIR):
+			cause, action = "not_directory", "check_store_directory"
+		case isSQLiteCorruption(err):
+			cause, action = "history_invalid", "reopen_for_verification"
+		}
+	}
+	fields["cause"], fields["next_action"] = cause, action
 	return fields
 }
 
@@ -225,6 +279,8 @@ func logUsageRecord(record pluginapi.UsageRecord, stored storedUsageRecord, attr
 	level := "debug"
 	fields := diagnosticErrorFields(err)
 	switch {
+	case errors.Is(err, errUsageHistoryExpired):
+		fields["outcome"] = "skipped"
 	case errors.Is(err, errUsageHistoryCleared):
 		fields["outcome"] = "skipped"
 	case err == nil:
@@ -241,7 +297,10 @@ func logUsageRecord(record pluginapi.UsageRecord, stored storedUsageRecord, attr
 	fields["attempt"] = stored.RouteAttempt
 	fields["attribution"] = stored.Attribution
 	fields["reason"] = attribution.Reason
-	if errors.Is(err, errUsageHistoryCleared) {
+	if errors.Is(err, errUsageHistoryExpired) {
+		fields["reason"] = "outside_retention"
+		fields["next_action"] = "none"
+	} else if errors.Is(err, errUsageHistoryCleared) {
 		fields["reason"] = "history_cleared"
 	}
 	fields["router_model"] = diagnosticModelName(stored.RouterModel, record.APIKey)

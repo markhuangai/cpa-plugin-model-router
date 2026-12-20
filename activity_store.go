@@ -14,6 +14,8 @@ const (
 	activityLease     = 20 * time.Second
 )
 
+const activityUsageSequenceDDL = `CREATE INDEX IF NOT EXISTS route_activity_usage_sequence ON route_activity_usage(sequence)`
+
 var activitySchema = []string{
 	`CREATE TABLE IF NOT EXISTS route_activity_owners (
 		id TEXT PRIMARY KEY, heartbeat_ns INTEGER NOT NULL
@@ -33,23 +35,23 @@ var activitySchema = []string{
 		attempt INTEGER NOT NULL, sequence INTEGER NOT NULL REFERENCES requests(sequence) ON DELETE CASCADE,
 		PRIMARY KEY (operation_id, sequence)
 	)`,
+	activityUsageSequenceDDL,
 }
 
 type activityOwner struct {
-	id     string
-	db     *sql.DB
-	active int
-	stop   chan struct{}
-	done   chan struct{}
+	storage *usageDatabaseHandle
+	id      string
+	db      *sql.DB
+	active  int
+	stop    chan struct{}
+	done    chan struct{}
 }
 
 type routeActivity struct {
-	store         *usageStore
-	owner         *activityOwner
-	id            string
-	path          string
-	retentionDays int
-	ordinal       int
+	store   *usageStore
+	owner   *activityOwner
+	id      string
+	ordinal int
 }
 
 type activityEvent struct {
@@ -88,24 +90,45 @@ type activityUsage struct {
 }
 
 type activityDetail struct {
+	StorageError string `json:"storage_error,omitempty"`
 	activitySummary
 	Events []activityEvent `json:"events"`
 	Usage  []activityUsage `json:"usage"`
 }
 
-func (store *usageStore) beginActivity(id, route string, stream bool, started time.Time) (*routeActivity, error) {
-	if store == nil {
+func (store *usageStore) beginActivity(id, route string, stream bool, started time.Time) (_ *routeActivity, err error) {
+	if store == nil || !store.admit() {
 		return nil, nil
 	}
+	defer store.admissions.RUnlock()
 	store.mu.Lock()
 	defer store.mu.Unlock()
+	g := store.current.Load()
+	defer func() { g.noteError(err) }()
 	if store.db == nil {
 		return nil, errors.New("usage database is closed")
+	}
+	if store.corrupt() {
+		return nil, errInvalidSQLiteHistory
 	}
 	owner := store.activityOwners[store.db]
 	newOwner := owner == nil
 	if newOwner {
-		owner = &activityOwner{id: rand.Text(), db: store.db, stop: make(chan struct{}), done: make(chan struct{})}
+		g := store.current.Load()
+		if g == nil {
+			return nil, errUsageOwnerClose
+		}
+		g.retain()
+		owner = &activityOwner{id: rand.Text(), db: store.db, storage: g, stop: make(chan struct{}), done: make(chan struct{})}
+		registerRetainedActivityOwner(owner)
+		// Publish protection before the SQL row can commit (even when the
+		// first heartbeat is delayed); unwind all fences on failure.
+		defer func() {
+			if owner.active == 0 {
+				unregisterRetainedActivityOwner(owner)
+				_ = g.release()
+			}
+		}()
 	}
 
 	tx, err := store.db.Begin()
@@ -114,15 +137,12 @@ func (store *usageStore) beginActivity(id, route string, stream bool, started ti
 	}
 	defer tx.Rollback()
 	if newOwner {
-		if _, err := tx.Exec(`INSERT INTO route_activity_owners VALUES (?, ?)`, owner.id, started.UnixNano()); err != nil {
+		if _, err := tx.Exec(`INSERT INTO route_activity_owners(id, heartbeat_ns) VALUES (?, ?)`, owner.id, started.UnixNano()); err != nil {
 			return nil, err
 		}
 	}
 	if _, err := tx.Exec(`INSERT INTO route_activity(id, owner_id, start_ns, route, stream) VALUES (?, ?, ?, ?, ?)`,
 		id, owner.id, started.UnixNano(), route, stream); err != nil {
-		return nil, err
-	}
-	if err := pruneSQLiteTransaction(tx, store.retentionDays, started, false); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -136,7 +156,7 @@ func (store *usageStore) beginActivity(id, route string, stream bool, started ti
 		go owner.heartbeat()
 	}
 	owner.active++
-	return &routeActivity{store: store, owner: owner, id: id, path: store.path, retentionDays: store.retentionDays}, nil
+	return &routeActivity{store: store, owner: owner, id: id}, nil
 }
 
 func (owner *activityOwner) heartbeat() {
@@ -148,7 +168,11 @@ func (owner *activityOwner) heartbeat() {
 		case <-owner.stop:
 			return
 		case <-ticker.C:
+			if owner.storage.warning.Load() {
+				return
+			}
 			if _, err := owner.db.Exec(`UPDATE route_activity_owners SET heartbeat_ns = ? WHERE id = ?`, time.Now().UnixNano(), owner.id); err != nil {
+				owner.storage.noteError(err)
 				fields := diagnosticErrorFields(err)
 				fields["owner_id"] = owner.id
 				logModelRouterEvent("", "warn", "model_router.route.heartbeat_failed", fields)
@@ -161,13 +185,21 @@ func (activity *routeActivity) append(event activityEvent) error {
 	if activity == nil {
 		return nil
 	}
+	if !activity.store.admit() {
+		return nil
+	}
+	defer activity.store.admissions.RUnlock()
+	if activity.owner.storage.warning.Load() {
+		return errInvalidSQLiteHistory
+	}
 	activity.ordinal++
 	payload, err := json.Marshal(event)
 	if err != nil {
 		return err
 	}
-	_, err = activity.owner.db.Exec(`INSERT INTO route_activity_events SELECT id, ?, ? FROM route_activity WHERE id = ?`,
+	_, err = activity.owner.db.Exec(`INSERT INTO route_activity_events(operation_id, ordinal, payload) SELECT id, ?, ? FROM route_activity WHERE id = ?`,
 		activity.ordinal, payload, activity.id)
+	activity.owner.storage.noteError(err)
 	return err
 }
 
@@ -175,8 +207,16 @@ func (activity *routeActivity) finish(outcome string, now time.Time) error {
 	if activity == nil {
 		return nil
 	}
+	if !activity.store.admit() {
+		return nil
+	}
+	defer activity.store.admissions.RUnlock()
 	defer activity.release()
+	if activity.owner.storage.warning.Load() {
+		return errInvalidSQLiteHistory
+	}
 	_, err := activity.owner.db.Exec(`UPDATE route_activity SET finish_ns = ?, outcome = ? WHERE id = ?`, now.UnixNano(), outcome, activity.id)
+	activity.owner.storage.noteError(err)
 	return err
 }
 
@@ -189,25 +229,35 @@ func (activity *routeActivity) release() {
 		return
 	}
 	delete(store.activityOwners, owner.db)
-	retired := store.db != owner.db
 	close(owner.stop)
-	// A reconfiguration must see the owner until the heartbeat stops using the database.
-	<-owner.done
-	_, err := owner.db.Exec(`DELETE FROM route_activity_owners WHERE id = ?`, owner.id)
-	if retired {
-		err = errors.Join(err, owner.db.Close())
-	}
 	store.mu.Unlock()
-	if err != nil {
+	if err := owner.releaseStorage(); err != nil {
 		fields := diagnosticErrorFields(err)
 		fields["owner_id"], fields["operation_id"] = owner.id, activity.id
 		logModelRouterEvent("", "warn", "model_router.route.owner_cleanup_failed", fields)
 	}
 }
 
+func (owner *activityOwner) releaseStorage() error {
+	// Its own storage reference stays held after reconfiguration or store.Close.
+	// Do not hold store.mu while waiting for a heartbeat or emitting callbacks.
+	<-owner.done
+	var err error
+	if !owner.storage.warning.Load() {
+		_, err = owner.db.Exec(`DELETE FROM route_activity_owners WHERE id = ?`, owner.id)
+		owner.storage.noteError(err)
+	}
+	unregisterRetainedActivityOwner(owner)
+	return errors.Join(err, owner.storage.release())
+}
+
+// SQL argument order: latest lease cutoff, locally admitted owners. The explicit
+// active set protects a live operation even if a DB heartbeat was delayed.
+const activeOwnerPredicate = `(COALESCE(typeof(o.heartbeat_ns)='integer' AND o.heartbeat_ns > 0 AND o.heartbeat_ns >= ?, 0) OR a.owner_id IN (SELECT value FROM json_each(?)))`
+const liveActivityPredicate = `(a.finish_ns IS NULL AND ` + activeOwnerPredicate + `)`
 const activitySummaryQuery = `SELECT a.id, a.start_ns, a.finish_ns, a.route, a.stream,
 	CASE WHEN a.finish_ns IS NOT NULL THEN a.outcome
-		WHEN o.heartbeat_ns >= ? THEN 'live' ELSE 'unknown' END
+		WHEN ` + activeOwnerPredicate + ` THEN 'live' ELSE 'unknown' END
 	FROM route_activity a LEFT JOIN route_activity_owners o ON o.id = a.owner_id`
 
 func scanActivitySummary(row interface{ Scan(...any) error }) (activitySummary, error) {
@@ -231,16 +281,18 @@ type activityPage struct {
 func (store *usageStore) listActivity(live bool, offset, limit int, now time.Time) (activityPage, error) {
 	page := activityPage{Items: make([]activitySummary, 0)}
 	ctx := context.Background()
-	err := store.readSnapshot(func(conn *sql.Conn, _ int) error {
-		cutoff := now.Add(-activityLease).UnixNano()
-		filter := ` WHERE a.finish_ns IS NOT NULL OR o.heartbeat_ns IS NULL OR o.heartbeat_ns < ?`
+	err := store.readSnapshot(func(conn *sql.Conn) error {
+		lease, owners := now.Add(-activityLease).UnixNano(), retainedActivityOwnerJSON(store.db)
+		filter := ` WHERE NOT ` + liveActivityPredicate + ` AND a.start_ns >= ?`
+		args := []any{lease, owners, usageRetentionCutoff(now).UnixNano()}
 		if live {
-			filter = ` WHERE a.finish_ns IS NULL AND o.heartbeat_ns >= ?`
+			filter, args = ` WHERE `+liveActivityPredicate, args[:2]
 		}
-		if err := conn.QueryRowContext(ctx, `SELECT count(*) FROM route_activity a LEFT JOIN route_activity_owners o ON o.id = a.owner_id`+filter, cutoff).Scan(&page.Total); err != nil {
+		if err := conn.QueryRowContext(ctx, `SELECT count(*) FROM route_activity a LEFT JOIN route_activity_owners o ON o.id = a.owner_id`+filter, args...).Scan(&page.Total); err != nil {
 			return err
 		}
-		rows, err := conn.QueryContext(ctx, activitySummaryQuery+filter+` ORDER BY a.start_ns DESC, a.id DESC LIMIT ? OFFSET ?`, cutoff, cutoff, limit, offset)
+		args = append(append([]any{lease, owners}, args...), limit, offset)
+		rows, err := conn.QueryContext(ctx, activitySummaryQuery+filter+` ORDER BY a.start_ns DESC, a.id DESC LIMIT ? OFFSET ?`, args...)
 		if err != nil {
 			return err
 		}
@@ -260,9 +312,11 @@ func (store *usageStore) listActivity(live bool, offset, limit int, now time.Tim
 func (store *usageStore) activityDetail(id string, now time.Time) (activityDetail, error) {
 	detail := activityDetail{Events: make([]activityEvent, 0), Usage: make([]activityUsage, 0)}
 	ctx := context.Background()
-	err := store.readSnapshot(func(conn *sql.Conn, _ int) error {
+	err := store.readSnapshot(func(conn *sql.Conn) error {
 		var err error
-		detail.activitySummary, err = scanActivitySummary(conn.QueryRowContext(ctx, activitySummaryQuery+` WHERE a.id = ?`, now.Add(-activityLease).UnixNano(), id))
+		lease, owners, cutoff := now.Add(-activityLease).UnixNano(), retainedActivityOwnerJSON(store.db), usageRetentionCutoff(now).UnixNano()
+		detail.activitySummary, err = scanActivitySummary(conn.QueryRowContext(ctx, activitySummaryQuery+
+			` WHERE a.id = ? AND (a.start_ns >= ? OR `+liveActivityPredicate+`)`, lease, owners, id, cutoff, lease, owners))
 		if err != nil {
 			return err
 		}
@@ -284,28 +338,29 @@ func (store *usageStore) activityDetail(id string, now time.Time) (activityDetai
 			}
 			if err := json.Unmarshal(raw, &event); err != nil {
 				events.Close()
-				return err
+				return invalidRetentionData("decode stored route event")
 			}
 			detail.Events = append(detail.Events, event)
 		}
 		if err := events.Err(); err != nil {
 			return err
 		}
-		rows, err := conn.QueryContext(ctx, `SELECT u.attempt, r.payload FROM route_activity_usage u
-			JOIN requests r ON r.sequence = u.sequence WHERE u.operation_id = ? ORDER BY u.attempt, u.sequence`, id)
+		rows, err := conn.QueryContext(ctx, `SELECT u.attempt,r.sequence,r.requested_at_ns,r.payload FROM route_activity_usage u
+			JOIN requests r ON r.sequence = u.sequence WHERE u.operation_id = ? AND r.requested_at_ns >= ? ORDER BY u.attempt, u.sequence`, id, cutoff)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
-			var raw []byte
+			var seq, stamp, payload any
 			var row activityUsage
-			if err := rows.Scan(&row.Attempt, &raw); err != nil {
+			if err := rows.Scan(&row.Attempt, &seq, &stamp, &payload); err != nil {
 				return err
 			}
-			var record storedUsageRecord
-			if err := json.Unmarshal(raw, &record); err != nil {
-				return err
+			record, ok := decodeStoredUsage(seq, stamp, payload)
+			if !ok {
+				detail.StorageError = "Skipped malformed linked usage."
+				continue
 			}
 			row.Provider = diagnosticModelName(record.Provider, "")
 			row.ExecutorType = diagnosticModelName(record.ExecutorType, "")

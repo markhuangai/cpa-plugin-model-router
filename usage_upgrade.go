@@ -1,0 +1,217 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"os"
+	"sync"
+	"sync/atomic"
+)
+
+type usageUpgrade struct {
+	mu                    sync.Mutex
+	id, source, phase     string
+	verified              *usageImport
+	failure, admissionErr error
+	cancel                context.CancelFunc
+	done                  chan struct{}
+	stopped               bool
+	original              os.FileInfo
+	sourceErr             error
+	copied, skipped       int64
+}
+
+func upgradeDirectory(path string) string { return path + ".router-upgrade-v1" }
+
+// A process restart can remove every resident peer while leaving an unfinished attempt on disk.
+func resolveUsageUpgrade(path string) (*usageUpgrade, error) {
+	root := upgradeDirectory(path)
+	var evidence error
+	for _, name := range []string{root, root + ".selected", root + ".lock"} {
+		evidence = absentRecoveryFile(name)
+		if errors.Is(evidence, errRecoveryIdentity) {
+			return newUsageUpgrade(path), nil
+		}
+		if evidence != nil {
+			break
+		}
+	}
+	image, err := storageOwner()
+	if err != nil || image.peers != 0 {
+		if evidence == nil && err == nil && image.base == 0 {
+			if _, identityErr := usageFileIdentity(path); identityErr == nil {
+				return nil, nil
+			}
+		}
+		// Verify a possible single legacy owner only after CPA selects this candidate.
+		u := newUsageUpgrade(path)
+		if err != nil || evidence != nil || image.peers > 1 && image.base != 0 {
+			u.admissionErr = errors.Join(u.admissionErr, errLegacyOwner, err, evidence)
+		}
+		return u, nil
+	}
+	if evidence != nil {
+		return nil, newStorageOpenFailure(diagnosticOperationID(), "inspect_upgrade_directory", evidence)
+	}
+	if _, err = os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+			if absentRecoveryFile(path+suffix) != nil {
+				return newUsageUpgrade(path), nil
+			}
+		}
+	}
+	return nil, nil
+}
+
+func newUsageUpgrade(path string) *usageUpgrade {
+	original, err := usageFileIdentity(path)
+	return &usageUpgrade{id: diagnosticOperationID(), source: path, original: original, sourceErr: err, phase: "pending"}
+}
+
+func (u *usageUpgrade) log(phase, outcome string, err error) {
+	u.mu.Lock()
+	generation := u.id
+	if u.verified != nil {
+		generation = u.verified.ID
+	}
+	active := u.verified != nil && !u.stopped
+	fields := map[string]any{"operation_id": u.id, "store_generation": generation, "phase": phase, "outcome": outcome, "tracking": active, "editable": active, "copied": u.copied}
+	if u.verified != nil {
+		fields["skipped"] = u.skipped
+	}
+	u.mu.Unlock()
+	level := "info"
+	if err != nil {
+		level = "error"
+		for k, v := range recoveryCause(err) {
+			fields[k] = v
+		}
+		fields["next_action"] = "fix_storage_and_reload"
+		if errors.Is(err, errStaleActivation) {
+			fields["cause"] = "stale_activation"
+		}
+		if errors.Is(err, errLegacyOwner) {
+			fields["cause"] = "unverified_legacy_owner"
+		}
+	} else if outcome == "partial" {
+		level = "warn"
+	}
+	logModelRouterEvent("", level, "model_router.storage.migration", fields)
+}
+
+func (u *usageUpgrade) start() {
+	if u == nil {
+		return
+	}
+	u.mu.Lock()
+	if u.stopped || u.done != nil {
+		u.mu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	u.cancel, u.done, u.phase = cancel, make(chan struct{}), "settings"
+	go u.run(ctx)
+	u.mu.Unlock()
+}
+
+func (u *usageUpgrade) run(ctx context.Context) {
+	defer close(u.done)
+	defer u.cancel()
+	u.log("pause", "started", nil)
+	err := u.resume(ctx)
+	if err == nil {
+		return
+	}
+	u.mu.Lock()
+	if u.stopped || ctx.Err() != nil {
+		u.mu.Unlock()
+		u.log("cancel", "cancelled", nil)
+		return
+	}
+	u.phase, u.failure = "failed", err
+	u.mu.Unlock()
+	u.log("failed", "failed", err)
+}
+
+func (u *usageUpgrade) stop() {
+	if u == nil {
+		return
+	}
+	u.mu.Lock()
+	u.stopped = true
+	u.phase = "stopped"
+	if u.cancel != nil {
+		u.cancel()
+	}
+	done := u.done
+	u.mu.Unlock()
+	if done != nil {
+		<-done
+	}
+}
+
+// A resident image can outlive a rejected registration or a completed shutdown.
+var storageReleased atomic.Bool
+
+func init() { storageReleased.Store(true) }
+
+func noUsageHandles() bool {
+	usageHandles.Lock()
+	defer usageHandles.Unlock()
+	return len(usageHandles.m) == 0
+}
+
+func (p *modelRouterPlugin) quiesce() error {
+	modelRouterRegistration.Lock()
+	defer modelRouterRegistration.Unlock()
+	modelRouterABIState.Lock()
+	current := modelRouterABIState.plugin == p && !modelRouterABIState.shuttingDown
+	modelRouterABIState.Unlock()
+	if !current {
+		return errUsageOwnerClose
+	}
+	p.quiesced.Store(true)
+	p.upgrade.stop()
+	p.history.stop()
+	if p.store != nil {
+		if err := p.store.drain(); err != nil {
+			return err
+		}
+	}
+	if !noUsageHandles() {
+		return errUsageOwnerBusy
+	}
+	storageReleased.Store(true)
+	if p.history != nil {
+		p.history.log("quiesce", "released", nil)
+	}
+	return nil
+}
+
+// A quiescing image never holds up inference behind the management drain.
+func (store *usageStore) admit() bool {
+	if !store.admissions.TryRLock() {
+		return false
+	}
+	if store.drained.Load() {
+		store.admissions.RUnlock()
+		return false
+	}
+	return true
+}
+
+func (store *usageStore) drain() error {
+	store.drained.Store(true)
+	store.admissions.Lock()
+	defer store.admissions.Unlock()
+	store.mu.Lock()
+	owners := store.activityOwners
+	store.activityOwners = nil
+	store.mu.Unlock()
+	var err error
+	for _, owner := range owners {
+		close(owner.stop)
+		err = errors.Join(err, owner.releaseStorage())
+	}
+	return errors.Join(err, store.Close())
+}

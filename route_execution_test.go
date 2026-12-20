@@ -169,11 +169,7 @@ func TestComposableRouteMissingAndCooling(t *testing.T) {
 }
 
 func TestActivityManagementRoutes(t *testing.T) {
-	store, err := openUsageStore(filepath.Join(t.TempDir(), "usage.db"), 30)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	store := openTestUsageStore(t, filepath.Join(t.TempDir(), "usage.db"))
 	p := &modelRouterPlugin{store: store, catalog: func() ([]catalogModel, error) { return []catalogModel{{Model: "vendor/model", Provider: "codex"}}, nil }}
 	now := time.Now()
 	running, err := store.beginActivity("currently-live", "root", true, now)
