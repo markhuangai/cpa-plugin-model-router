@@ -62,6 +62,7 @@ async function startUsageDashboard(){
   if(workspaceEl.inert||usageState.initializationPromise)return;
   usageLiveEl.hidden=document.hidden;
   if(!usageState.preferencesLoaded){
+    const warning=document.getElementById('usage-preferences-warning');
     setUsageStatus('Loading saved dashboard preferences…','loading');
     const initialization=requestManagementJSON(USAGE_API+'/preferences',{cache:'no-store'});
     usageState.initializationPromise=initialization;
@@ -70,9 +71,10 @@ async function startUsageDashboard(){
       if(usageState.initializationPromise!==initialization)return;
       applyUsagePreferences(preferences);
       usageState.preferencesLoaded=true;
-    }catch(error){
+      warning.hidden=true;
+    }catch{
       if(usageState.initializationPromise!==initialization)return;
-      setUsageStatus('Preferences could not be loaded: '+error.message,'error');
+      warning.hidden=false;
     }finally{
       if(usageState.initializationPromise===initialization)usageState.initializationPromise=null;
     }

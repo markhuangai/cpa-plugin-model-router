@@ -1464,6 +1464,32 @@ test('registered bridge queries, scoped identity conflicts, and bounded console 
         }finally{await view.close();}
       });
     }
+    await t.test('a failed preference read warns through usage refreshes until reopening retries it',async()=>{
+      const view=await openBridge(browser,host,env);
+      try{
+        const {page,frame}=view;
+        await frame.locator('#model-status[data-tone="ready"]').waitFor();
+        const previous=await realPrefs(),from=host.records.length;
+        const path=scopedPath('usage/preferences');
+        host.options.reply={path,method:'GET',status:503,code:'unavailable',once:true};
+        const usage=frame.getByRole('tab',{name:'Usage tracking'});
+        const warning=frame.locator('#usage-panel [role="alert"]');
+        await usage.click();await waitForUsageReady(frame);
+        assert.ok(await warning.isVisible(),'refresh hid the preference warning');
+        assert.match(await warning.innerText(),/won’t be saved.*Reopen Usage tracking/i);
+        const range=frame.locator('#usage-range');
+        const refreshed=page.waitForResponse(r=>new URL(r.url()).pathname===fixtureBridge+scopedPath('usage/dashboard')&&r.ok());
+        await range.selectOption(previous.time_range==='5h'?'7d':'5h');
+        await refreshed;await waitForUsageReady(frame);
+        assert.ok(await warning.isVisible());
+        await frame.getByRole('tab',{name:'Configuration'}).click();
+        await usage.click();await waitForUsageReady(frame);
+        assert.equal(await warning.isVisible(),false);
+        assert.equal(await range.inputValue(),previous.time_range);
+        assert.deepEqual(host.records.slice(from).filter(r=>r.path===path).map(r=>[r.method,r.status]),[['GET',503],['GET',200]]);
+        assert.deepEqual(await realPrefs(),previous);
+      }finally{await view.close();}
+    });
     await t.test('embedded activity and usage tabs persist preferences through the scoped bridge',async()=>{
       const view=await openBridge(browser,host,env);
       try{
