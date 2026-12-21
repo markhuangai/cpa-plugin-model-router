@@ -103,7 +103,14 @@ func (u *usageUpgrade) lockedStatus() storageStatus {
 		status.Message = "Stored settings or database layout are invalid. Tracking and edits are paused. Repair the original database and reload the plugin."
 	case u.canRecoverLocked():
 		status.RecoveryID = u.id
-		status.Message = "Migration stopped. Tracking and edits remain paused because the previous plugin could not be verified. To keep history, check model_router.storage.migration for operation " + u.id + " and reload after fixing the cause."
+		reason := "The previous plugin could not be verified."
+		switch {
+		case errors.Is(u.failure, errLegacySourceBusy):
+			reason = "Another process holds the original database. Release that lock before retrying."
+		case errors.Is(u.failure, errReaderStart), errors.Is(u.failure, errReaderStream):
+			reason = "The isolated reader could not finish. Check temporary directory permissions and execution access."
+		}
+		status.Message = "Migration stopped. Tracking and edits remain paused. " + reason + " To keep history, check model_router.storage.migration for operation " + u.id + " and reload after fixing the cause."
 	case u.failure != nil || u.stopped:
 		status.Message = "Migration stopped. Tracking and edits remain paused. Check model_router.storage.migration for operation " + u.id + ", fix the cause and reload with the same data_path."
 	default:

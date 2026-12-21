@@ -22,19 +22,63 @@ func TestSQLiteOwnerRecovery(t *testing.T) {
 	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
 		t.Skip("published Linux amd64 plugin fixture")
 	}
-	// As in the native snapshot test, trailing data changes the ELF digest
-	// without changing the old plugin's behavior.
-	release := append(publishedV071Library(t), 0)
+	const version = "9.90.2"
+	staged := filepath.Join(t.TempDir(), "candidate.so")
+	runSmokeCommand(t, ".", "bash", ".github/xgo/build-plugin.sh", "build", "-buildmode=c-shared", "-ldflags", "-X main.pluginVersion="+version, "-o", staged, ".")
+	for _, mode := range []string{"missing-shadow", "digest-mismatch", "unsafe-counter", "manual-backup"} {
+		t.Run(mode, func(t *testing.T) {
+			exerciseOwnerRecovery(t, mode, staged, version)
+		})
+	}
+}
+
+func exerciseOwnerRecovery(t *testing.T, mode, candidate, version string) {
+	release := publishedV071Library(t)
+	if mode != "missing-shadow" {
+		// An inert byte changes the digest without changing the old plugin's behavior.
+		release = append(release, 0)
+	}
 	path := filepath.Join(t.TempDir(), "usage.db")
-	f := launchRoutingFixture(t, "", "", swapRoutes(path, []string{"before-recovery", "after-recovery"}), release)
+	f := launchRoutingFixtureWithDir(t, "", "", swapRoutes(path, []string{"before-recovery", "after-recovery"}), release, true)
 	waitForStockRouterVersion(t, f.baseURL, "0.7.1")
 	postSmokeChat(t, f.baseURL, "before-recovery")
 	old := waitForHotSwapUsage(t, "before recovery", f.baseURL, "before-recovery", "shared")
 	prices, prefs := saveUpgradeSettings(t, f.baseURL)
 	original := recoveryFixtureStat(t, path)
-	const version = "9.90.2"
-	staged := filepath.Join(filepath.Dir(f.config), "next.so")
-	runSmokeCommand(t, ".", "bash", ".github/xgo/build-plugin.sh", "build", "-buildmode=c-shared", "-ldflags", "-X main.pluginVersion="+version, "-o", staged, ".")
+	dir := filepath.Dir(f.config)
+	staged := filepath.Join(dir, "next.so")
+	recoveryFixtureWriteNew(t, staged, recoveryFixtureFile(t, candidate))
+	ownerCheck := "digest_mismatch"
+	var blocker *usageFileLock
+	if mode == "missing-shadow" {
+		ownerCheck = "shadow_missing"
+		shadow := filepath.Join(dir, "plugins", ".shadow", "cliproxy-plugin-model-router-"+publishedLegacyDigest()[:32]+".so")
+		if err := os.Rename(shadow, filepath.Join(dir, "old-library")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db, err := openExistingUsagePool(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	switch mode {
+	case "manual-backup":
+		recoveryFixtureExec(t, db, "UPDATE store_state SET next_sequence=-1")
+	case "unsafe-counter":
+		recoveryFixtureExec(t, db, "UPDATE store_state SET next_sequence=0")
+	default:
+		recoveryFixtureExec(t, db, "INSERT INTO requests VALUES(2,?,'bad')", time.Now().UnixNano())
+		recoveryFixtureExec(t, db, "UPDATE store_state SET next_sequence=2")
+	}
+	recoveryFixtureClose(t, db)
+	if mode == "manual-backup" {
+		// Hold the source lock across the automatic attempt only.
+		blocker, err = acquireUsageFileLock(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = blocker.Close() })
+	}
 	requestHotSwapVersion(t, f, staged, version)
 	waitForStockRouterVersion(t, f.baseURL, version)
 	// The failed worker logs before it exits. On restart, registration also
@@ -52,10 +96,9 @@ func TestSQLiteOwnerRecovery(t *testing.T) {
 			time.Sleep(30 * time.Millisecond)
 		}
 	}
-	id := waitForSelectionEvent(t, f, version, "failed")
-	waitStatus(id)
-	if !strings.Contains(upgradeLogs(t, f), `"owner_check":"digest_mismatch"`) || absentRecoveryFile(upgradeDirectory(path)) != nil {
-		t.Fatal("expected a stopped owner check before any publication")
+	id := waitForSelectionEvent(t, f, version, "legacy_reader")
+	if !strings.Contains(upgradeLogs(t, f), `"owner_check":"`+ownerCheck+`"`) {
+		t.Fatal("missing isolated reader diagnostic", ownerCheck)
 	}
 	post := func(body string, want int) {
 		t.Helper()
@@ -74,36 +117,68 @@ func TestSQLiteOwnerRecovery(t *testing.T) {
 		}
 	}
 	confirm := fmt.Sprintf(`{"confirm":"recover","operation_id":%q}`, id)
-	post(`{"confirm":"recover","operation_id":"stale"}`, http.StatusConflict)
-	post(`{"confirm":"reset"}`, http.StatusBadRequest)
-	post(confirm+" {}", http.StatusBadRequest)
-	if os.Getenv("MODEL_ROUTER_BROWSER_TEST") == "1" {
-		cmd := exec.Command("node", "--test", "--test-name-pattern=^recover stopped migration", "tests/e2e/dashboard.test.mjs")
-		cmd.Env = append(os.Environ(), "DASHBOARD_URL="+f.baseURL+modelRouterDashboardPath,
-			"DASHBOARD_MANAGEMENT_KEY=local-management-key", "DASHBOARD_E2E_ALLOW_MUTATIONS=1", "DASHBOARD_RECOVERY_TEST=1")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("browser recovery: %v\n%s", err, out)
+	if mode == "manual-backup" {
+		waitForSelectionEvent(t, f, version, "failed")
+		waitStatus(id)
+		if !strings.Contains(upgradeLogs(t, f), `"cause":"ownership_contended"`) || absentRecoveryFile(upgradeDirectory(path)) != nil {
+			t.Fatal("expected the source lock to prevent publication")
+		}
+		if err := blocker.Close(); err != nil {
+			t.Fatal(err)
+		}
+		blocker = nil
+		post(`{"confirm":"recover","operation_id":"stale"}`, http.StatusConflict)
+		post(`{"confirm":"reset"}`, http.StatusBadRequest)
+		post(confirm+" {}", http.StatusBadRequest)
+		if os.Getenv("MODEL_ROUTER_BROWSER_TEST") == "1" {
+			cmd := exec.Command("node", "--test", "--test-name-pattern=^recover stopped migration", "tests/e2e/dashboard.test.mjs")
+			cmd.Env = append(os.Environ(), "DASHBOARD_URL="+f.baseURL+modelRouterDashboardPath,
+				"DASHBOARD_MANAGEMENT_KEY=local-management-key", "DASHBOARD_E2E_ALLOW_MUTATIONS=1", "DASHBOARD_RECOVERY_TEST=1")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("browser recovery: %v\n%s", err, out)
+			} else {
+				t.Log(string(out))
+			}
 		} else {
-			t.Log(string(out))
+			post(confirm, http.StatusAccepted)
 		}
 	} else {
-		post(confirm, http.StatusAccepted)
+		waitForSelectionEvent(t, f, version, "history")
+		if strings.Contains(upgradeLogs(t, f), `"phase":"failed"`) {
+			t.Fatal("automatic reader fallback reported a terminal failure")
+		}
 	}
 	waitForVerifiedDestination(t, f, path, version, "")
-	if got := getSmokeManagementJSON[storageStatus](t, f.baseURL, modelRouterUsageBasePath+"/status"); got != (storageStatus{}) {
-		t.Fatal("recovery left tracking, editing or reset paused", got)
+	waitStatus("")
+	status := getSmokeManagementJSON[storageStatus](t, f.baseURL, modelRouterUsageBasePath+"/status")
+	wantHistory, next := 0, uint64(1)
+	switch mode {
+	case "manual-backup":
+		if status.Message != "" {
+			t.Fatal("manual recovery left a warning", status)
+		}
+	case "unsafe-counter":
+		if !strings.Contains(status.Message, "empty history") {
+			t.Fatal("missing fresh history notice", status)
+		}
+	default:
+		wantHistory, next = 1, 3
+		if !strings.Contains(status.Message, "skipped 1 malformed") ||
+			!reflect.DeepEqual(waitForHotSwapUsage(t, "recovered", f.baseURL, "before-recovery", "shared"), old) {
+			t.Fatal("expected a retained request and a skipped malformed row", status)
+		}
 	}
-	if getSmokeManagementJSON[usageRequestPage](t, f.baseURL, modelRouterUsageBasePath+"/requests").Total != 0 ||
+	if getSmokeManagementJSON[usageRequestPage](t, f.baseURL, modelRouterUsageBasePath+"/requests").Total != wantHistory ||
 		getSmokeManagementJSON[activityPage](t, f.baseURL, modelRouterManagementPath+"/activity").Total != 0 {
-		t.Fatal("recovery imported request or activity history")
+		t.Fatal("unexpected request or activity history")
 	}
 	if !reflect.DeepEqual(prices, getSmokeManagementJSON[modelPriceBook](t, f.baseURL, modelRouterUsageBasePath+"/prices")) ||
 		!reflect.DeepEqual(prefs, getSmokeManagementJSON[dashboardPreferences](t, f.baseURL, modelRouterUsageBasePath+"/preferences")) {
 		t.Fatal("recovery changed prices or preferences")
 	}
 	postSmokeChat(t, f.baseURL, "after-recovery")
-	if row := waitForHotSwapUsage(t, "after recovery", f.baseURL, "after-recovery", "shared"); row.Sequence != 1 {
-		t.Fatal("new history did not start fresh")
+	if row := waitForHotSwapUsage(t, "after recovery", f.baseURL, "after-recovery", "shared"); row.Sequence != next {
+		t.Fatalf("new request sequence %d, want %d", row.Sequence, next)
 	}
 	post(confirm, http.StatusConflict)
 	refreshUpgradeSelection(t, f, version, id, false)
@@ -116,9 +191,9 @@ func TestSQLiteOwnerRecovery(t *testing.T) {
 	waitForStockRouterVersion(t, f.baseURL, version, 17)
 	waitStatus("")
 	waitForHotSwapUsage(t, "after restart", f.baseURL, "after-recovery", "shared")
-	if getSmokeManagementJSON[usageRequestPage](t, f.baseURL, modelRouterUsageBasePath+"/requests").Total != 1 ||
+	if getSmokeManagementJSON[usageRequestPage](t, f.baseURL, modelRouterUsageBasePath+"/requests").Total != wantHistory+1 ||
 		!reflect.DeepEqual(prices, getSmokeManagementJSON[modelPriceBook](t, f.baseURL, modelRouterUsageBasePath+"/prices")) {
-		t.Fatal("restart restored old history or lost saved prices")
+		t.Fatal("restart changed history or lost saved prices")
 	}
 }
 
@@ -128,13 +203,30 @@ func TestSQLiteOwnerRecoveryRefusals(t *testing.T) {
 	original := readerBinary
 	readerBinary = recoveryFixtureFile(t, bin)
 	defer func() { readerBinary = original }()
+	for name, refusal := range map[string]error{
+		"unreleased peer": errLegacyPeer,
+		"cleanup failed":  errors.Join(errLegacyBuild, errLegacyCleanup),
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetModelRouterABIState(t)
+			path := closedLegacyFixture(t)
+			p := registerUpgradeFixture(t, path)
+			p.upgrade.admissionErr = refusal
+			p.upgrade.start()
+			waitUpgradeWorker(t, p.upgrade)
+			if !errors.Is(p.upgrade.failure, refusal) || !p.storageStatus().Locked ||
+				p.storageStatus().RecoveryID != "" || absentRecoveryFile(upgradeDirectory(path)) != nil {
+				t.Fatal("unsafe owner failure allowed recovery", p.upgrade.failure)
+			}
+		})
+	}
 	t.Run("unsupported journal", func(t *testing.T) {
 		resetModelRouterABIState(t)
 		f := seedReleasedUsageFixture(t, "v0.7.1")
 		recoveryFixtureExec(t, f.db, "PRAGMA journal_mode=DELETE")
 		recoveryFixtureClose(t, f.db)
 		p := registerUpgradeFixture(t, f.path)
-		p.upgrade.admissionErr = readIsolated(t.Context(), f.path, func(usageQuery) error { return nil })
+		p.upgrade.admissionErr = errLegacyDigest
 		p.upgrade.start()
 		waitUpgradeWorker(t, p.upgrade)
 		if !errors.Is(p.upgrade.failure, errLegacyJournal) || p.storageStatus().RecoveryID != "" {
@@ -153,53 +245,74 @@ func TestSQLiteOwnerRecoveryRefusals(t *testing.T) {
 		{"prices", errCriticalSQLiteState}, {"preferences", errCriticalSQLiteState},
 		{"writer", errUsageOwnerBusy}, {"replaced", errUsageOwnerIdentity}, {"selection", errStaleActivation},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			resetModelRouterABIState(t)
-			f := seedReleasedUsageFixture(t, "v0.7.1")
-			if tc.name == "prices" || tc.name == "preferences" {
-				recoveryFixtureExec(t, f.db, "UPDATE store_state SET "+tc.name+"_json='invalid'")
-			}
-			recoveryFixtureClose(t, f.db)
-			p := registerUpgradeFixture(t, f.path)
-			p.upgrade.admissionErr = errLegacyDigest
-			p.upgrade.start()
-			waitUpgradeWorker(t, p.upgrade)
-			root := upgradeDirectory(f.path)
-			switch tc.name {
-			case "writer":
-				lock, err := acquireUsageFileLock(f.path)
-				if err != nil {
-					t.Fatal(err)
+		for _, mode := range []string{"automatic", "manual"} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				resetModelRouterABIState(t)
+				f := seedReleasedUsageFixture(t, "v0.7.1")
+				if tc.name == "prices" || tc.name == "preferences" {
+					recoveryFixtureExec(t, f.db, "UPDATE store_state SET "+tc.name+"_json='invalid'")
 				}
-				defer lock.Close()
-			case "replaced":
-				if err := os.Rename(f.path, f.path+".old"); err != nil {
-					t.Fatal(err)
+				recoveryFixtureClose(t, f.db)
+				p := registerUpgradeFixture(t, f.path)
+				p.upgrade.admissionErr = errLegacyDigest
+				if mode == "manual" {
+					// A transient reader failure must not weaken the checks on retry.
+					tmp := os.TempDir()
+					t.Setenv("TMPDIR", bin)
+					t.Setenv("TMP", bin)
+					p.upgrade.start()
+					waitUpgradeWorker(t, p.upgrade)
+					if !errors.Is(p.upgrade.failure, errReaderStart) || p.storageStatus().RecoveryID != p.upgrade.id {
+						t.Fatal("reader failure did not offer the backup", p.upgrade.failure)
+					}
+					t.Setenv("TMPDIR", tmp)
+					t.Setenv("TMP", tmp)
 				}
-				recoveryFixtureWriteNew(t, f.path, recoveryFixtureFile(t, f.path+".old"))
-			case "selection":
-				recoveryFixtureWriteNew(t, root, []byte("other selection"))
-			}
-			req := pluginapi.ManagementRequest{Path: modelRouterUsageBasePath + "/recover", Method: http.MethodPost,
-				Body: recoveryFixtureJSON(t, map[string]string{"confirm": "recover", "operation_id": p.upgrade.id})}
-			if r := handleModelRouterManagement(p, req); r.StatusCode != http.StatusAccepted {
-				t.Fatalf("recovery request rejected: %d", r.StatusCode)
-			}
-			if r := handleModelRouterManagement(p, req); r.StatusCode != http.StatusLocked {
-				t.Fatal("duplicate started a second recovery")
-			}
-			waitUpgradeWorker(t, p.upgrade)
-			status := p.storageStatus()
-			if !errors.Is(p.upgrade.failure, tc.want) || !status.Locked || status.RecoveryID != "" || !strings.Contains(status.Message, "Recovery stopped") {
-				t.Fatal("failed recovery did not stay locked", status, p.upgrade.failure)
-			}
-			if tc.name == "selection" {
-				if string(recoveryFixtureFile(t, root)) != "other selection" {
-					t.Fatal("recovery replaced an existing selection")
+				root := upgradeDirectory(f.path)
+				switch tc.name {
+				case "writer":
+					lock, err := acquireUsageFileLock(f.path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer lock.Close()
+				case "replaced":
+					if err := os.Rename(f.path, f.path+".old"); err != nil {
+						t.Fatal(err)
+					}
+					recoveryFixtureWriteNew(t, f.path, recoveryFixtureFile(t, f.path+".old"))
+				case "selection":
+					recoveryFixtureWriteNew(t, root, []byte("other selection"))
 				}
-			} else if absentRecoveryFile(root) != nil {
-				t.Fatal("failed recovery published a store")
-			}
-		})
+				if mode == "automatic" {
+					p.upgrade.start()
+				} else {
+					req := pluginapi.ManagementRequest{Path: modelRouterUsageBasePath + "/recover", Method: http.MethodPost,
+						Body: recoveryFixtureJSON(t, map[string]string{"confirm": "recover", "operation_id": p.upgrade.id})}
+					if r := handleModelRouterManagement(p, req); r.StatusCode != http.StatusAccepted {
+						t.Fatalf("recovery request rejected: %d", r.StatusCode)
+					}
+					if r := handleModelRouterManagement(p, req); r.StatusCode != http.StatusLocked {
+						t.Fatal("duplicate started a second recovery")
+					}
+				}
+				waitUpgradeWorker(t, p.upgrade)
+				status := p.storageStatus()
+				wantID := ""
+				if mode == "automatic" && tc.name == "writer" {
+					wantID = p.upgrade.id
+				}
+				if !errors.Is(p.upgrade.failure, tc.want) || !status.Locked || status.RecoveryID != wantID || mode == "manual" && !strings.Contains(status.Message, "Recovery stopped") {
+					t.Fatal("failed recovery did not stay locked", status, p.upgrade.failure)
+				}
+				if tc.name == "selection" {
+					if string(recoveryFixtureFile(t, root)) != "other selection" {
+						t.Fatal("recovery replaced an existing selection")
+					}
+				} else if absentRecoveryFile(root) != nil {
+					t.Fatal("failed recovery published a store")
+				}
+			})
+		}
 	}
 }

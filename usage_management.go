@@ -43,6 +43,9 @@ func (p *modelRouterPlugin) storageStatus() storageStatus {
 	var status storageStatus
 	switch u.phase {
 	case "complete":
+		if u.startedFresh {
+			status.Message = "The old request counter was inconsistent. Tracking resumed with empty history and your saved prices and preferences. The original database is still on disk."
+		}
 	case "partial":
 		status.Message = "Legacy history is incomplete. The old database is damaged. New usage is being recorded."
 	case "failed":

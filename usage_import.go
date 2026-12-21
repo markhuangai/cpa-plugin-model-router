@@ -121,22 +121,32 @@ func (u *usageUpgrade) checkSource(source string) error {
 	return rejectOfflineArtifacts(source)
 }
 
-// An unverified library cannot supply SQLite functions. On explicit recovery
-// only, use the packaged reader in a different process and copy no history.
-func (u *usageUpgrade) recoverSettings(ctx context.Context, source string) (result error) {
+var errLegacySourceBusy = errors.New("legacy source lock unavailable")
+
+// Recheck every peer before using the packaged reader. Failure to identify
+// an old library is different from a current plugin still owning storage.
+func (u *usageUpgrade) lockRecoverySource(source string) (*usageFileLock, error) {
 	owners, _, err := storagePeers()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, owner := range owners {
 		if owner.unreleased {
-			return errLegacyPeer
+			return nil, errLegacyPeer
 		}
 	}
 	if err := u.checkSource(source); err != nil {
-		return err
+		return nil, err
 	}
 	lock, err := acquireUsageFileLock(source)
+	if errors.Is(err, errUsageOwnerBusy) {
+		return nil, errors.Join(errLegacySourceBusy, err)
+	}
+	return lock, err
+}
+
+func (u *usageUpgrade) recoverSettings(ctx context.Context, source string) (result error) {
+	lock, err := u.lockRecoverySource(source)
 	if err != nil {
 		return err
 	}
@@ -148,6 +158,10 @@ func (u *usageUpgrade) recoverSettings(ctx context.Context, source string) (resu
 			return err
 		}
 		state, err = q.settings(legacy)
+		if legacy && err == errInvalidRequestSequence {
+			// The confirmed recovery only needs the validated settings.
+			return nil
+		}
 		return err
 	})
 	if err != nil {
@@ -156,8 +170,12 @@ func (u *usageUpgrade) recoverSettings(ctx context.Context, source string) (resu
 	if err := u.checkSource(source); err != nil {
 		return err
 	}
-	// A completed selection prevents a restart from replaying discarded
-	// requests over the new sequence space.
+	return u.publishFresh(ctx, source, state)
+}
+
+// A completed selection prevents a restart from replaying discarded
+// requests over the new sequence space.
+func (u *usageUpgrade) publishFresh(ctx context.Context, source string, state recoveryState) error {
 	return u.publish(ctx, source, &usageImport{ID: u.id, Status: "complete"},
 		recoveryState{Prices: state.Prices, Preferences: state.Preferences})
 }
@@ -166,6 +184,29 @@ func (u *usageUpgrade) withLegacy(ctx context.Context, source string, visit func
 	if u.sourceErr != nil {
 		return u.sourceErr
 	}
+	// Only switch readers before the first query callback. It can publish a
+	// store and start accepting live writes before it returns.
+	visited := false
+	err := u.admissionErr
+	if err == nil {
+		err = u.readVerifiedLegacy(ctx, source, func(q usageQuery) error {
+			visited = true
+			return visit(q)
+		})
+	}
+	if visited || ctx.Err() != nil || !canIsolateOwner(err) {
+		return err
+	}
+	u.log("legacy_reader", "isolated", err)
+	lock, err := u.lockRecoverySource(source)
+	if err != nil {
+		return err
+	}
+	defer func() { result = errors.Join(result, lock.Close()) }()
+	return errors.Join(readIsolated(ctx, source, visit), u.checkSource(source))
+}
+
+func (u *usageUpgrade) readVerifiedLegacy(ctx context.Context, source string, visit func(usageQuery) error) (result error) {
 	owners, err := legacyReaders()
 	if err != nil {
 		return err

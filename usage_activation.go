@@ -147,7 +147,7 @@ func (u *usageUpgrade) publish(ctx context.Context, source string, m *usageImpor
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	if err = verifySnapshotIdentity(source, u.original); err != nil {
+	if err = u.checkSource(source); err != nil {
 		return err
 	}
 	if err = renameLegacyNoReplace(stage, root); err != nil {
@@ -169,20 +169,20 @@ func checkImportWriter(ctx context.Context, db *sql.DB) error {
 }
 
 func (u *usageUpgrade) resume(ctx context.Context, settingsOnly bool) (result error) {
-	if u.admissionErr != nil && !settingsOnly {
-		return u.admissionErr
-	}
 	source, err := canonicalUsagePathMode(u.source, false)
 	if err != nil {
 		return err
 	}
 	root := upgradeDirectory(source)
 	fresh := absentRecoveryFile(root) == nil
+	if u.admissionErr != nil && !settingsOnly && !canIsolateOwner(u.admissionErr) {
+		return u.admissionErr
+	}
+	if !fresh && (settingsOnly || u.admissionErr != nil) {
+		return errStaleActivation
+	}
 	expectedStatus := "pending"
 	if settingsOnly {
-		if !fresh {
-			return errStaleActivation
-		}
 		expectedStatus = "complete"
 	}
 	if fresh {
@@ -269,11 +269,20 @@ func (u *usageUpgrade) resume(ctx context.Context, settingsOnly bool) (result er
 		}
 		if fresh {
 			state, e := q.settings(legacy)
-			if e != nil {
-				return e
+			if e == nil {
+				// A damaged last page still permits salvage of readable history.
+				e = q.checkSequence(state.Sequence)
+				if isSQLiteCorruption(e) || sqliteNotDatabase(e) {
+					e = nil
+				}
 			}
-			// A damaged last page still permits salvage of readable history.
-			if e = q.checkSequence(state.Sequence); e != nil && !isSQLiteCorruption(e) && !sqliteNotDatabase(e) {
+			if e == errInvalidRequestSequence {
+				// The saved settings are valid, but we cannot safely reserve the
+				// old IDs. Keep the source and never replay it into the new store.
+				expectedStatus = "complete"
+				return u.publishFresh(ctx, source, state)
+			}
+			if e != nil {
 				return e
 			}
 			m = &usageImport{ID: u.id, Sequence: state.Sequence, Status: "pending"}
@@ -303,6 +312,17 @@ func (u *usageUpgrade) resume(ctx context.Context, settingsOnly bool) (result er
 	}
 	if err = ctx.Err(); err != nil {
 		return err
+	}
+	if expectedStatus == "complete" {
+		// Make the notice visible on the first unlocked status response.
+		u.mu.Lock()
+		u.startedFresh = true
+		u.mu.Unlock()
+		if err := activate(); err != nil {
+			return err
+		}
+		u.log("history", "started_fresh", nil)
+		return nil
 	}
 	if err = writeUpgradeReceipt(filepath.Join(root, "selection.json"), outcome); err != nil {
 		return err
