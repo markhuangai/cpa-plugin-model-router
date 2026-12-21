@@ -166,18 +166,38 @@ async function syncPricing(){
     if(usageState.pricingWriteInFlight===writeRequest)usageState.pricingWriteInFlight=null;
   }
 }
-function openResetDialog(){
+let resetInFlight=false;
+function openResetDialog(recoveryID=''){
+  if(resetInFlight)return;
+  resetDialogEl.dataset.recoveryId=recoveryID;
+  document.getElementById('reset-title').textContent=recoveryID?'Recover with empty history':'Reset usage and routing history';
+  document.getElementById('reset-impact').textContent=recoveryID?
+    'Tracking and edits will resume in a new database if saved settings can be verified. Previous requests and routing activity will stay in the original database and won’t appear in the dashboard.':
+    'This permanently removes request history and routing activity.';
+  document.getElementById('reset-confirm').textContent=recoveryID?'Start recovery':'Reset usage';
   document.getElementById('reset-confirmation').value='';document.getElementById('reset-error').textContent='';document.getElementById('reset-confirm').disabled=true;
   resetDialogEl.showModal();document.getElementById('reset-confirmation').focus();
 }
 async function resetUsage(){
   const confirmation=document.getElementById('reset-confirmation').value;
-  if(confirmation!=='reset'||document.getElementById('usage-reset').disabled)return;
+  const recoveryID=resetDialogEl.dataset.recoveryId;
+  if(!resetDialogEl.open||resetInFlight||confirmation!=='reset')return;
+  if(recoveryID?recoveryID!==migrationAlert.dataset.recoveryId:document.getElementById('usage-reset').disabled)return;
+  resetInFlight=true;
   const button=document.getElementById('reset-confirm');button.disabled=true;document.getElementById('reset-error').textContent='';
   try{
+    if(recoveryID){
+      await requestManagementJSON(USAGE_API+'/recover',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirm:'recover',operation_id:recoveryID})});
+      resetDialogEl.close();
+      return;
+    }
     await requestManagementJSON(USAGE_API+'/reset',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirm:'reset'})});
     resetDialogEl.close();usageState.group.offset=0;usageState.request.offset=0;showToast('Usage history reset. Prices and preferences were preserved.','success');await refreshUsage(false);
   }catch(error){document.getElementById('reset-error').textContent=error.message;button.disabled=false}
+  finally{
+    if(recoveryID)await checkMigration();
+    resetInFlight=false;
+  }
 }
 function updatePriceDraft(event){
   const target=event.target.closest('[data-price-field]'),row=target&&target.closest('.price-row');
@@ -206,9 +226,9 @@ function initializePricingEvents() {
   });
   for(const id of ['pricing-provider-priority','pricing-ignored-suffixes','pricing-mappings'])document.getElementById(id).addEventListener('input',()=>{usageState.pricingSettingsDirty=true});
   pricingDialogEl.addEventListener('cancel',event=>{event.preventDefault();requestClosePricingDialog()});
-  document.getElementById('usage-reset').addEventListener('click',openResetDialog);
+  document.getElementById('usage-reset').addEventListener('click',()=>openResetDialog());
   document.getElementById('reset-cancel').addEventListener('click',()=>resetDialogEl.close());
-  document.getElementById('reset-confirmation').addEventListener('input',event=>{document.getElementById('reset-confirm').disabled=event.target.value!=='reset'});
+  document.getElementById('reset-confirmation').addEventListener('input',event=>{document.getElementById('reset-confirm').disabled=resetInFlight||event.target.value!=='reset'});
   document.getElementById('reset-confirmation').addEventListener('keydown',event=>{if(event.key==='Enter'&&event.target.value==='reset'){event.preventDefault();resetUsage()}});
   document.getElementById('reset-confirm').addEventListener('click',resetUsage);
 }

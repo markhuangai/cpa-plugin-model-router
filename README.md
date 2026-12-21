@@ -90,6 +90,10 @@ Routing continues during a live v0.7.1 update. The router verifies settings and 
 
 The dashboard reports skipped malformed requests and incomplete history. Invalid saved settings block activation. Keep the configured path, original files and entire `.router-upgrade-v1*` set together. If migration stops, use the operation ID from the dashboard to find the `model_router.storage.migration` log entry. For `unverified_legacy_owner`, the `owner_check` field identifies the failed check.
 
+If the old plugin cannot be verified and you can skip previous requests and routing activity, choose **Clean request data and recover** in the migration alert. Type `reset` and select **Start recovery**. The packaged plugin uses a separate read-only process to validate your saved prices and dashboard preferences. It keeps your routing configuration and starts a new database with empty history. Tracking and edits resume automatically. The original database stays on disk, and reloading the plugin will not reimport its history.
+
+To keep history in the dashboard, cancel recovery and resolve the owner check instead. Recovery is available only before a new store is active. If another current plugin still holds storage, the reader cannot start, or the settings cannot be verified, tracking and edits stay paused. Check the operation ID in the migration log before retrying.
+
 ### Updating from v0.3.x
 
 The v0.3.x bbolt-to-SQLite transition requires a controlled interruption. Keep CPA running, stop new requests, and use CPA's plugin management update flow to unload and replace the loaded `model-router` library once. Do not delete `model-router.db`; it is the migration source. After the new library registers, verify that `<data_path>.bbolt-v1.bak` exists and that the Usage tracking page still shows the previous history.

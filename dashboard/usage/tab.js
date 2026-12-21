@@ -50,21 +50,35 @@ function scheduleUsagePoll(){
   if(!usageState.active||document.hidden)return;
   usageState.timer=window.setTimeout(()=>refreshUsage(false),15000);
 }
-function startUsageDashboard(){
+function pauseUsageForMigration(){
+  stopUsagePolling();
+  // A late read or queued save from the old store must not replace recovered preferences.
+  usageState.initializationPromise=null;
+  usageState.preferencesLoaded=false;
+  window.clearTimeout(usageState.preferenceTimer);
+  usageState.preferenceSaveQueued=false;
+}
+async function startUsageDashboard(){
+  if(workspaceEl.inert||usageState.initializationPromise)return;
   usageLiveEl.hidden=document.hidden;
-  if(!usageState.initialized){
-    usageState.initialized=true;
+  if(!usageState.preferencesLoaded){
+    const warning=document.getElementById('usage-preferences-warning');
     setUsageStatus('Loading saved dashboard preferences…','loading');
-    const initialization=loadUsagePreferences().catch(error=>{usageState.preferencesLoaded=true;setUsageStatus('Preferences could not be loaded: '+error.message,'error')});
+    const initialization=requestManagementJSON(USAGE_API+'/preferences',{cache:'no-store'});
     usageState.initializationPromise=initialization;
-    initialization.finally(()=>{
+    try{
+      const preferences=await initialization;
       if(usageState.initializationPromise!==initialization)return;
-      usageState.initializationPromise=null;
-      if(usageState.active&&!document.hidden)refreshUsage(false);
-    });
-    return;
+      applyUsagePreferences(preferences);
+      usageState.preferencesLoaded=true;
+      warning.hidden=true;
+    }catch{
+      if(usageState.initializationPromise!==initialization)return;
+      warning.hidden=false;
+    }finally{
+      if(usageState.initializationPromise===initialization)usageState.initializationPromise=null;
+    }
   }
-  if(usageState.initializationPromise)return;
   refreshUsage(false);
 }
 function localDateTimeValue(value){
@@ -116,7 +130,7 @@ function appendUsageTableQuery(params,kind,prefix=''){
   for(const key of ['sort','order','offset','limit'])params.set(prefix+key,String(table[key]));
 }
 async function refreshUsage(resetOffsets=false,scope='all'){
-  if(!usageState.active||document.hidden)return;
+  if(!usageState.active||document.hidden||workspaceEl.inert)return;
   window.clearTimeout(usageState.timer);usageState.timer=0;
   window.clearTimeout(usageState.filterTimer);usageState.filterTimer=0;
   if(resetOffsets){usageState.group.offset=0;usageState.request.offset=0}
@@ -214,11 +228,6 @@ function applyUsagePreferences(preferences){
   renderColumnControls(groupColumns,usageState.hiddenGroupColumns,'group-column-options','group');
   syncTokenLegend();
 }
-async function loadUsagePreferences(){
-  const preferences=await requestManagementJSON(USAGE_API+'/preferences',{cache:'no-store'});
-  applyUsagePreferences(preferences);
-  usageState.preferencesLoaded=true;
-}
 function usagePreferencesPayload(){
   return{
     request_page_size:usageState.request.limit,group_page_size:usageState.group.limit,
@@ -235,7 +244,7 @@ function scheduleUsagePreferencesSave(){
   usageState.preferenceTimer=window.setTimeout(()=>flushUsagePreferencesSave(generation),250);
 }
 async function flushUsagePreferencesSave(generation){
-  if(generation!==usageState.preferenceSaveGeneration)return;
+  if(!usageState.preferencesLoaded||generation!==usageState.preferenceSaveGeneration)return;
   if(usageState.preferenceSaveInFlight){
     usageState.preferenceSaveQueued=true;
     return;
@@ -247,7 +256,7 @@ async function flushUsagePreferencesSave(generation){
   }catch(error){setUsageStatus('Dashboard preferences could not be saved: '+error.message,'error')}
   finally{
     usageState.preferenceSaveInFlight=false;
-    if(usageState.preferenceSaveQueued||generation!==usageState.preferenceSaveGeneration){
+    if(usageState.preferenceSaveQueued){
       usageState.preferenceSaveQueued=false;
       window.clearTimeout(usageState.preferenceTimer);
       usageState.preferenceTimer=window.setTimeout(()=>flushUsagePreferencesSave(usageState.preferenceSaveGeneration),0);

@@ -59,6 +59,7 @@ func modelRouterManagementRegistration() managementRegistrationResponse {
 			{Method: http.MethodGet, Path: "/plugins/" + pluginID + "/activity", Description: "List live or historical routing activity."},
 			{Method: http.MethodGet, Path: "/plugins/" + pluginID + "/activity/detail", Description: "Read a routing timeline with linked usage."},
 			{Method: http.MethodGet, Path: "/plugins/" + pluginID + "/usage/status", Description: "Read tracking, migration and editing status."},
+			{Method: http.MethodPost, Path: "/plugins/" + pluginID + "/usage/recover", Description: "Recover saved settings with empty history after legacy owner verification fails."},
 			{Method: http.MethodGet, Path: "/plugins/" + pluginID + "/usage/dashboard", Description: "Read usage summaries and both tables from one snapshot."},
 			{Method: http.MethodGet, Path: "/plugins/" + pluginID + "/usage/overview", Description: "Read usage summaries, trends, costs, and model breakdowns."},
 			{Method: http.MethodGet, Path: "/plugins/" + pluginID + "/usage/groups", Description: "Read paginated usage dimension groups."},
@@ -78,22 +79,37 @@ func modelRouterManagementRegistration() managementRegistrationResponse {
 	}
 }
 
-func (u *usageUpgrade) lockMessage() string {
-	if u == nil {
-		return "Storage is switching. Tracking and edits are paused."
-	}
+func (u *usageUpgrade) lockedStatus() storageStatus {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if hasSQLiteCorruptionEvidence(u.failure) {
-		return usageCorruptionWarning
+	status := storageStatus{Locked: true}
+	switch {
+	case u.phase == "recovering":
+		status.Message = "Verifying saved prices and preferences. Tracking and edits are paused during recovery."
+	case u.phase == "recovery_failed":
+		reason := "Recovery stopped. Tracking and edits remain paused."
+		switch {
+		case errors.Is(u.failure, errCriticalSQLiteState):
+			reason += " The saved settings or database layout could not be verified."
+		case errors.Is(u.failure, errLegacyPeer), errors.Is(u.failure, errUsageOwnerBusy):
+			reason += " Another plugin or process still holds storage."
+		case errors.Is(u.failure, errReaderStart):
+			reason += " The isolated reader could not start. Check temporary directory permissions."
+		}
+		status.Message = reason + " Check model_router.storage.migration for operation " + u.id + ", fix the cause and reload with the same data_path."
+	case hasSQLiteCorruptionEvidence(u.failure):
+		status.Message = usageCorruptionWarning
+	case errors.Is(u.failure, errCriticalSQLiteState):
+		status.Message = "Stored settings or database layout are invalid. Tracking and edits are paused. Repair the original database and reload the plugin."
+	case u.canRecoverLocked():
+		status.RecoveryID = u.id
+		status.Message = "Migration stopped. Tracking and edits remain paused because the previous plugin could not be verified. To keep history, check model_router.storage.migration for operation " + u.id + " and reload after fixing the cause."
+	case u.failure != nil || u.stopped:
+		status.Message = "Migration stopped. Tracking and edits remain paused. Check model_router.storage.migration for operation " + u.id + ", fix the cause and reload with the same data_path."
+	default:
+		status.Message = "Migration in progress. Tracking and edits are paused. Editing will resume when settings are ready."
 	}
-	if errors.Is(u.failure, errCriticalSQLiteState) {
-		return "Stored settings or database layout are invalid. Tracking and edits are paused. Repair the original database and reload the plugin."
-	}
-	if u.failure != nil || u.stopped {
-		return "Migration stopped. Tracking and edits remain paused. Check model_router.storage.migration for operation " + u.id + ", fix the cause and reload with the same data_path."
-	}
-	return "Migration in progress. Tracking and edits are paused. Editing will resume when settings are ready."
+	return status
 }
 
 func handleModelRouterManagement(plugin *modelRouterPlugin, request pluginapi.ManagementRequest) pluginapi.ManagementResponse {
@@ -103,6 +119,9 @@ func handleModelRouterManagement(plugin *modelRouterPlugin, request pluginapi.Ma
 	}
 	if plugin != nil && path != modelRouterDashboardPath && path != modelRouterManagementPath+"/catalog" {
 		status := plugin.storageStatus()
+		if path == modelRouterUsageBasePath+"/recover" && (!status.Locked || status.RecoveryID != "") {
+			return handleUsageRecovery(plugin, request)
+		}
 		if status.Pending && path == modelRouterUsageBasePath+"/reset" {
 			return modelRouterJSONResponse(http.StatusLocked, map[string]string{"error": "history_pending", "message": status.Message})
 		}

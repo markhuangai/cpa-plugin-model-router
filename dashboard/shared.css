@@ -294,6 +294,7 @@ h1 {
 .auth-note { min-height: 18px; margin: 8px 0 0; color: var(--text-secondary); font-size: 12px; line-height: 1.4; }
 .auth-note[data-tone="error"] { color: var(--failure-badge-text); }
 #migration-alert:empty { display: none; }
+#migration-recover { display: block; max-width: 100%; margin-top: 12px; }
 #migration-alert {
   margin-bottom: 18px;
   padding: 14px 18px;

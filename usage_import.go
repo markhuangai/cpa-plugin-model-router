@@ -108,6 +108,60 @@ func legacyReaders() ([]legacyImage, error) {
 	return owners, nil
 }
 
+func (u *usageUpgrade) checkSource(source string) error {
+	if err := verifySnapshotIdentity(source, u.original); err != nil {
+		return err
+	}
+	if _, err := sqliteAdmissionSidecars(source); err != nil {
+		return err
+	}
+	if err := rejectSQLiteMigrationArtifacts(source); err != nil {
+		return err
+	}
+	return rejectOfflineArtifacts(source)
+}
+
+// An unverified library cannot supply SQLite functions. On explicit recovery
+// only, use the packaged reader in a different process and copy no history.
+func (u *usageUpgrade) recoverSettings(ctx context.Context, source string) (result error) {
+	owners, _, err := storagePeers()
+	if err != nil {
+		return err
+	}
+	for _, owner := range owners {
+		if owner.unreleased {
+			return errLegacyPeer
+		}
+	}
+	if err := u.checkSource(source); err != nil {
+		return err
+	}
+	lock, err := acquireUsageFileLock(source)
+	if err != nil {
+		return err
+	}
+	defer func() { result = errors.Join(result, lock.Close()) }()
+	var state recoveryState
+	err = readIsolated(ctx, source, func(q usageQuery) error {
+		legacy, err := q.legacyLayout()
+		if err != nil {
+			return err
+		}
+		state, err = q.settings(legacy)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if err := u.checkSource(source); err != nil {
+		return err
+	}
+	// A completed selection prevents a restart from replaying discarded
+	// requests over the new sequence space.
+	return u.publish(ctx, source, &usageImport{ID: u.id, Status: "complete"},
+		recoveryState{Prices: state.Prices, Preferences: state.Preferences})
+}
+
 func (u *usageUpgrade) withLegacy(ctx context.Context, source string, visit func(usageQuery) error) (result error) {
 	if u.sourceErr != nil {
 		return u.sourceErr
@@ -123,16 +177,7 @@ func (u *usageUpgrade) withLegacy(ctx context.Context, source string, visit func
 		}
 		defer func() { result = errors.Join(result, lock.Close()) }()
 	}
-	if err = verifySnapshotIdentity(source, u.original); err != nil {
-		return err
-	}
-	if _, err = sqliteAdmissionSidecars(source); err != nil {
-		return err
-	}
-	if err = rejectSQLiteMigrationArtifacts(source); err != nil {
-		return err
-	}
-	if err = rejectOfflineArtifacts(source); err != nil {
+	if err = u.checkSource(source); err != nil {
 		return err
 	}
 	if len(owners) == 0 {

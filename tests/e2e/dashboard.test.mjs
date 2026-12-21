@@ -632,7 +632,7 @@ const headerGuidance = /check that CPAMP forwards the Model Router registration 
 const bridgeAllowed = [
   [configPath, ['GET', 'PATCH', 'PUT']], [discoveryPath, ['GET']],
   ...Object.entries({catalog:['GET'], validate:['POST'], activity:['GET'], 'activity/detail':['GET'],
-    'usage/status':['GET'], 'usage/preferences':['GET','PUT'], 'usage/dashboard':['GET'], 'usage/groups':['GET'], 'usage/prices':['GET','PUT']})
+    'usage/status':['GET'], 'usage/recover':['POST'], 'usage/preferences':['GET','PUT'], 'usage/dashboard':['GET'], 'usage/groups':['GET'], 'usage/prices':['GET','PUT']})
     .map(([suffix, methods]) => [scopePath + pluginPath + '/' + suffix, methods]),
 ];
 
@@ -873,6 +873,76 @@ const managerAcross=(frame,path,options={})=>frame.evaluate(async({path,options}
   catch {return {ok:false};}
 },{path,options});
 
+test('recover stopped migration with saved settings and empty history', {
+  skip:process.env.DASHBOARD_RECOVERY_TEST!=='1',timeout:60000
+},async t=>{
+  const env=dashboardEnvironment();
+  const browser=await chromium.launch({executablePath:env.executablePath,headless:true,args:['--no-sandbox','--disable-setuid-sandbox']});
+  let page,frame,view;
+  t.after(async()=>{try{await view?.close();}finally{await browser.close();}});
+  if(bridgeEnabled){
+    const host=await bridgeHost(t,env);
+    view=await openBridge(browser,host,env,{portal:{}});
+    ({page,frame}=view);
+  }else{
+    page=await browser.newPage({viewport:{width:390,height:844}});
+    frame=page.mainFrame();
+    await page.goto(env.dashboardUrl);
+    await frame.locator('#management-key').fill(env.managementKey);
+    await frame.locator('#connect').click();
+  }
+  const writes=[];
+  page.on('request',req=>{if(req.method()!=='GET')writes.push(new URL(req.url()).pathname);});
+  const recover=frame.locator('#migration-alert #migration-recover');
+  await recover.waitFor();
+  assert.equal(await frame.locator('#workspace').evaluate(el=>el.inert),true);
+  assert.equal(await frame.locator('#usage-reset').isDisabled(),true);
+  // An already-open page may first learn of the lock when Usage opens.
+  await frame.evaluate(()=>showStorageStatus({locked:false,pending:false,message:''}));
+  const locked=page.waitForResponse(r=>r.url().endsWith('/usage/preferences')&&r.status()===423);
+  await frame.getByRole('tab',{name:'Usage tracking'}).click();
+  await locked;
+  await frame.locator('#workspace[inert]').waitFor();
+  await frame.evaluate(()=>checkMigration());
+  await recover.click();
+  assert.match(await frame.locator('#reset-dialog').textContent(),/original database/);
+  assert.equal(await frame.locator('#reset-confirm').isDisabled(),true);
+  await frame.locator('#reset-cancel').click();
+  assert.deepEqual(writes,[]);
+  await recover.click();
+  await frame.locator('#reset-confirmation').fill('reset');
+  // Activity polling can return lock hints more often than the status poll.
+  for(let i=0;i<2;i++){
+    const status=await frame.evaluate(async()=>{
+      try{await requestManagementJSON(ACTIVITY_API);}catch(error){return error.status;}
+    });
+    assert.equal(status,423);
+    assert.equal(await frame.locator('#reset-dialog').isVisible(),true);
+  }
+  await frame.evaluate(()=>checkMigration());
+  await frame.locator('#reset-confirm').click();
+  await frame.locator('#workspace:not([inert])').waitFor();
+  assert.equal(await frame.locator('#migration-alert').isVisible(),false);
+  assert.equal(await frame.locator('#usage-reset').isEnabled(),true);
+  assert.deepEqual(await routeAliases(frame),['before-recovery','after-recovery']);
+  assert.equal(writes.length,1);
+  assert.ok(writes[0].endsWith('/usage/recover'));
+  await waitForUsageReady(frame);
+  assert.equal(await frame.locator('#usage-range').inputValue(),'7d');
+  assert.equal(await frame.locator('#group-dimension').inputValue(),'provider_model');
+  for(const range of ['5h','7d']){
+    const saved=page.waitForResponse(r=>r.url().endsWith('/usage/preferences')&&r.request().method()==='PUT');
+    await frame.locator('#usage-range').selectOption(range);
+    const response=await saved;
+    assert.ok(response.ok());
+    const prefs=await response.json();
+    assert.equal(prefs.time_range,range);
+    assert.equal(prefs.request_page_size,17);
+    assert.equal(prefs.group_page_size,37);
+    assert.deepEqual(prefs.hidden_request_columns,['api_key','source']);
+  }
+});
+
 function responseGate() {
   let started,release;
   const arrived=new Promise(resolve=>{started=resolve});
@@ -1079,7 +1149,7 @@ test('verified Full Web frame edits real CPA config using only versioned, valida
       assert.ok(events.some(e=>e.family==='config' && e.level==='error' && e.outcome==='missing_version'));
       assert.ok(events.some(e=>e.family==='config' && e.phase==='save' && e.status===412));
       const discovery=host.records.filter(r=>r.path===discoveryPath);
-      assert.ok(discovery.length>=2 && discovery.every(r=>r.pairs===15),'discovery must refresh after successful config writes');
+      assert.ok(discovery.length>=2 && discovery.every(r=>r.pairs===16),'discovery must refresh after successful config writes');
       assert.ok(host.records.every(r=>r.authorized && !r.cookie && (r.method==='GET'?r.noReferrer:r.originReferrer)));
       assert.ok(host.records.every(r=>r.path.startsWith(scopePath+'/')?r.generation:(!r.generation&&!r.digest)));
       delete host.options.stripVersion;
@@ -1370,7 +1440,7 @@ test('registered bridge queries, scoped identity conflicts, and bounded console 
             assert.ok(e.mode==='bridge' && e.method==='GET' && e.context_revision===3 && e.auth_source==='remembered');
             assert.ok(e.api==='v8' && typeof e.elapsed_ms==='number' && e.elapsed_ms>=0 && typeof e.digest_present==='boolean');
           }
-          assert.ok(view.events.some(e=>e.phase==='discovery'&&e.discovery_id===recovered.discovery_id&&e.outcome==='success'&&e.format==='management_routes'&&e.route_count===15));
+          assert.ok(view.events.some(e=>e.phase==='discovery'&&e.discovery_id===recovered.discovery_id&&e.outcome==='success'&&e.format==='management_routes'&&e.route_count===16));
           checkPrivateEvents(view.events,[env.managementKey]);
         }finally{await view.close();}
       });
@@ -1394,6 +1464,32 @@ test('registered bridge queries, scoped identity conflicts, and bounded console 
         }finally{await view.close();}
       });
     }
+    await t.test('a failed preference read warns through usage refreshes until reopening retries it',async()=>{
+      const view=await openBridge(browser,host,env);
+      try{
+        const {page,frame}=view;
+        await frame.locator('#model-status[data-tone="ready"]').waitFor();
+        const previous=await realPrefs(),from=host.records.length;
+        const path=scopedPath('usage/preferences');
+        host.options.reply={path,method:'GET',status:503,code:'unavailable',once:true};
+        const usage=frame.getByRole('tab',{name:'Usage tracking'});
+        const warning=frame.locator('#usage-panel [role="alert"]');
+        await usage.click();await waitForUsageReady(frame);
+        assert.ok(await warning.isVisible(),'refresh hid the preference warning');
+        assert.match(await warning.innerText(),/won’t be saved.*Reopen Usage tracking/i);
+        const range=frame.locator('#usage-range');
+        const refreshed=page.waitForResponse(r=>new URL(r.url()).pathname===fixtureBridge+scopedPath('usage/dashboard')&&r.ok());
+        await range.selectOption(previous.time_range==='5h'?'7d':'5h');
+        await refreshed;await waitForUsageReady(frame);
+        assert.ok(await warning.isVisible());
+        await frame.getByRole('tab',{name:'Configuration'}).click();
+        await usage.click();await waitForUsageReady(frame);
+        assert.equal(await warning.isVisible(),false);
+        assert.equal(await range.inputValue(),previous.time_range);
+        assert.deepEqual(host.records.slice(from).filter(r=>r.path===path).map(r=>[r.method,r.status]),[['GET',503],['GET',200]]);
+        assert.deepEqual(await realPrefs(),previous);
+      }finally{await view.close();}
+    });
     await t.test('embedded activity and usage tabs persist preferences through the scoped bridge',async()=>{
       const view=await openBridge(browser,host,env);
       try{
