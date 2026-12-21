@@ -15,7 +15,7 @@ const REJECTED_KEY='cpa_model_router_rejected_key';
 const REJECTED_AT='cpa_model_router_rejected_at';
 const state={enabled:true,priority:'0',routes:[],availableModels:[],catalogIndex:{models:new Set(),compatibleModels:new Set()},catalogLoaded:false,catalogError:'',baselineSnapshot:null,dirty:false,busy:false};
 const usageState={
-  active:false,initialized:false,preferencesLoaded:false,loading:false,generation:0,controller:null,timer:0,filterTimer:0,displayedRange:null,displayedFilterKey:'',pendingFullRefresh:false,preferenceTimer:0,preferenceSaveGeneration:0,preferenceSaveInFlight:false,preferenceSaveQueued:false,resizeTimer:0,
+  active:false,initializationPromise:null,preferencesLoaded:false,loading:false,generation:0,controller:null,timer:0,filterTimer:0,displayedRange:null,displayedFilterKey:'',pendingFullRefresh:false,preferenceTimer:0,preferenceSaveGeneration:0,preferenceSaveInFlight:false,preferenceSaveQueued:false,resizeTimer:0,
   overview:null,groupPage:null,requestPage:null,range:'24h',granularity:'hour',customFrom:'',customTo:'',attribution:'',routerModel:'',providerModel:'',source:'',serviceTier:'',result:'',pricingDialogGeneration:0,pricingWriteInFlight:null,
   group:{dimension:'router_model',sort:'total_tokens',order:'desc',offset:0,limit:50},
   request:{sort:'time',order:'desc',offset:0,limit:50},
@@ -43,24 +43,43 @@ const connectEl=document.getElementById('connect');
 const authNoteEl=document.getElementById('auth-note');
 const workspaceEl=document.getElementById('workspace');
 const migrationAlert=document.getElementById('migration-alert');
-let migrationTimer;
-function showStorageStatus({message,locked,pending}){
-  migrationAlert.textContent=message;
+let migrationTimer,migrationCheck=0;
+function showStorageStatus({message,locked,pending,recovery_id}){
+  const recoveryID=locked&&typeof recovery_id==='string'?recovery_id:'';
+  // Keep keyboard focus and a pending confirmation across status polls.
+  if(!recoveryID||migrationAlert.dataset.recoveryId!==recoveryID){
+    migrationAlert.textContent=message;
+    migrationAlert.dataset.recoveryId=recoveryID;
+    if(resetDialogEl.open&&resetDialogEl.dataset.recoveryId)resetDialogEl.close();
+    if(recoveryID){
+      const recover=document.createElement('button');
+      recover.type='button';recover.id='migration-recover';recover.className='secondary';
+      recover.textContent='Clean request data and recover';
+      recover.addEventListener('click',()=>openResetDialog(recoveryID));
+      migrationAlert.append(recover);
+    }
+  }
   document.getElementById('usage-reset').disabled=locked||pending;
-  if(locked&&!workspaceEl.inert){
+  const wasLocked=workspaceEl.inert;
+  workspaceEl.inert=locked;
+  if(locked&&!wasLocked){
+    pauseUsageForMigration();
     document.querySelectorAll('dialog[open]').forEach(dialog=>dialog.close());
     migrationAlert.scrollIntoView({block:'nearest'});
   }
-  workspaceEl.inert=locked;
+  if(wasLocked&&!locked&&usageState.active)startUsageDashboard();
   clearTimeout(migrationTimer);
   if((locked||pending)&&!workspaceEl.hidden)migrationTimer=window.setTimeout(checkMigration,3000);
 }
 async function checkMigration(){
+  const check=++migrationCheck;
   try{
     const status=await requestManagementJSON(USAGE_API+'/status',{cache:'no-store'});
+    if(check!==migrationCheck)return;
     if(typeof status.locked!=='boolean'||typeof status.pending!=='boolean')throw new Error('Invalid storage status');
     showStorageStatus(status);
   }catch{
+    if(check!==migrationCheck)return;
     showStorageStatus({message:'Unable to confirm storage status. Reconnecting…',locked:workspaceEl.inert,pending:true});
   }
 }
@@ -255,7 +274,7 @@ const PLUGIN_LIST='/v8/management/plugins';
 const SCOPED_ROOT='/v8/management/plugin-routes/model-router';
 const pluginMethods=new Map([
   ['GET',new Set(['catalog','activity','activity/detail','usage/status','usage/dashboard','usage/overview','usage/groups','usage/requests','usage/prices','usage/preferences'])],
-  ['POST',new Set(['validate','usage/prices/sync','usage/reset'])],
+  ['POST',new Set(['validate','usage/prices/sync','usage/reset','usage/recover'])],
   ['PUT',new Set(['usage/prices','usage/preferences'])]
 ]);
 // CPAMP reserves both ancestors and descendants of each namespace. Descendants of listed roots are implicit.
@@ -451,7 +470,9 @@ async function readManagementResponse(response){
   if(!text)return {};
   let payload;
   try{payload=JSON.parse(text)}catch(_error){return {message:text}}
-  if(response.status===423&&['migration_locked','history_pending'].includes(payload?.error)){
+  // Once locked, only /usage/status may update the alert. Faster activity
+  // polls must not clear a recovery confirmation or postpone that check.
+  if(response.status===423&&!workspaceEl.inert&&['migration_locked','history_pending'].includes(payload?.error)){
     showStorageStatus({message:payload.message,locked:payload.error==='migration_locked',pending:true});
   }
   return payload;
@@ -769,7 +790,8 @@ async function requestManagementJSON(url,options={},metadata={}){
   const operation=Number.isSafeInteger(metadata.operation_id)&&metadata.operation_id>0?metadata.operation_id:++operationSequence;
   const context=currentManagementContext(operation);
   const method=String(options.method??'GET').toUpperCase(),route=routeInfo(url,method);
-  if(workspaceEl.inert&&method!=='GET')throw Object.assign(new Error(migrationAlert.textContent),{status:423});
+  const recovering=method==='POST'&&route?.path===USAGE_API+'/recover'&&migrationAlert.dataset.recoveryId;
+  if(workspaceEl.inert&&method!=='GET'&&!recovering)throw Object.assign(new Error(migrationAlert.textContent),{status:423});
   if(context.mode==='direct'){
     if(!route)throw new Error('Unknown Model Router management route.');
     const key=directManagementKey();

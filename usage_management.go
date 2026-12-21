@@ -15,9 +15,10 @@ import (
 const maxPriceRequestBytes = 2 << 20
 
 type storageStatus struct {
-	Message string `json:"message"`
-	Locked  bool   `json:"locked"`
-	Pending bool   `json:"pending"`
+	Message    string `json:"message"`
+	Locked     bool   `json:"locked"`
+	Pending    bool   `json:"pending"`
+	RecoveryID string `json:"recovery_id,omitempty"`
 }
 
 func (p *modelRouterPlugin) storageStatus() storageStatus {
@@ -27,8 +28,11 @@ func (p *modelRouterPlugin) storageStatus() storageStatus {
 	if p.store != nil && p.store.corrupt() {
 		return storageStatus{Message: usageCorruptionWarning, Locked: true}
 	}
-	if p.upgrade != nil || p.quiesced.Load() {
-		return storageStatus{Message: p.upgrade.lockMessage(), Locked: true}
+	if p.quiesced.Load() {
+		return storageStatus{Message: "Storage is switching. Tracking and edits are paused.", Locked: true}
+	}
+	if p.upgrade != nil {
+		return p.upgrade.lockedStatus()
 	}
 	u := p.history
 	if u == nil {
@@ -252,6 +256,26 @@ func handleUsagePreferences(plugin *modelRouterPlugin, request pluginapi.Managem
 	default:
 		return usageMethodNotAllowed(http.MethodGet, http.MethodPut)
 	}
+}
+
+func handleUsageRecovery(plugin *modelRouterPlugin, request pluginapi.ManagementRequest) pluginapi.ManagementResponse {
+	if request.Method != http.MethodPost {
+		return usageMethodNotAllowed(http.MethodPost)
+	}
+	var input struct {
+		Confirm     string `json:"confirm"`
+		OperationID string `json:"operation_id"`
+	}
+	if err := decodeManagementJSON(request.Body, maxManagementRequestBytes, &input); err != nil {
+		return usageBadRequest(err)
+	}
+	if input.Confirm != "recover" || input.OperationID == "" {
+		return usageBadRequest(errors.New("confirm recovery and specify the failed migration operation"))
+	}
+	if !plugin.startUsageRecovery(input.OperationID) {
+		return modelRouterJSONResponse(http.StatusConflict, map[string]string{"error": "stale_recovery", "message": "Storage status changed. Check the current migration alert."})
+	}
+	return modelRouterJSONResponse(http.StatusAccepted, map[string]bool{"recovering": true})
 }
 
 func handleUsageReset(plugin *modelRouterPlugin, request pluginapi.ManagementRequest) pluginapi.ManagementResponse {

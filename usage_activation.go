@@ -168,8 +168,8 @@ func checkImportWriter(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
-func (u *usageUpgrade) resume(ctx context.Context) (result error) {
-	if u.admissionErr != nil {
+func (u *usageUpgrade) resume(ctx context.Context, settingsOnly bool) (result error) {
+	if u.admissionErr != nil && !settingsOnly {
 		return u.admissionErr
 	}
 	source, err := canonicalUsagePathMode(u.source, false)
@@ -178,6 +178,13 @@ func (u *usageUpgrade) resume(ctx context.Context) (result error) {
 	}
 	root := upgradeDirectory(source)
 	fresh := absentRecoveryFile(root) == nil
+	expectedStatus := "pending"
+	if settingsOnly {
+		if !fresh {
+			return errStaleActivation
+		}
+		expectedStatus = "complete"
+	}
 	if fresh {
 		if err = absentRecoveryFile(root + ".selected"); err != nil {
 			return err
@@ -199,7 +206,7 @@ func (u *usageUpgrade) resume(ctx context.Context) (result error) {
 		if err != nil {
 			return err
 		}
-		if fresh && (m.ID != u.id || m.Status != "pending") {
+		if fresh && (m.ID != u.id || m.Status != expectedStatus) {
 			return errStaleActivation
 		}
 		if err := ctx.Err(); err != nil {
@@ -239,6 +246,12 @@ func (u *usageUpgrade) resume(ctx context.Context) (result error) {
 		}
 		u.log("ready", "resumed", nil)
 		return nil
+	}
+	if settingsOnly {
+		if err = u.recoverSettings(ctx, source); err != nil {
+			return err
+		}
+		return activate()
 	}
 	if !fresh {
 		if err = activate(); err != nil || m.Status != "pending" {

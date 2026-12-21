@@ -138,21 +138,62 @@ func (u *usageUpgrade) start() {
 		return
 	}
 	u.mu.Lock()
+	defer u.mu.Unlock()
 	if u.stopped || u.done != nil {
-		u.mu.Unlock()
 		return
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	u.cancel, u.done, u.phase = cancel, make(chan struct{}), "settings"
-	go u.run(ctx)
-	u.mu.Unlock()
+	u.startLocked(false)
 }
 
-func (u *usageUpgrade) run(ctx context.Context) {
+// Only the failed, pre-activation worker can be replaced. A failure during
+// background import may already have live requests in the selected store.
+func (u *usageUpgrade) canRecoverLocked() bool {
+	if u.stopped || u.verified != nil || u.phase != "failed" || u.sourceErr != nil || len(readerBinary) == 0 ||
+		!errors.Is(u.failure, errLegacyOwner) || errors.Is(u.failure, errLegacyJournal) || errors.Is(u.failure, errLegacyCleanup) {
+		return false
+	}
+	select {
+	case <-u.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *modelRouterPlugin) startUsageRecovery(id string) bool {
+	u := p.upgrade
+	if u == nil || id != u.id {
+		return false
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	modelRouterABIState.Lock()
+	defer modelRouterABIState.Unlock()
+	if modelRouterABIState.plugin != p || modelRouterABIState.shuttingDown || p.quiesced.Load() || !u.canRecoverLocked() {
+		return false
+	}
+	u.startLocked(true)
+	return true
+}
+
+func (u *usageUpgrade) startLocked(settingsOnly bool) {
+	ctx, cancel := context.WithCancel(context.Background())
+	u.cancel, u.done, u.phase, u.failure = cancel, make(chan struct{}), "settings", nil
+	if settingsOnly {
+		u.phase = "recovering"
+	}
+	go u.run(ctx, settingsOnly)
+}
+
+func (u *usageUpgrade) run(ctx context.Context, settingsOnly bool) {
 	defer close(u.done)
 	defer u.cancel()
-	u.log("pause", "started", nil)
-	err := u.resume(ctx)
+	phase := "pause"
+	if settingsOnly {
+		phase = "recovery"
+	}
+	u.log(phase, "started", nil)
+	err := u.resume(ctx, settingsOnly)
 	if err == nil {
 		return
 	}
@@ -162,9 +203,13 @@ func (u *usageUpgrade) run(ctx context.Context) {
 		u.log("cancel", "cancelled", nil)
 		return
 	}
-	u.phase, u.failure = "failed", err
+	phase = "failed"
+	if settingsOnly {
+		phase = "recovery_failed"
+	}
+	u.phase, u.failure = phase, err
 	u.mu.Unlock()
-	u.log("failed", "failed", err)
+	u.log(phase, "failed", err)
 }
 
 func (u *usageUpgrade) stop() {

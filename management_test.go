@@ -38,6 +38,7 @@ func TestModelRouterABIAdvertisesConfigurationResource(t *testing.T) {
 	}
 	wantedRoutes := map[string]bool{
 		http.MethodGet + " /plugins/model-router/usage/status":       false,
+		http.MethodPost + " /plugins/model-router/usage/recover":     false,
 		http.MethodGet + " /plugins/model-router/catalog":            false,
 		http.MethodGet + " /plugins/model-router/activity":           false,
 		http.MethodGet + " /plugins/model-router/activity/detail":    false,
