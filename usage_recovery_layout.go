@@ -81,13 +81,15 @@ func readCurrentState(tx *sql.Tx) (recoveryState, error) {
 	return state, q.checkSequence(state.Sequence)
 }
 
+var errInvalidRequestSequence = invalidRecoveryState("request sequence")
+
 func (q usageQuery) checkSequence(high int64) error {
 	v, err := q.singleton("SELECT max(sequence) FROM requests NOT INDEXED", 1)
 	if err != nil || v[0] == nil {
 		return err
 	}
 	if n, ok := v[0].(int64); !ok || n > high {
-		return invalidRecoveryState("maximum request sequence")
+		return errInvalidRequestSequence
 	}
 	return nil
 }
@@ -103,10 +105,10 @@ func (q usageQuery) settings(legacy bool) (recoveryState, error) {
 		return state, err
 	}
 	id, version, sequence, prune, price, prefs, p := v[0], v[1], v[2], v[3], v[4], v[5], v[6]
-	seq, ok := sequence.(int64)
+	seq, validSequence := sequence.(int64)
 	pv, valid := p.(int64)
-	if id != int64(1) || version != int64(usageStorageSchemaVersion) || !ok || seq < 0 || seq == math.MaxInt64 || !valid || pv < 0 || pv > recoveryPolicyVersion {
-		return state, invalidRecoveryState("schema, sequence or policy version")
+	if id != int64(1) || version != int64(usageStorageSchemaVersion) || !valid || pv < 0 || pv > recoveryPolicyVersion {
+		return state, invalidRecoveryState("schema or policy version")
 	}
 	state = recoveryState{Sequence: seq, Policy: int(pv), Prune: prune, Prices: price, Preferences: prefs}
 	day, ok := prune.(string)
@@ -145,6 +147,11 @@ func (q usageQuery) settings(legacy bool) (recoveryState, error) {
 		if !decodeRecoveryPreferences(preferences, &pref) {
 			return state, invalidRecoveryState("preference format")
 		}
+	}
+	// Only a legacy import can use the verified settings without the old
+	// counter. Never classify a settings failure as a history-only problem.
+	if !validSequence || seq < 0 || seq == math.MaxInt64 {
+		return state, errInvalidRequestSequence
 	}
 	return state, nil
 }

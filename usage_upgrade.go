@@ -15,7 +15,8 @@ type usageUpgrade struct {
 	failure, admissionErr error
 	cancel                context.CancelFunc
 	done                  chan struct{}
-	stopped               bool
+	stopped, startedFresh bool
+	rootOccupied          bool
 	original              os.FileInfo
 	sourceErr             error
 	copied, skipped       int64
@@ -81,7 +82,9 @@ func (u *usageUpgrade) log(phase, outcome string, err error) {
 	}
 	u.mu.Unlock()
 	level := "info"
-	if err != nil {
+	if err != nil && outcome == "isolated" {
+		fields["owner_check"] = legacyOwnerCheck(err)
+	} else if err != nil {
 		level = "error"
 		for k, v := range recoveryCause(err) {
 			fields[k] = v
@@ -100,7 +103,7 @@ func (u *usageUpgrade) log(phase, outcome string, err error) {
 			fields["cause"] = "unverified_legacy_owner"
 			fields["owner_check"] = legacyOwnerCheck(err)
 		}
-	} else if outcome == "partial" {
+	} else if outcome == "partial" || outcome == "started_fresh" {
 		level = "warn"
 	}
 	logModelRouterEvent("", level, "model_router.storage.migration", fields)
@@ -145,16 +148,27 @@ func (u *usageUpgrade) start() {
 	u.startLocked(false)
 }
 
-// Only the failed, pre-activation worker can be replaced. A failure during
-// background import may already have live requests in the selected store.
+func canIsolateOwner(err error) bool {
+	return len(readerBinary) != 0 && errors.Is(err, errLegacyOwner) &&
+		!errors.Is(err, errLegacyPeer) && !errors.Is(err, errLegacyJournal) && !errors.Is(err, errLegacyCleanup)
+}
+
+// A selection can already be durable when the reader fails during cleanup,
+// before activation sets verified. Only a reload can reuse that selection.
+func (u *usageUpgrade) markRootOccupied() {
+	u.mu.Lock()
+	u.rootOccupied = true
+	u.mu.Unlock()
+}
+
 func (u *usageUpgrade) canRecoverLocked() bool {
-	if u.stopped || u.verified != nil || u.phase != "failed" || u.sourceErr != nil || len(readerBinary) == 0 ||
-		!errors.Is(u.failure, errLegacyOwner) || errors.Is(u.failure, errLegacyJournal) || errors.Is(u.failure, errLegacyCleanup) {
+	if u.stopped || u.rootOccupied || u.verified != nil || u.phase != "failed" || u.sourceErr != nil || len(readerBinary) == 0 {
 		return false
 	}
 	select {
 	case <-u.done:
-		return true
+		return canIsolateOwner(u.failure) || errors.Is(u.failure, errLegacySourceBusy) ||
+			errors.Is(u.failure, errReaderStart) || errors.Is(u.failure, errReaderStream)
 	default:
 		return false
 	}

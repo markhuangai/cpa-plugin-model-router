@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -188,14 +189,43 @@ func TestMigrationIgnoresUnusedSchema(t *testing.T) {
 	}
 }
 
+func TestMigrationStartsFreshOnlyWithVerifiedSettings(t *testing.T) {
+	for _, counter := range []string{"6", "-1", "'unknown'", "9223372036854775807"} {
+		t.Run(counter, func(t *testing.T) {
+			f := seedReleasedUsageFixture(t, "v0.7.1")
+			recoveryFixtureExec(t, f.db, "UPDATE store_state SET next_sequence="+counter)
+			p := f.migrate(t)
+			status := p.storageStatus()
+			if status.Locked || status.Pending || status.RecoveryID != "" || !strings.Contains(status.Message, "empty history") {
+				t.Fatal("expected a nonblocking notice about the fresh history", status)
+			}
+			if recoveryFixtureInt(t, p.store.db, "SELECT count(*) FROM requests") != 0 ||
+				recoveryFixtureInt(t, p.store.db, "SELECT count(*) FROM store_state WHERE next_sequence=0 AND prices_json IS ? AND preferences_json IS ?", []byte(releasedUsageFixturePrices), releasedUsageFixturePrefs) != 1 {
+				t.Fatal("expected only saved settings in the fresh database")
+			}
+			if err := p.store.recordUsage(recoveryFixtureRecord(0, time.Now().UTC()), "", 0, nil); err != nil {
+				t.Fatal(err)
+			}
+			resetModelRouterABIState(t)
+			reloaded := selectUpgradeFixture(t, f.path)
+			if reloaded.store == nil || reloaded.storageStatus() != (storageStatus{}) ||
+				recoveryFixtureInt(t, reloaded.store.db, "SELECT count(*) FROM requests") != 1 ||
+				recoveryFixtureInt(t, reloaded.store.db, "SELECT next_sequence FROM store_state") != 1 {
+				t.Fatal("reload lost new tracking or replayed old history")
+			}
+		})
+	}
+}
+
 func TestMigrationRequiresUsableSource(t *testing.T) {
 	for name, change := range map[string]string{
-		"version":         "UPDATE store_state SET storage_schema_version=99",
-		"low-sequence":    "UPDATE store_state SET next_sequence=6",
-		"malformed-price": "UPDATE store_state SET prices_json='bad'",
-		"missing-setting": "ALTER TABLE store_state DROP COLUMN preferences_json",
-		"missing-payload": "ALTER TABLE requests DROP COLUMN payload",
-		"nonunique":       "ALTER TABLE requests RENAME TO old; CREATE TABLE requests AS SELECT * FROM old",
+		"version":                     "UPDATE store_state SET storage_schema_version=99",
+		"bad-counter-and-price":       "UPDATE store_state SET next_sequence=-1, prices_json='bad'",
+		"bad-counter-and-preferences": "UPDATE store_state SET next_sequence=6, preferences_json='bad'",
+		"malformed-price":             "UPDATE store_state SET prices_json='bad'",
+		"missing-setting":             "ALTER TABLE store_state DROP COLUMN preferences_json",
+		"missing-payload":             "ALTER TABLE requests DROP COLUMN payload",
+		"nonunique":                   "ALTER TABLE requests RENAME TO old; CREATE TABLE requests AS SELECT * FROM old",
 	} {
 		t.Run(name, func(t *testing.T) {
 			resetModelRouterABIState(t)

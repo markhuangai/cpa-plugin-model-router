@@ -81,30 +81,40 @@ func modelRouterManagementRegistration() managementRegistrationResponse {
 
 func (u *usageUpgrade) lockedStatus() storageStatus {
 	u.mu.Lock()
-	defer u.mu.Unlock()
+	phase, failure, stopped := u.phase, u.failure, u.stopped
+	eligible := u.canRecoverLocked()
+	u.mu.Unlock()
 	status := storageStatus{Locked: true}
 	switch {
-	case u.phase == "recovering":
+	case phase == "recovering":
 		status.Message = "Verifying saved prices and preferences. Tracking and edits are paused during recovery."
-	case u.phase == "recovery_failed":
+	case phase == "recovery_failed":
 		reason := "Recovery stopped. Tracking and edits remain paused."
 		switch {
-		case errors.Is(u.failure, errCriticalSQLiteState):
+		case errors.Is(failure, errCriticalSQLiteState):
 			reason += " The saved settings or database layout could not be verified."
-		case errors.Is(u.failure, errLegacyPeer), errors.Is(u.failure, errUsageOwnerBusy):
+		case errors.Is(failure, errLegacyPeer), errors.Is(failure, errUsageOwnerBusy):
 			reason += " Another plugin or process still holds storage."
-		case errors.Is(u.failure, errReaderStart):
+		case errors.Is(failure, errReaderStart):
 			reason += " The isolated reader could not start. Check temporary directory permissions."
 		}
 		status.Message = reason + " Check model_router.storage.migration for operation " + u.id + ", fix the cause and reload with the same data_path."
-	case hasSQLiteCorruptionEvidence(u.failure):
+	case hasSQLiteCorruptionEvidence(failure):
 		status.Message = usageCorruptionWarning
-	case errors.Is(u.failure, errCriticalSQLiteState):
-		status.Message = "Stored settings or database layout are invalid. Tracking and edits are paused. Repair the original database and reload the plugin."
-	case u.canRecoverLocked():
+	case errors.Is(failure, errCriticalSQLiteState):
+		status.Message = "Stored settings or database layout are invalid. Tracking and edits are paused. Check model_router.storage.migration for operation " + u.id + ", repair the original database and reload the plugin."
+	case eligible && absentRecoveryFile(upgradeDirectory(u.source)) == nil:
+		// Another process may have published since this worker failed.
 		status.RecoveryID = u.id
-		status.Message = "Migration stopped. Tracking and edits remain paused because the previous plugin could not be verified. To keep history, check model_router.storage.migration for operation " + u.id + " and reload after fixing the cause."
-	case u.failure != nil || u.stopped:
+		reason := "The previous plugin could not be verified."
+		switch {
+		case errors.Is(failure, errLegacySourceBusy):
+			reason = "Another process holds the original database. Release that lock before retrying."
+		case errors.Is(failure, errReaderStart), errors.Is(failure, errReaderStream):
+			reason = "The isolated reader could not finish. Check temporary directory permissions and execution access."
+		}
+		status.Message = "Migration stopped. Tracking and edits remain paused. " + reason + " To keep history, check model_router.storage.migration for operation " + u.id + " and reload after fixing the cause."
+	case failure != nil || stopped:
 		status.Message = "Migration stopped. Tracking and edits remain paused. Check model_router.storage.migration for operation " + u.id + ", fix the cause and reload with the same data_path."
 	default:
 		status.Message = "Migration in progress. Tracking and edits are paused. Editing will resume when settings are ready."
