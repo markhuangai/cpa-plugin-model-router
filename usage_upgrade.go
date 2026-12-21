@@ -16,6 +16,7 @@ type usageUpgrade struct {
 	cancel                context.CancelFunc
 	done                  chan struct{}
 	stopped, startedFresh bool
+	rootOccupied          bool
 	original              os.FileInfo
 	sourceErr             error
 	copied, skipped       int64
@@ -152,10 +153,16 @@ func canIsolateOwner(err error) bool {
 		!errors.Is(err, errLegacyPeer) && !errors.Is(err, errLegacyJournal) && !errors.Is(err, errLegacyCleanup)
 }
 
-// Only the failed, pre-activation worker can be replaced. A failure during
-// background import may already have live requests in the selected store.
+// A selection can already be durable when the reader fails during cleanup,
+// before activation sets verified. Only a reload can reuse that selection.
+func (u *usageUpgrade) markRootOccupied() {
+	u.mu.Lock()
+	u.rootOccupied = true
+	u.mu.Unlock()
+}
+
 func (u *usageUpgrade) canRecoverLocked() bool {
-	if u.stopped || u.verified != nil || u.phase != "failed" || u.sourceErr != nil || len(readerBinary) == 0 {
+	if u.stopped || u.rootOccupied || u.verified != nil || u.phase != "failed" || u.sourceErr != nil || len(readerBinary) == 0 {
 		return false
 	}
 	select {

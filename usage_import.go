@@ -138,6 +138,12 @@ func (u *usageUpgrade) lockRecoverySource(source string) (*usageFileLock, error)
 	if err := u.checkSource(source); err != nil {
 		return nil, err
 	}
+	return acquireLegacySourceLock(source)
+}
+
+// A verified v0.7.1 library can supply a reader, but it cannot establish
+// whether another process holds the current plugin's storage lock.
+func acquireLegacySourceLock(source string) (*usageFileLock, error) {
 	lock, err := acquireUsageFileLock(source)
 	if errors.Is(err, errUsageOwnerBusy) {
 		return nil, errors.Join(errLegacySourceBusy, err)
@@ -211,13 +217,11 @@ func (u *usageUpgrade) readVerifiedLegacy(ctx context.Context, source string, vi
 	if err != nil {
 		return err
 	}
-	if len(owners) == 0 {
-		lock, e := acquireUsageFileLock(source)
-		if e != nil {
-			return e
-		}
-		defer func() { result = errors.Join(result, lock.Close()) }()
+	lock, err := acquireLegacySourceLock(source)
+	if err != nil {
+		return err
 	}
+	defer func() { result = errors.Join(result, lock.Close()) }()
 	if err = u.checkSource(source); err != nil {
 		return err
 	}

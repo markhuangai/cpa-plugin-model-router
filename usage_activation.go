@@ -153,6 +153,7 @@ func (u *usageUpgrade) publish(ctx context.Context, source string, m *usageImpor
 	if err = renameLegacyNoReplace(stage, root); err != nil {
 		return err
 	}
+	u.markRootOccupied()
 	return errors.Join(syncParentDirectory(root), verifySnapshotIdentity(filepath.Join(root, "usage.db"), staged))
 }
 
@@ -175,11 +176,14 @@ func (u *usageUpgrade) resume(ctx context.Context, settingsOnly bool) (result er
 	}
 	root := upgradeDirectory(source)
 	fresh := absentRecoveryFile(root) == nil
-	if u.admissionErr != nil && !settingsOnly && !canIsolateOwner(u.admissionErr) {
-		return u.admissionErr
+	if !fresh {
+		u.markRootOccupied()
+		if settingsOnly {
+			return errStaleActivation
+		}
 	}
-	if !fresh && (settingsOnly || u.admissionErr != nil) {
-		return errStaleActivation
+	if u.admissionErr != nil && !settingsOnly && (!fresh || !canIsolateOwner(u.admissionErr)) {
+		return u.admissionErr
 	}
 	expectedStatus := "pending"
 	if settingsOnly {
@@ -279,6 +283,7 @@ func (u *usageUpgrade) resume(ctx context.Context, settingsOnly bool) (result er
 			if e == errInvalidRequestSequence {
 				// The saved settings are valid, but we cannot safely reserve the
 				// old IDs. Keep the source and never replay it into the new store.
+				u.log("settings", "invalid_request_sequence", nil)
 				expectedStatus = "complete"
 				return u.publishFresh(ctx, source, state)
 			}

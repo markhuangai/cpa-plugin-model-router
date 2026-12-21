@@ -25,7 +25,7 @@ func TestSQLiteOwnerRecovery(t *testing.T) {
 	const version = "9.90.2"
 	staged := filepath.Join(t.TempDir(), "candidate.so")
 	runSmokeCommand(t, ".", "bash", ".github/xgo/build-plugin.sh", "build", "-buildmode=c-shared", "-ldflags", "-X main.pluginVersion="+version, "-o", staged, ".")
-	for _, mode := range []string{"missing-shadow", "digest-mismatch", "unsafe-counter", "manual-backup"} {
+	for _, mode := range []string{"missing-shadow", "digest-mismatch", "unsafe-counter", "manual-backup", "verified-writer"} {
 		t.Run(mode, func(t *testing.T) {
 			exerciseOwnerRecovery(t, mode, staged, version)
 		})
@@ -34,7 +34,7 @@ func TestSQLiteOwnerRecovery(t *testing.T) {
 
 func exerciseOwnerRecovery(t *testing.T, mode, candidate, version string) {
 	release := publishedV071Library(t)
-	if mode != "missing-shadow" {
+	if mode != "missing-shadow" && mode != "verified-writer" {
 		// An inert byte changes the digest without changing the old plugin's behavior.
 		release = append(release, 0)
 	}
@@ -62,7 +62,7 @@ func exerciseOwnerRecovery(t *testing.T, mode, candidate, version string) {
 		t.Fatal(err)
 	}
 	switch mode {
-	case "manual-backup":
+	case "manual-backup", "verified-writer":
 		recoveryFixtureExec(t, db, "UPDATE store_state SET next_sequence=-1")
 	case "unsafe-counter":
 		recoveryFixtureExec(t, db, "UPDATE store_state SET next_sequence=0")
@@ -71,7 +71,7 @@ func exerciseOwnerRecovery(t *testing.T, mode, candidate, version string) {
 		recoveryFixtureExec(t, db, "UPDATE store_state SET next_sequence=2")
 	}
 	recoveryFixtureClose(t, db)
-	if mode == "manual-backup" {
+	if mode == "manual-backup" || mode == "verified-writer" {
 		// Hold the source lock across the automatic attempt only.
 		blocker, err = acquireUsageFileLock(path)
 		if err != nil {
@@ -96,9 +96,12 @@ func exerciseOwnerRecovery(t *testing.T, mode, candidate, version string) {
 			time.Sleep(30 * time.Millisecond)
 		}
 	}
-	id := waitForSelectionEvent(t, f, version, "legacy_reader")
-	if !strings.Contains(upgradeLogs(t, f), `"owner_check":"`+ownerCheck+`"`) {
-		t.Fatal("missing isolated reader diagnostic", ownerCheck)
+	id := waitForSelectionEvent(t, f, version, "pause")
+	if mode != "verified-writer" {
+		waitForSelectionEvent(t, f, version, "legacy_reader")
+		if !strings.Contains(upgradeLogs(t, f), `"owner_check":"`+ownerCheck+`"`) {
+			t.Fatal("missing isolated reader diagnostic", ownerCheck)
+		}
 	}
 	post := func(body string, want int) {
 		t.Helper()
@@ -117,9 +120,12 @@ func exerciseOwnerRecovery(t *testing.T, mode, candidate, version string) {
 		}
 	}
 	confirm := fmt.Sprintf(`{"confirm":"recover","operation_id":%q}`, id)
-	if mode == "manual-backup" {
+	if blocker != nil {
 		waitForSelectionEvent(t, f, version, "failed")
 		waitStatus(id)
+		if mode == "verified-writer" && strings.Contains(upgradeLogs(t, f), `"phase":"legacy_reader"`) {
+			t.Fatal("expected the original published library to pass verification")
+		}
 		if !strings.Contains(upgradeLogs(t, f), `"cause":"ownership_contended"`) || absentRecoveryFile(upgradeDirectory(path)) != nil {
 			t.Fatal("expected the source lock to prevent publication")
 		}
@@ -153,12 +159,12 @@ func exerciseOwnerRecovery(t *testing.T, mode, candidate, version string) {
 	status := getSmokeManagementJSON[storageStatus](t, f.baseURL, modelRouterUsageBasePath+"/status")
 	wantHistory, next := 0, uint64(1)
 	switch mode {
-	case "manual-backup":
+	case "manual-backup", "verified-writer":
 		if status.Message != "" {
 			t.Fatal("manual recovery left a warning", status)
 		}
 	case "unsafe-counter":
-		if !strings.Contains(status.Message, "empty history") {
+		if !strings.Contains(status.Message, "empty history") || !strings.Contains(upgradeLogs(t, f), `"outcome":"invalid_request_sequence"`) {
 			t.Fatal("missing fresh history notice", status)
 		}
 	default:
@@ -203,6 +209,59 @@ func TestSQLiteOwnerRecoveryRefusals(t *testing.T) {
 	original := readerBinary
 	readerBinary = recoveryFixtureFile(t, bin)
 	defer func() { readerBinary = original }()
+	for _, when := range []string{"before publication", "after publication"} {
+		t.Run("reader interrupted "+when, func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("uses a shell wrapper to interrupt the reader")
+			}
+			resetModelRouterABIState(t)
+			f := seedReleasedUsageFixture(t, "v0.7.1")
+			recoveryFixtureExec(t, f.db, "UPDATE store_state SET next_sequence=0")
+			recoveryFixtureClose(t, f.db)
+			p := registerUpgradeFixture(t, f.path)
+			p.upgrade.admissionErr = errLegacyDigest
+			reader := readerBinary
+			defer func() { readerBinary = reader }()
+			// Either exit immediately, or serve real queries until the worker
+			// closes stdin and then report a failure during reader cleanup.
+			script := "#!/bin/sh\n"
+			if when == "after publication" {
+				script += "'" + strings.ReplaceAll(bin, "'", "'\\''") + "'\n"
+			}
+			readerBinary = []byte(script + "exit 1\n")
+			p.upgrade.start()
+			waitUpgradeWorker(t, p.upgrade)
+			status := p.storageStatus()
+			if !errors.Is(p.upgrade.failure, errReaderStream) || p.upgrade.verified != nil || !status.Locked {
+				t.Fatal("expected interruption before activation", p.upgrade.failure, status)
+			}
+			if when == "before publication" {
+				if status.RecoveryID != p.upgrade.id || absentRecoveryFile(upgradeDirectory(f.path)) != nil {
+					t.Fatal("interrupted reader did not offer the backup", status)
+				}
+				return
+			}
+			m, err := selectedUsage(f.path)
+			if err != nil || m.ID != p.upgrade.id || m.Status != "complete" {
+				t.Fatal("missing completed selection", m, err)
+			}
+			if status.RecoveryID != "" || !strings.Contains(status.Message, "reload") {
+				t.Fatal("expected reload guidance without recovery", status)
+			}
+			req := pluginapi.ManagementRequest{Path: modelRouterUsageBasePath + "/recover", Method: http.MethodPost,
+				Body: recoveryFixtureJSON(t, map[string]string{"confirm": "recover", "operation_id": m.ID})}
+			if r := handleModelRouterManagement(p, req); r.StatusCode != http.StatusLocked {
+				t.Fatal("recovery accepted after publication", r.StatusCode)
+			}
+			resetModelRouterABIState(t)
+			reloaded := selectUpgradeFixture(t, f.path)
+			if reloaded.store == nil || reloaded.history.verified.ID != m.ID || reloaded.storageStatus().Locked ||
+				recoveryFixtureInt(t, reloaded.store.db, "SELECT count(*) FROM requests") != 0 ||
+				recoveryFixtureInt(t, reloaded.store.db, "SELECT count(*) FROM store_state WHERE next_sequence=0 AND prices_json IS ? AND preferences_json IS ?", []byte(releasedUsageFixturePrices), releasedUsageFixturePrefs) != 1 {
+				t.Fatal("reload did not activate the saved settings and fresh history")
+			}
+		})
+	}
 	for name, refusal := range map[string]error{
 		"unreleased peer": errLegacyPeer,
 		"cleanup failed":  errors.Join(errLegacyBuild, errLegacyCleanup),
@@ -243,7 +302,7 @@ func TestSQLiteOwnerRecoveryRefusals(t *testing.T) {
 		want error
 	}{
 		{"prices", errCriticalSQLiteState}, {"preferences", errCriticalSQLiteState},
-		{"writer", errUsageOwnerBusy}, {"replaced", errUsageOwnerIdentity}, {"selection", errStaleActivation},
+		{"writer", errUsageOwnerBusy}, {"replaced", errUsageOwnerIdentity}, {"selection", errLegacyDigest},
 	} {
 		for _, mode := range []string{"automatic", "manual"} {
 			t.Run(tc.name+"/"+mode, func(t *testing.T) {
@@ -289,6 +348,17 @@ func TestSQLiteOwnerRecoveryRefusals(t *testing.T) {
 				} else {
 					req := pluginapi.ManagementRequest{Path: modelRouterUsageBasePath + "/recover", Method: http.MethodPost,
 						Body: recoveryFixtureJSON(t, map[string]string{"confirm": "recover", "operation_id": p.upgrade.id})}
+					if tc.name == "selection" {
+						// A competing migration can publish after the failed attempt.
+						if p.storageStatus().RecoveryID != "" || handleModelRouterManagement(p, req).StatusCode != http.StatusLocked {
+							t.Fatal("recovery still offered for an occupied destination")
+						}
+						// If it appears just after confirmation, the worker must also refuse it.
+						if err := p.upgrade.resume(t.Context(), true); !errors.Is(err, errStaleActivation) || string(recoveryFixtureFile(t, root)) != "other selection" {
+							t.Fatal("manual recovery did not reject a stale selection", err)
+						}
+						return
+					}
 					if r := handleModelRouterManagement(p, req); r.StatusCode != http.StatusAccepted {
 						t.Fatalf("recovery request rejected: %d", r.StatusCode)
 					}
@@ -302,10 +372,16 @@ func TestSQLiteOwnerRecoveryRefusals(t *testing.T) {
 				if mode == "automatic" && tc.name == "writer" {
 					wantID = p.upgrade.id
 				}
+				if tc.want == errCriticalSQLiteState && !strings.Contains(status.Message, p.upgrade.id) {
+					t.Fatal("missing operation ID for invalid settings", status)
+				}
 				if !errors.Is(p.upgrade.failure, tc.want) || !status.Locked || status.RecoveryID != wantID || mode == "manual" && !strings.Contains(status.Message, "Recovery stopped") {
 					t.Fatal("failed recovery did not stay locked", status, p.upgrade.failure)
 				}
 				if tc.name == "selection" {
+					if legacyOwnerCheck(p.upgrade.failure) != "digest_mismatch" {
+						t.Fatal("existing selection masked the owner check", p.upgrade.failure)
+					}
 					if string(recoveryFixtureFile(t, root)) != "other selection" {
 						t.Fatal("recovery replaced an existing selection")
 					}
