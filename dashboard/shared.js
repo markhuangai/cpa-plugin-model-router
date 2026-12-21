@@ -261,6 +261,7 @@ const pluginMethods=new Map([
 // CPAMP reserves both ancestors and descendants of each namespace. Descendants of listed roots are implicit.
 const reservedPrefixes=['/.well-known','/favicon.ico','/apple-touch-icon.png','/assets','/health','/healthz','/keepalive','/management.html','/models','/setup','/status','/v0','/v1','/v1beta','/v8','/openai/v1','/backend-api/codex','/api/provider','/api/v2','/api/gateway','/callback','/anthropic/callback','/codex/callback','/antigravity/callback','/devin/callback','/usage-service','/internal'];
 const reconnectMessage='Reopen Model Router from an updated CPAMP Full Web Manager with a verified routing context.';
+const hostSessionMessage='Check your sign-in in CPAMP Full Web, then reopen Model Router.';
 const registrationMessage='Check that Model Router is enabled and registered on CPA v8.1.29 or later, and that CPAMP supports plugin discovery and scoped routes. Then reload.';
 const configBridgeMessage='Check CPAMP’s versioned configuration bridge and CPA v8.1.29 or later, then reload.';
 let pinnedManagementContext=null,bridgeAuth=null,discoveryEntry=null;
@@ -293,8 +294,19 @@ function inspectManagementContext(){
     if(context?.state!=='verified_effective'||!validControlPrefix(prefix)||
        !(loc.pathname===prefix||loc.pathname.startsWith(prefix+'/'))||
        !Number.isSafeInteger(context.revision)||context.revision<=0)return {mode:'blocked'};
-    return {mode:'bridge',base:origin+prefix+'/api/v2/cpamp',revision:context.revision,
-      cookies:Boolean(doc.querySelector('meta[name="cpamp-edge-auth-same-origin-cookies"][content="true"]'))};
+    const base=prefix+'/api/v2/cpamp',host=parent.__CPAMP_PLUGIN_HOST__;
+    const cookies=Boolean(doc.querySelector('meta[name="cpamp-edge-auth-same-origin-cookies"][content="true"]'));
+    const result={mode:'bridge',base:origin+base,revision:context.revision,cookies,host};
+    if(host===undefined)return result;
+    // Only a registered, signed-in Full Web frame may use the parent's request API.
+    const live=host?.version===1&&typeof host.request==='function'&&typeof host.getBridgeContext==='function'&&host.getBridgeContext(window);
+    if(live?.version!==1||live.mode!=='full-web'||live.pluginId!=='model-router'||
+       live.managementBase!==base+'/v8/management'||live.pluginConfigUrl!==base+CONFIG_API||
+       live.pluginRouteBase!==base+SCOPED_ROOT||!Number.isSafeInteger(live.bridgeRevision)||live.bridgeRevision<=0||
+       !Array.isArray(live.capabilities)||!['host-request','config','plugin-routes'].every(c=>live.capabilities.includes(c))){
+      return {mode:'blocked',message:hostSessionMessage};
+    }
+    return {...result,live};
   }catch(_error){return {mode:'blocked'}}
 }
 function bridgeError(cause,message,status,persistent=false){
@@ -324,11 +336,12 @@ function currentManagementContext(operation){
   if(pinnedManagementContext?.mode==='blocked')throw pinnedManagementContext.error;
   const next=inspectManagementContext(),previous=pinnedManagementContext;
   if(next.mode==='blocked'||previous&&(previous.mode!==next.mode||previous.base!==next.base||
-     previous.revision!==next.revision||previous.cookies!==next.cookies)){
+     previous.revision!==next.revision||previous.cookies!==next.cookies||previous.host!==next.host)){
     const cause=previous?'context_changed':'invalid_context',error=bridgeError(cause,next.message??reconnectMessage,null,true);
     pinnedManagementContext={mode:'blocked',error};
     bridgeAuth=null;discoveryEntry=null;
-    keyEl.value='';keyEl.disabled=true;connectEl.disabled=true;
+    keyEl.value='';keyEl.hidden=true;keyEl.disabled=true;connectEl.disabled=true;
+    document.getElementById('auth-title').textContent='Connection unavailable';
     showBridgeError(error);
     const record=requestTrace('model_router.bridge',{...traceFields(),operation_id:operation??++operationSequence,
       phase:'context',path:null,method:null,api:null});
@@ -336,7 +349,8 @@ function currentManagementContext(operation){
     error.logged=true;
     throw error;
   }
-  return pinnedManagementContext??=next;
+  pinnedManagementContext=next;
+  return next;
 }
 function assignBridgeAuth(key,source,explicit=false){
   if(!explicit&&key===(bridgeAuth?.key??'')&&source===(bridgeAuth?.source??'none'))return bridgeAuth;
@@ -344,7 +358,26 @@ function assignBridgeAuth(key,source,explicit=false){
   bridgeAuth=key?{key,source,epoch:++authSequence}:null;
   return bridgeAuth;
 }
+function isHostGenerationUpdate(previous,live){
+  return live.bridgeRevision>previous.bridgeRevision&&live.runtimeGeneration!==previous.runtimeGeneration&&
+    live.artifactSha256===previous.artifactSha256;
+}
 function activeBridgeAuth(context){
+  if(context.host){
+    if(rejectedBridgeSession)throw bridgeError('unauthorized',hostSessionMessage,401,true);
+    const {live}=context;
+    if(bridgeAuth?.live?.bridgeRevision!==live.bridgeRevision){
+      // CPAMP publishes the new catalog before delivering the refresh reply.
+      // Leave adoption to the shared discovery, and only for that one revision.
+      if(bridgeAuth?.needsRefresh&&discoveryEntry&&isHostGenerationUpdate(bridgeAuth.live,live)){
+        discoveryEntry.pendingRevision??=live.bridgeRevision;
+        if(discoveryEntry.pendingRevision===live.bridgeRevision)return bridgeAuth;
+      }
+      discoveryEntry=null;
+      bridgeAuth={source:'host',live,epoch:++authSequence};
+    }
+    return bridgeAuth;
+  }
   if(bridgeAuth?.source==='manual')return bridgeAuth;
   let key='';
   if(!rejectedBridgeSession){
@@ -354,28 +387,33 @@ function activeBridgeAuth(context){
   }
   return assignBridgeAuth(key,key?'remembered':'none');
 }
-function managementKey(){
+function hasManagementAccess(){
   try{
     const context=currentManagementContext();
-    return context.mode==='bridge'?(activeBridgeAuth(context)?.key??''):directManagementKey();
-  }catch(error){if(error.bridgeCause)return '';throw error}
+    return Boolean(context.mode==='bridge'?activeBridgeAuth(context):directManagementKey());
+  }catch(error){if(error.bridgeCause)return false;throw error}
 }
 function initializeManagementTransport(){
   let context;
   try{context=currentManagementContext()}catch(error){if(error.bridgeCause)return;throw error}
+  if(context.host){
+    document.getElementById('auth-title').textContent='CPAMP Full Web session';
+    keyEl.hidden=true;
+    return loadConfiguration();
+  }
   if(context.mode==='bridge'){
     document.getElementById('auth-title').textContent='CPAMP Manager credential';
     keyEl.placeholder='Enter the CPAMP Manager key';
     keyEl.autocomplete='off';
   }
-  if(managementKey())loadConfiguration();
+  if(hasManagementAccess())loadConfiguration();
   else showFallbackKeyInput(context.mode==='bridge'?'Enter the CPAMP Manager key for this frame.':'CPAMC has no saved management key. Enter it for this browser session.');
 }
 function connectManagement(){
   if(!confirmConfigurationReload())return;
   let context;
   try{context=currentManagementContext()}catch(error){if(error.bridgeCause)return;throw error}
-  if(context.mode==='bridge'&&keyEl.value.trim()){
+  if(context.mode==='bridge'&&!context.host&&keyEl.value.trim()){
     assignBridgeAuth(keyEl.value.trim(),'manual',true);
     keyEl.value='';
   }
@@ -444,13 +482,18 @@ function awaitRegistration(promise,signal){
 }
 function registrationOf(payload){
   const entries=Array.isArray(payload?.plugins)?payload.plugins.filter(item=>item?.id==='model-router'):[];
-  const row=entries[0],digest=row?.artifact_sha256;
-  if(payload?.plugins_enabled!==true||entries.length!==1||row.registered!==true||row.effective_enabled!==true||
-     row.fused!==false||!Number.isSafeInteger(row.runtime_generation)||row.runtime_generation<=0||
-     !Array.isArray(row.management_routes)||(Object.hasOwn(row,'artifact_sha256')&&(typeof digest!=='string'||!/^[a-f0-9]{64}$/i.test(digest)))){
+  const row=entries[0];
+  if(payload?.plugins_enabled!==true||entries.length!==1||row.registered!==true||row.effective_enabled!==true||row.fused!==false){
     throw bridgeError('invalid_registration',registrationMessage,null,true);
   }
-  return {generation:row.runtime_generation,digest,routes:new Set(row.management_routes
+  return bridgeRegistration(row.runtime_generation,row.artifact_sha256,row.management_routes);
+}
+function bridgeRegistration(generation,digest,routes){
+  if(!Number.isSafeInteger(generation)||generation<=0||!Array.isArray(routes)||
+     (digest!==undefined&&(typeof digest!=='string'||!/^[a-f0-9]{64}$/i.test(digest)))){
+    throw bridgeError('invalid_registration',registrationMessage,null,true);
+  }
+  return {generation,digest,routes:new Set(routes
     .filter(route=>typeof route?.path==='string'&&typeof route.method==='string')
     .map(route=>route.method+' '+route.path))};
 }
@@ -481,24 +524,53 @@ function isScopedMutation(fields){
 function isRegistrationMismatch(cause){
   return cause==='plugin_generation_mismatch'||cause==='plugin_artifact_mismatch';
 }
+async function requestFromHost(host,wire,options,fields,headers){
+  const {path,method}=fields;
+  const request={target:path===CONFIG_API?'config':'route',method,headers:{},body:options.body,signal:options.signal};
+  // CPAMP owns authentication, route identity, and the actual same-origin request.
+  for(const name of ['Accept','Content-Type','If-Match']){
+    if(headers.has(name))request.headers[name]=headers.get(name);
+  }
+  if(request.target==='route'){
+    request.path=path;
+    const query=wire.indexOf('?');
+    if(query>=0)request.query=wire.slice(query+1);
+  }
+  const reply=await host.request(window,request);
+  if(!Number.isInteger(reply?.status)||typeof reply.body!=='string')throw new Error('Invalid CPAMP response');
+  const responseHeaders=new Headers(reply.headers);
+  if(reply.etag)responseHeaders.set('ETag',reply.etag);
+  return new Response(reply.body||null,{status:reply.status,headers:responseHeaders});
+}
 async function bridgeFetch(wire,auth,options,metadata,fields,entry){
   const checkSnapshot=(requiredEntry=entry)=>checkBridgeSnapshot(auth,fields.operation_id,options.signal,requiredEntry);
   const context=checkSnapshot(),registration=entry?.registration;
   const startupRoute=wire===PLUGIN_LIST||fields.path===CONFIG_API||fields.path===CATALOG_API;
   const headers=new Headers(options.headers);
   if(!headers.has('Accept'))headers.set('Accept','application/json');
-  headers.set('Authorization','Bearer '+auth.key);
-  headers.delete('X-CPA-Plugin-Generation');headers.delete('X-CPA-Plugin-SHA256');
-  if(registration){
-    headers.set('X-CPA-Plugin-Generation',String(registration.generation));
-    if(registration.digest)headers.set('X-CPA-Plugin-SHA256',registration.digest);
-  }
   let response;
   try{
-    response=await fetch(context.base+wire,{...options,method:fields.method,headers,mode:'same-origin',redirect:'error',
-      credentials:context.cookies?'same-origin':'omit',referrerPolicy:'no-referrer'});
+    if(context.host){
+      response=await requestFromHost(context.host,wire,options,fields,headers);
+    }else{
+      headers.set('Authorization','Bearer '+auth.key);
+      headers.delete('X-CPA-Plugin-Generation');headers.delete('X-CPA-Plugin-SHA256');
+      if(registration){
+        headers.set('X-CPA-Plugin-Generation',String(registration.generation));
+        if(registration.digest)headers.set('X-CPA-Plugin-SHA256',registration.digest);
+      }
+      // WebKit sends Origin: null on same-origin writes with no-referrer. Never send the dashboard path.
+      response=await fetch(context.base+wire,{...options,method:fields.method,headers,mode:'same-origin',redirect:'error',
+        credentials:context.cookies?'same-origin':'omit',referrerPolicy:fields.method==='GET'?'no-referrer':'strict-origin'});
+    }
   }catch(error){
     checkSnapshot();
+    if(context.host){
+      if(fields.path===CONFIG_API&&fields.method!=='GET'){
+        throw bridgeError('config_unavailable','CPAMP did not confirm the save. Copy your edits and reload to check the result.',null,true);
+      }
+      throw bridgeError('request_failed','The CPAMP portal could not complete the request. '+hostSessionMessage,null,startupRoute);
+    }
     if(error.name==='AbortError')throw error;
     throw bridgeError('request_failed','The CPAMP bridge request failed. Check connectivity and the host bridge; redirects are not accepted.',null,startupRoute);
   }
@@ -523,6 +595,7 @@ async function bridgeFetch(wire,auth,options,metadata,fields,entry){
   copyResponseMetadata(response,metadata,fields);
   if(status===401){
     rejectedBridgeSession=true;assignBridgeAuth('','none');keyEl.value='';
+    if(context.host)throw bridgeError('unauthorized',hostSessionMessage,401,true);
     throw bridgeError('unauthorized','The CPAMP Manager key was rejected. Enter the current Manager key to reconnect.',401,true);
   }
   if(response.ok)return payload;
@@ -565,6 +638,38 @@ async function bridgeFetch(wire,auth,options,metadata,fields,entry){
   if(fields.path===VALIDATE_API&&[400,413,422].includes(status))throw bridgeError('validation_rejected','CPA rejected route validation. Check your route settings before saving.',status);
   throw bridgeError(status===409||status===412?'conflict':'host_error','CPA returned HTTP '+status+'.',status);
 }
+// getBridgeContext reads CPAMP's cached catalog. Ask the parent to refresh it
+// once per shared discovery, then trust only the newly verified frame context.
+async function refreshHostRegistration(auth,entry,operation){
+  const previous=auth.live,origin=window.location.origin,requestId='model-router-'+entry.id+'-'+Date.now();
+  const revision=await new Promise(resolve=>{
+    const timer=window.setTimeout(()=>finish(null),5000);
+    function finish(value){
+      window.clearTimeout(timer);
+      window.removeEventListener('message',onResult);
+      resolve(value);
+    }
+    function onResult({source,origin:sender,data}){
+      if(source!==window.parent||sender!==origin||data?.type!=='cpamp:plugin-refresh-bridge-result'||
+         data.version!==1||data.requestId!==requestId)return;
+      finish(data.status==='updated'?data.bridge?.bridgeRevision:null);
+    }
+    window.addEventListener('message',onResult);
+    try{
+      window.parent.postMessage({type:'cpamp:plugin-refresh-bridge',version:1,requestId,
+        observedGeneration:previous.runtimeGeneration},origin);
+    }catch{finish(null)}
+  });
+  const {live}=currentManagementContext(operation);
+  if(bridgeAuth!==auth||discoveryEntry!==entry)throw bridgeError('session_changed',hostSessionMessage);
+  if(!isHostGenerationUpdate(previous,live)||revision!==live.bridgeRevision||
+     (entry.pendingRevision!=null&&entry.pendingRevision!==revision)){
+    throw bridgeError('registration_unavailable','Copy your edits, refresh CPAMP Full Web and reopen Model Router.',null,true);
+  }
+  auth.live=live;
+  auth.needsRefresh=false;
+  delete entry.pendingRevision;
+}
 function getDiscovery(auth,fields){
   if(discoveryEntry){
     fields.cache=discoveryEntry.registration?'hit':'shared';fields.discovery_id=discoveryEntry.id;
@@ -578,9 +683,12 @@ function getDiscovery(auth,fields){
   record('info','start');
   entry.promise=(async()=>{
     try{
-      const payload=await bridgeFetch(PLUGIN_LIST,auth,{cache:'no-store'}, {},details,entry);
+      if(auth.needsRefresh)await refreshHostRegistration(auth,entry,details.operation_id);
+      const live=auth.live;
+      const registration=live?bridgeRegistration(live.runtimeGeneration,live.artifactSha256??undefined,live.managementRoutes):
+        registrationOf(await bridgeFetch(PLUGIN_LIST,auth,{cache:'no-store'}, {},details,entry));
       checkBridgeSnapshot(auth,details.operation_id,undefined,entry);
-      entry.registration=registrationOf(payload);
+      entry.registration=registration;
       annotateIdentity(details,entry.registration);
       details.route_count=entry.registration.routes.size;details.format='management_routes';
       record('info','success');
@@ -628,6 +736,8 @@ async function requestBridge(route,auth,options,metadata,fields){
         }
       }
       const payload=await bridgeFetch(route.wire,auth,options,responseMetadata,fields,entry);
+      // Requests already in flight must not accept a provisional revision.
+      if(discoveryEntry?.pendingRevision)await awaitRegistration(discoveryEntry.promise,options.signal);
       checkBridgeSnapshot(auth,fields.operation_id,options.signal,isScopedMutation(fields)?null:entry);
       if(route.config&&fields.method!=='GET')discoveryEntry=null;
       Object.assign(metadata,responseMetadata,{epoch:auth.epoch,discovery_id:entry?.id??null});
@@ -639,6 +749,7 @@ async function requestBridge(route,auth,options,metadata,fields){
       const mismatch=entry&&isRegistrationMismatch(error.bridgeCause);
       const retry=mismatch&&fields.method==='GET'&&attempt===1;
       if(entry&&discoveryEntry===entry&&(mismatch||['registration_unavailable','route_not_registered'].includes(error.bridgeCause))){
+        if(mismatch&&auth.live)auth.needsRefresh=true;
         discoveryEntry=null;
       }
       if(mismatch&&fields.method==='GET'&&!retry){
