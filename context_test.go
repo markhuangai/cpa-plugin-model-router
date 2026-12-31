@@ -215,7 +215,7 @@ func TestAdvertisedFloorIsAcceptedByEveryLeaf(t *testing.T) {
 
 func TestEstimateCountsToolSchemaKeys(t *testing.T) {
 	key := strings.Repeat("k", 3500)
-	if got := estimateBudget([]byte(`{"tools":[{"` + key + `":1}]}`)).input; got < 1000 {
+	if got := estimateBudget("openai", []byte(`{"tools":[{"`+key+`":1}]}`)).input; got < 1000 {
 		t.Fatalf("estimate = %d, schema keys were not counted", got)
 	}
 }
@@ -252,7 +252,6 @@ func TestContextBudgetAfterPrimaryFailure(t *testing.T) {
 		{"fraction", `{"max_tokens":500.00000000000000001}`, 0},
 		{"overflow", `{"max_tokens":9223372036854775808}`, 0},
 		{"huge exponent", `{"max_tokens":1e999999999}`, 0},
-		{"explicit zero", `{"max_tokens":0,"prompt":"` + strings.Repeat("x", 5400) + `"}`, 2},
 		{"absent reserve", `{"prompt":"` + strings.Repeat("x", 5400) + `"}`, 1},
 		{"negative cap", `{"max_tokens":-5}`, 2},
 		{"negative cap keeps reserve", `{"max_tokens":-5,"prompt":"` + strings.Repeat("x", 5400) + `"}`, 1},
@@ -272,6 +271,60 @@ func TestContextBudgetAfterPrimaryFailure(t *testing.T) {
 			_, err := plugin.executeWithHost(pluginapi.ExecutorRequest{Model: "big-small", Payload: []byte(tc.body)}, host)
 			if len(host.executeCalls) != tc.wantCalls || (tc.wantCalls > 0 && host.executeCalls[0].Model != "big") || (tc.wantCalls == 2 && err != nil) || (tc.wantCalls < 2 && statusFromError(err) != 413) {
 				t.Fatalf("calls=%v error=%v", modelsOf(host.executeCalls), err)
+			}
+		})
+	}
+}
+
+// The padded input fits the small target with a small output reserve, but not
+// with its full one. A second call therefore means the cap shrank the reserve.
+func TestContextBudgetReserveByProtocol(t *testing.T) {
+	for _, tc := range []struct {
+		name, protocol, fields string
+		wantCalls              int
+		wantDetail             string
+	}{
+		{"chat cap", "openai", `"max_tokens":100`, 2, ""},
+		{"chat completion cap", "openai", `"max_completion_tokens":100`, 2, ""},
+		{"chat null and completion cap", "openai", `"max_tokens":null,"max_completion_tokens":100`, 2, ""},
+		{"chat zero", "openai", `"max_tokens":0`, 1, "no usable output cap"},
+		{"chat zero and completion cap", "openai", `"max_tokens":0,"max_completion_tokens":100`, 1, "output cap 100 tokens, full"},
+		{"chat ignored name", "openai", `"max_output_tokens":1`, 1, "output cap 1 tokens, full"},
+		{"chat ignored config", "openai", `"generationConfig":{"maxOutputTokens":1}`, 1, ""},
+		{"claude cap", "claude", `"max_tokens":100`, 2, ""},
+		{"claude zero", "claude", `"max_tokens":0`, 2, ""},
+		{"claude ignored name", "claude", `"max_output_tokens":1`, 1, ""},
+		{"claude small string", "claude", `"max_tokens":"100"`, 1, ""},
+		{"claude large string", "claude", `"max_tokens":"501"`, 1, "output cap 501 tokens"},
+		{"claude string over both", "claude", `"max_tokens":"10001"`, 0, "output cap 10001 tokens"},
+		{"claude huge string", "claude", `"max_tokens":"18446744073709551617"`, 0, "not a supported integer"},
+		{"responses cap", "openai-response", `"max_output_tokens":100`, 2, ""},
+		{"responses zero", "openai-response", `"max_output_tokens":0`, 1, ""},
+		{"responses string over both", "openai-response", `"max_output_tokens":"10001"`, 0, ""},
+		{"gemini cap", "gemini", `"generationConfig":{"maxOutputTokens":100}`, 2, ""},
+		{"gemini snake cap", "gemini", `"generation_config":{"max_output_tokens":100}`, 2, ""},
+		{"gemini zero", "gemini", `"generationConfig":{"maxOutputTokens":0}`, 1, ""},
+		{"gemini root name", "gemini", `"maxOutputTokens":1`, 1, ""},
+		{"gemini two configs", "gemini", `"generationConfig":{},"generation_config":{"maxOutputTokens":1}`, 1, ""},
+		{"gemini duplicate config", "gemini", `"generationConfig":{"maxOutputTokens":1},"generationConfig":{"maxOutputTokens":10001}`, 0, ""},
+		{"interactions cap", "interactions", `"generation_config":{"max_output_tokens":100}`, 2, ""},
+		{"interactions agent cap", "interactions", `"agent_config":{"max_total_tokens":100}`, 1, ""},
+		{"unknown protocol", "other", `"max_tokens":1`, 1, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host := &fakeModelHost{execute: func(request pluginapi.HostModelExecutionRequest) (pluginapi.HostModelExecutionResponse, error) {
+				if request.Model == "big" {
+					return pluginapi.HostModelExecutionResponse{StatusCode: 429}, nil
+				}
+				return pluginapi.HostModelExecutionResponse{StatusCode: 200, Body: []byte(`{"model":"small"}`)}, nil
+			}}
+			body := []byte(`{` + tc.fields + `,"prompt":"` + strings.Repeat("x", 5400) + `"}`)
+			_, err := contextTestPlugin(t).executeWithHost(pluginapi.ExecutorRequest{Model: "big-small", Format: tc.protocol, Payload: body}, host)
+			if len(host.executeCalls) != tc.wantCalls || (tc.wantCalls == 2) != (err == nil) || (err != nil && statusFromError(err) != 413) {
+				t.Fatalf("calls=%v error=%v", modelsOf(host.executeCalls), err)
+			}
+			if got := estimateBudget(tc.protocol, body).detail(); !strings.Contains(got, tc.wantDetail) {
+				t.Fatalf("detail = %q, want %q", got, tc.wantDetail)
 			}
 		})
 	}

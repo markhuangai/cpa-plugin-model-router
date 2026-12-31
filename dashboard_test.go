@@ -239,6 +239,14 @@ targets[0].weight='3';
 select('a');
 assert.equal(sandbox.serializeRoutes()[0].targets[0].weight,3);
 
+for(const limits of [{max_context_tokens:0},{max_output_tokens:0},{max_context_tokens:0,max_output_tokens:0}]){
+  const [route]=sandbox.readConfiguration({enabled:true,routes:[{alias:'plain',targets:[{model:'big',...limits}]}]});
+  assert.equal('max_context_tokens' in route.targets[0]||'max_output_tokens' in route.targets[0],false);
+}
+for(const limits of [{max_context_tokens:9000},{max_context_tokens:0,max_output_tokens:1000},{max_context_tokens:2**53,max_output_tokens:1000}]){
+  assert.throws(()=>sandbox.readConfiguration({enabled:true,routes:[{alias:'plain',targets:[{model:'big',...limits}]}]}),/safe integers/);
+}
+
 const pricingModels = new Set(sandbox.state.availableModels.flatMap(c => c.items.map(item => item.model)));
 assert.deepEqual([...pricingModels].sort(), ['deepseek-v4.1-flash', 'gpt-5.4', 'legacy-compat']);
 `

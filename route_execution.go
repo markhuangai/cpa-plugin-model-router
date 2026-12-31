@@ -106,7 +106,7 @@ func (p *modelRouterPlugin) runRoute(ctx context.Context, request pluginapi.Exec
 	if run.contextExcluded {
 		return newRouteError(http.StatusRequestEntityTooLarge, "model_route_context_exceeded", route.Alias,
 			fmt.Sprintf("no available candidate for model route %q fits the estimated token budget", route.Alias),
-			fmt.Sprintf("estimated input %d tokens, requested output %d tokens", run.budget.input, run.budget.output))
+			run.budget.detail())
 	}
 	if run.lastErr == nil && run.retryAfter > 0 {
 		return cooldownRouteError(route, run.retryAfter)
@@ -231,7 +231,7 @@ func (run *routeExecution) tryLeaf(route modelRoute, path []string, member, leaf
 	}
 	if route.CheckContext {
 		if run.budget == nil {
-			run.budget = estimateBudget(run.body.body)
+			run.budget = estimateBudget(run.body.entryProtocol, run.body.body)
 		}
 		if !run.budget.fits(member) {
 			run.contextExcluded = true

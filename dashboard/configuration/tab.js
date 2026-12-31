@@ -183,10 +183,11 @@ function updateModelStatus(){
 }
 // Preserve API-configured limits when saving unrelated dashboard edits.
 function targetLimits(target){
-  const {max_context_tokens,max_output_tokens}=target;
-  if(max_context_tokens==null&&max_output_tokens==null)return{};
-  if(!Number.isSafeInteger(max_context_tokens)||!Number.isSafeInteger(max_output_tokens)){
-    throw new Error('Route token limits must be safe integers to edit this configuration.');
+  // The API treats zero and an absent limit alike.
+  const max_context_tokens=target.max_context_tokens??0,max_output_tokens=target.max_output_tokens??0;
+  if(max_context_tokens===0&&max_output_tokens===0)return{};
+  if(![max_context_tokens,max_output_tokens].every(limit=>Number.isSafeInteger(limit)&&limit>0)){
+    throw new Error('Route token limits must be positive safe integers to edit this configuration.');
   }
   return{max_context_tokens,max_output_tokens};
 }
