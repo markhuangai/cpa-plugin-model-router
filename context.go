@@ -11,89 +11,57 @@ import (
 )
 
 type requestBudget struct {
-	input     int64
-	output    int64 // largest recognized cap, or zero
-	hasOutput bool  // output replaces the target's full output reserve
+	input  int64
+	output int64 // largest recognized cap, or zero
 }
 
 // Estimate once, only when visiting a checked route. Include tool schemas and
 // JSON structure, not just messages. This is not a provider tokenizer.
-func estimateBudget(protocol string, body []byte) *requestBudget {
+func estimateBudget(body []byte) *requestBudget {
 	// ceil(bytes / 3.5 * 1.1)
 	budget := &requestBudget{input: (int64(len(body))*11 + 34) / 35}
-	// Some CPA translator reads each of these names, so any of them can rule out
-	// a target. Only a cap that every translator for the entry protocol forwards
-	// may shrink the output reserve; otherwise CPA can send its own default.
-	honored, unusable, configs := false, false, 0
-	readLimits := func(obj gjson.Result, inConfig bool) {
+	// CPA reads caps under all of these names, depending on protocol and target.
+	readLimits := func(obj gjson.Result) {
 		obj.ForEach(func(key, value gjson.Result) bool {
 			switch key.Str {
 			case "max_tokens", "max_completion_tokens", "maxCompletionTokens", "max_output_tokens", "maxOutputTokens":
-				limit, ok := capValue(value)
-				if ok {
-					budget.output = max(budget.output, limit)
-				}
-				if value.Type != gjson.Null && forwardsCap(protocol, key.Str, inConfig) {
-					honored = true
-					// Only native Claude gives zero a meaning. String conversion depends on the target.
-					if !ok || value.Type != gjson.Number || (limit == 0 && protocol != "claude") {
-						unusable = true
-					}
-				}
+				budget.include(value)
 			}
 			return true
 		})
 	}
 	root := gjson.ParseBytes(body)
-	readLimits(root, false)
+	readLimits(root)
 	// Only descend into generation config, never tool data.
 	root.ForEach(func(key, value gjson.Result) bool {
-		if key.Str == "generationConfig" || key.Str == "generation_config" {
-			configs++
-			if value.IsObject() {
-				readLimits(value, true)
-			}
+		if (key.Str == "generationConfig" || key.Str == "generation_config") && value.IsObject() {
+			readLimits(value)
 		}
 		return true
 	})
-	for _, path := range []string{"agent_config.max_total_tokens", "agentConfig.maxTotalTokens"} {
-		if limit, ok := capValue(root.Get(path)); ok {
-			budget.output = max(budget.output, limit)
-		}
-	}
-	// With several config objects, the translators do not agree on which one counts.
-	budget.hasOutput = honored && !unusable && configs <= 1
+	budget.include(root.Get("agent_config.max_total_tokens"))
+	budget.include(root.Get("agentConfig.maxTotalTokens"))
 	return budget
-}
-
-func forwardsCap(protocol, name string, inConfig bool) bool {
-	switch protocol {
-	case "openai":
-		return !inConfig && (name == "max_tokens" || name == "max_completion_tokens")
-	case "claude":
-		return !inConfig && name == "max_tokens"
-	case "openai-response":
-		return !inConfig && name == "max_output_tokens"
-	case "gemini", "interactions":
-		return inConfig && (name == "maxOutputTokens" || name == "max_output_tokens")
-	}
-	return false
 }
 
 // Some CPA translators convert digit-only strings, so those count as caps too.
 // Negative and other values are invalid; the provider reports them.
-func capValue(value gjson.Result) (int64, bool) {
+func (budget *requestBudget) include(value gjson.Result) {
+	raw := value.Raw
 	switch value.Type {
 	case gjson.Number:
-		if value.Raw[0] != '-' {
-			return outputCap(value.Raw), true
+		if raw[0] == '-' {
+			return
 		}
 	case gjson.String:
-		if value.Str != "" && strings.Trim(value.Str, "0123456789") == "" {
-			return outputCap(value.Str), true
+		raw = value.Str
+		if raw == "" || strings.Trim(raw, "0123456789") != "" {
+			return
 		}
+	default:
+		return
 	}
-	return 0, false
+	budget.output = max(budget.output, outputCap(raw))
 }
 
 // Parse integral JSON numbers exactly. A float64 round trip could admit a
@@ -128,25 +96,21 @@ func outputCap(raw string) int64 {
 	return int64(n)
 }
 
+// Always reserve the full output limit. CPA can drop or replace a request's cap
+// for some providers, so a small cap does not prove that the output stays small.
 func (budget *requestBudget) fits(target modelTarget) bool {
-	reserve := target.OutputTokens
-	if budget.hasOutput {
-		reserve = budget.output
-	}
-	return budget.output <= target.OutputTokens && budget.input <= target.ContextTokens-reserve
+	return budget.output <= target.OutputTokens && budget.input <= target.ContextTokens-target.OutputTokens
 }
 
 func (budget *requestBudget) detail() string {
-	output := "no usable output cap, full model output limit reserved"
+	output := "no positive output cap"
 	switch {
 	case budget.output == math.MaxInt64:
 		output = "output cap is not a supported integer"
-	case budget.hasOutput:
-		output = fmt.Sprintf("requested output %d tokens", budget.output)
 	case budget.output > 0:
-		output = fmt.Sprintf("output cap %d tokens, full model output limit reserved", budget.output)
+		output = fmt.Sprintf("largest output cap %d tokens", budget.output)
 	}
-	return fmt.Sprintf("estimated input %d tokens, %s", budget.input, output)
+	return fmt.Sprintf("estimated input %d tokens, %s; each target's full output limit is reserved", budget.input, output)
 }
 
 // Minimize each usable input window separately: the smallest context and

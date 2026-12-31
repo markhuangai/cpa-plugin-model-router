@@ -231,7 +231,7 @@ func (run *routeExecution) tryLeaf(route modelRoute, path []string, member, leaf
 	}
 	if route.CheckContext {
 		if run.budget == nil {
-			run.budget = estimateBudget(run.body.entryProtocol, run.body.body)
+			run.budget = estimateBudget(run.body.body)
 		}
 		if !run.budget.fits(member) {
 			run.contextExcluded = true
