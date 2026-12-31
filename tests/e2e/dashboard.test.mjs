@@ -499,6 +499,106 @@ test('dashboard tabs retain their browser interactions after source assembly', {
   }
 });
 
+test('route catalog overrides round-trip independently through CPA', { timeout: 90_000 }, async () => {
+  const { dashboardUrl, managementKey, executablePath } = dashboardEnvironment();
+  const base = new URL(dashboardUrl).origin;
+  const configUrl = base + configPath;
+  const management = { Authorization: 'Bearer ' + managementKey };
+  const auth = { Authorization: 'Bearer local-test-key' };
+  const alias = 'browser-claude-catalog-route';
+  const browser = await chromium.launch({ executablePath, headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox'] });
+  try {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(8_000);
+    const original = await page.request.get(configUrl, { headers: management });
+    assert.ok(original.ok());
+    const other = await original.json();
+    const route = { alias, targets: [
+      { provider: 'openai-compatible-east', model: 'broken' },
+      { provider: 'openai-compatible-west', model: 'dashboard-e2e-model-b' },
+    ] };
+    const seeded = await page.request.patch(configUrl, {
+      headers: { ...management, 'If-Match': original.headers().etag },
+      data: { enabled: true, routes: [...(other.routes || []), route] },
+    });
+    assert.ok(seeded.ok());
+    await page.goto(dashboardUrl);
+    await page.locator('#management-key').fill(managementKey);
+    await page.locator('#connect').click();
+    const card = page.locator('.route-card').filter({ has: page.locator('.route-summary-alias', { hasText: alias }) });
+    const window = card.getByRole('textbox', { name: 'Context window (tokens)' });
+    const efforts = ['low', 'medium', 'high'];
+    const boxes = efforts.map(effort => card.getByRole('checkbox', { name: new RegExp(`^${effort}$`, 'i') }));
+    const readCatalog = async () => {
+      const response = await page.request.get(base + '/v1/models?client_version=0.156.0', { headers: auth });
+      assert.ok(response.ok());
+      return (await response.json()).models;
+    };
+    const waitEntry = async (matches) => {
+      for (let attempt = 0; attempt < 80; attempt++) {
+        const entry = (await readCatalog()).find(model => model.slug === alias);
+        if (entry && matches(entry)) return entry;
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      assert.fail('Codex catalog did not reflect the saved route');
+    };
+    const openEditor = async () => {
+      await page.locator('#model-status[data-tone="ready"]').waitFor();
+      await card.locator('summary').click();
+    };
+    await openEditor();
+    assert.equal(await window.inputValue(), '');
+    assert.equal(await card.locator('[data-catalog-effort="max"], [data-catalog-effort="ultra"]').count(), 0);
+    for (const box of boxes) assert.equal(await box.isChecked(), false);
+    const baseline = await waitEntry(() => true);
+    const unrelated = (await readCatalog()).find(model => model.slug === 'west/dashboard-e2e-model-b');
+    assert.equal(unrelated.context_window, 128000);
+    const saveAndReload = async (context, levels) => {
+      assert.equal(await page.locator('#save-state').getAttribute('data-dirty'), 'true');
+      const saved = page.waitForResponse(response => response.url() === configUrl && response.request().method() === 'PATCH');
+      await page.locator('#save').click();
+      assert.equal((await saved).status(), 200);
+      await page.waitForFunction(() => document.querySelector('#save-state').textContent === 'Saved in CPA');
+      const config = await page.request.get(configUrl, { headers: management });
+      assert.ok(config.ok());
+      const stored = (await config.json()).routes.find(row => row.alias === alias);
+      assert.equal(stored.context_window, context);
+      assert.deepEqual(stored.supported_reasoning_levels, levels);
+      assert.deepEqual(stored.targets.map(({ model, provider }) => ({ model, provider })), route.targets);
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await openEditor();
+      assert.equal(await window.inputValue(), context === undefined ? '' : String(context));
+      for (const [index, box] of boxes.entries()) assert.equal(await box.isChecked(), levels?.includes(efforts[index]) ?? false);
+      const entry = await waitEntry(model => model.context_window === (context ?? baseline.context_window) &&
+        isDeepStrictEqual(model.supported_reasoning_levels.map(level => level.effort), levels ?? baseline.supported_reasoning_levels.map(level => level.effort)));
+      if (levels) assert.ok(levels.includes(entry.default_reasoning_level));
+      assert.deepEqual((await readCatalog()).find(model => model.slug === unrelated.slug), unrelated);
+      return entry;
+    };
+    const [low, medium, high] = boxes;
+    await window.fill('1000000');
+    await medium.check();
+    await high.check();
+    await saveAndReload(1000000, ['medium', 'high']);
+    await window.fill('321000');
+    await saveAndReload(321000, ['medium', 'high']);
+    await high.uncheck();
+    await low.check();
+    await saveAndReload(321000, ['low', 'medium']);
+    await window.fill('');
+    await saveAndReload(undefined, ['low', 'medium']);
+    await window.fill('321000');
+    await saveAndReload(321000, ['low', 'medium']);
+    await low.uncheck();
+    await medium.uncheck();
+    await saveAndReload(321000, undefined);
+    await window.fill('');
+    assert.deepEqual(await saveAndReload(undefined, undefined), baseline);
+  } finally {
+    await browser.close();
+  }
+});
+
 test('legacy config converts once and a stale dashboard cannot overwrite a concurrent edit', async () => {
   const { dashboardUrl, managementKey, executablePath } = dashboardEnvironment();
   const url = new URL(dashboardUrl);

@@ -216,6 +216,35 @@ assert.equal(sandbox.modelStatusEl.dataset.tone, 'ready');
 
 const pricingModels = new Set(sandbox.state.availableModels.flatMap(c => c.items.map(item => item.model)));
 assert.deepEqual([...pricingModels].sort(), ['deepseek-v4.1-flash', 'gpt-5.4', 'legacy-compat']);
+
+const alias = { alias: 'catalog-alias', strategy: 'priority', cooldown_seconds: 60,
+  context_window: 1000000, supported_reasoning_levels: ['medium', 'high'], targets: [{ model: 'gpt-5.4', weight: 1 }] };
+sandbox.state.routes = sandbox.readConfiguration({ enabled: true, routes: [alias] });
+sandbox.state.priority = '0';
+const readWire = () => JSON.parse(JSON.stringify(sandbox.serializeRoutes()[0]));
+assert.deepEqual(readWire(), alias, 'the route editor must round-trip both optional fields');
+const before = sandbox.configurationSnapshot();
+const draft = sandbox.state.routes[0];
+draft.context_window = '321000';
+assert.notEqual(sandbox.configurationSnapshot(), before);
+assert.deepEqual(readWire(), { ...alias, context_window: 321000 });
+draft.context_window = '';
+const { context_window, ...onlyEffort } = alias;
+assert.deepEqual(readWire(), onlyEffort);
+draft.context_window = '321000';
+draft.supported_reasoning_levels = [];
+const { supported_reasoning_levels, ...onlyWindow } = readWire();
+assert.equal(supported_reasoning_levels, undefined);
+assert.deepEqual(onlyWindow, { alias: alias.alias, strategy: alias.strategy, cooldown_seconds: 60, context_window: 321000, targets: alias.targets });
+for (const invalid of ['-1', '1.5', '1e6', '9007199254740992']) {
+  draft.context_window = invalid;
+  assert.match(sandbox.validateClient(sandbox.serializeRoutes()).join(' '), /context window/i);
+}
+for (const effort of ['max', 'ultra']) {
+  draft.supported_reasoning_levels = [effort];
+  assert.match(sandbox.validateClient(sandbox.serializeRoutes()).join(' '), /custom max and ultra/);
+  assert.deepEqual(readWire().supported_reasoning_levels, [effort], 'never silently remove a rejected selection');
+}
 `
 	cmd := exec.Command(node, "-e", script)
 	if output, err := cmd.CombinedOutput(); err != nil {

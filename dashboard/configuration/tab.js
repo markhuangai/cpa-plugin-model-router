@@ -15,6 +15,8 @@ function configurationSnapshot(){
       alias:String(route.alias===undefined||route.alias===null?'':route.alias).trim(),
       strategy:String(route.strategy===undefined||route.strategy===null?'':route.strategy),
       cooldown_seconds:canonicalIntegerDraft(route.cooldown_seconds),
+      context_window:canonicalIntegerDraft(route.context_window),
+      supported_reasoning_levels:route.supported_reasoning_levels??[],
       targets:(Array.isArray(route.targets)?route.targets:[]).map(target=>({
         ...targetSelector(target),
         weight:canonicalIntegerDraft(target.weight)
@@ -192,6 +194,8 @@ function normalizeRoute(value,index){
     alias:String(route.alias||('route-'+(index+1))),
     strategy:route.strategy==='round-robin'?'round-robin':'priority',
     cooldown_seconds:String(cooldown),
+    context_window:String(route.context_window??''),
+    supported_reasoning_levels:[...(route.supported_reasoning_levels??[])],
     targets
   };
 }
@@ -204,6 +208,9 @@ function readConfiguration(config){
   if(typeof config?.enabled!=='boolean'||(config.priority!=null&&!Number.isSafeInteger(config.priority))||
      (routes!=null&&legacy!=null)||!Array.isArray(list)||
      list.some(route=>typeof route?.alias!=='string'||!route.alias.trim()||
+       (route.context_window!=null&&(!Number.isSafeInteger(route.context_window)||route.context_window<=0))||
+       (route.supported_reasoning_levels!=null&&(!Array.isArray(route.supported_reasoning_levels)||
+         route.supported_reasoning_levels.some(effort=>typeof effort!=='string')))||
        !Array.isArray(route.targets??route.models)||!(route.targets??route.models).length)){
     throw new Error('CPA returned an invalid Model Router configuration. Check the plugin settings and reload.');
   }
@@ -450,6 +457,10 @@ function createRouteCard(route,index){
   card.querySelector('[data-field="alias"]').value=route.alias;
   card.querySelector('[data-field="strategy"]').value=route.strategy;
   card.querySelector('[data-field="cooldown_seconds"]').value=route.cooldown_seconds;
+  card.querySelector('[data-field="context_window"]').value=route.context_window;
+  card.querySelectorAll('[data-catalog-effort]').forEach(box=>{
+    box.checked=route.supported_reasoning_levels.includes(box.dataset.catalogEffort);
+  });
   card.querySelector('[data-action="up"]').disabled=index===0;
   card.querySelector('[data-action="down"]').disabled=index===state.routes.length-1;
   const weighted=route.strategy==='round-robin';
@@ -497,12 +508,13 @@ function renumberRouteCards(){
 }
 function describeRouteControl(element){
   if(!element||typeof element.closest!=='function'||!routesEl.contains(element))return null;
-  const control=element.closest('button[data-action], [data-field], .route-summary');
+  const control=element.closest('button[data-action], [data-field], [data-catalog-effort], .route-summary');
   if(!control)return null;
   const card=control.closest('.route-card');
   const row=control.closest('.target-row');
-  const {action,field}=control.dataset;
-  const selector=action?'button[data-action="'+action+'"]':field?'[data-field="'+field+'"]':'.route-summary';
+  const {action,field,catalogEffort}=control.dataset;
+  const selector=action?'button[data-action="'+action+'"]':field?'[data-field="'+field+'"]':
+    catalogEffort?'[data-catalog-effort="'+catalogEffort+'"]':'.route-summary';
   return{action,selector,routeIndex:card?Number.parseInt(card.dataset.index,10):-1,targetIndex:row?Number.parseInt(row.dataset.targetIndex,10):-1};
 }
 function restoreRouteFocus(descriptor){
@@ -547,7 +559,7 @@ function renderRoutes(){
     window.scrollTo(scrollX,scrollY);
   }
 }
-function newRoute(){return{alias:'route-'+(state.routes.length+1),strategy:'priority',cooldown_seconds:'60',targets:[{model:'',weight:'1'}],expanded:true}}
+function newRoute(){return{alias:'route-'+(state.routes.length+1),strategy:'priority',cooldown_seconds:'60',context_window:'',supported_reasoning_levels:[],targets:[{model:'',weight:'1'}],expanded:true}}
 function addRoute(){
   state.routes.push(newRoute());
   renderRoutes();
@@ -599,6 +611,13 @@ function updateFromInput(target){
     }else if(targetIndex>=0&&target.dataset.targetField==='weight'){
       route.targets[targetIndex].weight=target.value;
     }
+  }else if(target.dataset.catalogEffort){
+    const choices=Array.from(target.closest('fieldset').querySelectorAll('[data-catalog-effort]'));
+    const offered=new Set(choices.map(box=>box.dataset.catalogEffort));
+    // Keep unsupported externally loaded selections until explicitly removed
+    // from configuration; editing a checkbox must not silently discard them.
+    route.supported_reasoning_levels=[...route.supported_reasoning_levels.filter(effort=>!offered.has(effort)),
+      ...choices.filter(box=>box.checked).map(box=>box.dataset.catalogEffort)];
   }else if(target.dataset.field)route[target.dataset.field]=target.value;
   const card=target.closest('.route-card');
   if(card)updateRouteSummary(card,route);
@@ -632,6 +651,8 @@ function serializeRoutes(){
     alias:route.alias.trim(),
     strategy:route.strategy,
     cooldown_seconds:integerDraftValue(route.cooldown_seconds),
+    ...(route.context_window?.trim()?{context_window:integerDraftValue(route.context_window)}:{}),
+    ...(route.supported_reasoning_levels?.length?{supported_reasoning_levels:route.supported_reasoning_levels}:{}),
     targets:route.targets.map(target=>({...targetSelector(target),weight:integerDraftValue(target.weight)}))
   }));
 }
@@ -651,6 +672,12 @@ function validateClient(routes){
     else aliases.set(aliasKey,index+1);
     if(route.strategy!=='priority'&&route.strategy!=='round-robin')errors.push(label+': choose a strategy.');
     if(!Number.isInteger(route.cooldown_seconds)||route.cooldown_seconds<0)errors.push(label+': cooldown must be a non-negative integer.');
+    if(route.context_window!==undefined&&(!Number.isSafeInteger(route.context_window)||route.context_window<=0)){
+      errors.push(label+': context window must be a positive whole number.');
+    }
+    if(route.supported_reasoning_levels?.some(effort=>effort==='max'||effort==='ultra')){
+      errors.push(label+': custom max and ultra overrides are not supported; remove them explicitly before saving.');
+    }
     if(route.targets.length===0)errors.push(label+': add at least one target.');
     const members=new Set();
     route.targets.forEach((target,targetIndex)=>{

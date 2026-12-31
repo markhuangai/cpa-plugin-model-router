@@ -324,7 +324,14 @@ input[type="text"]:hover, input[type="number"]:hover, input[type="password"]:hov
 select { text-overflow: ellipsis; }
 option, optgroup { background: var(--bg-primary); color: var(--text-primary); }
 optgroup { color: var(--text-secondary); font-weight: 600; }
-.field small { display: block; margin-top: 5px; color: var(--text-secondary); font-size: 12px; line-height: 1.35; }
+.field small, .catalog-overrides small { display: block; margin-top: 5px; color: var(--text-secondary); font-size: 12px; line-height: 1.35; }
+.catalog-overrides { margin-bottom: 16px; }
+.catalog-overrides .field { max-width: 20rem; }
+.catalog-overrides input[data-field] { margin-top: 6px; }
+.catalog-efforts { min-width: 0; margin: 12px 0 0; padding: 0; border: 0; }
+.catalog-efforts legend { margin-bottom: 6px; font-size: 13px; font-weight: 600; }
+.catalog-effort-options { display: flex; flex-wrap: wrap; gap: 6px 14px; }
+.catalog-effort-options label { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; }
 .targets {
   padding: 14px 16px;
   background: var(--bg-quinary);
