@@ -179,6 +179,15 @@ function updateModelStatus(){
     modelStatusEl.removeAttribute('title');
   }
 }
+// Preserve API-configured limits when saving unrelated dashboard edits.
+function targetLimits(target){
+  const {max_context_tokens,max_output_tokens}=target;
+  if(max_context_tokens==null&&max_output_tokens==null)return{};
+  if(!Number.isSafeInteger(max_context_tokens)||!Number.isSafeInteger(max_output_tokens)){
+    throw new Error('Route token limits must be safe integers to edit this configuration.');
+  }
+  return{max_context_tokens,max_output_tokens};
+}
 function normalizeRoute(value,index){
   const route=value&&typeof value==='object'?value:{};
   const canonicalCooldown=Number.isInteger(route.cooldown_seconds)?route.cooldown_seconds:null;
@@ -186,12 +195,13 @@ function normalizeRoute(value,index){
   const cooldown=canonicalCooldown!==null?canonicalCooldown:(legacyCooldown!==null?legacyCooldown:60);
   const targets=Array.isArray(route.targets)?route.targets.map(target=>{
     const value=target&&typeof target==='object'?target:{};
-    return{...targetSelector(value),weight:String(Number.isInteger(value.weight)?value.weight:1)};
+    return{...targetSelector(value),...targetLimits(value),weight:String(Number.isInteger(value.weight)?value.weight:1)};
   }):(Array.isArray(route.models)?route.models.map(model=>({model:String(model||''),weight:'1'})):[]);
   return{
     alias:String(route.alias||('route-'+(index+1))),
     strategy:route.strategy==='round-robin'?'round-robin':'priority',
     cooldown_seconds:String(cooldown),
+    check_context_window:route.check_context_window===true,
     targets
   };
 }
@@ -592,6 +602,7 @@ function updateFromInput(target){
   if(targetRow&&target.dataset.targetField){
     const targetIndex=Number.parseInt(targetRow.dataset.targetIndex,10);
     if(targetIndex>=0&&target.dataset.targetField==='model'&&target.value){
+      if(route.check_context_window&&target.value===JSON.stringify(targetSelector(route.targets[targetIndex])))return;
       const weight=route.targets[targetIndex].weight;
       route.targets[targetIndex]={...JSON.parse(target.value),weight};
       delete targetRow.dataset.modelAvailability;
@@ -632,7 +643,8 @@ function serializeRoutes(){
     alias:route.alias.trim(),
     strategy:route.strategy,
     cooldown_seconds:integerDraftValue(route.cooldown_seconds),
-    targets:route.targets.map(target=>({...targetSelector(target),weight:integerDraftValue(target.weight)}))
+    ...(route.check_context_window?{check_context_window:true}:{}),
+    targets:route.targets.map(target=>({...targetSelector(target),...targetLimits(target),weight:integerDraftValue(target.weight)}))
   }));
 }
 function baseModel(value){
@@ -654,6 +666,7 @@ function validateClient(routes){
     if(route.targets.length===0)errors.push(label+': add at least one target.');
     const members=new Set();
     route.targets.forEach((target,targetIndex)=>{
+      if(route.check_context_window&&!target.max_context_tokens)errors.push(label+': set limits for new models through the configuration API before saving.');
       const member=targetSelector(target);
       const name=member.group||member.model;
       if(member.group)member.group=member.group.toLowerCase();

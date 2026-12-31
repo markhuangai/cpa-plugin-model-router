@@ -214,6 +214,12 @@ sandbox.updateModelStatus();
 assert.equal(sandbox.modelStatusEl.textContent, '4 provider models available');
 assert.equal(sandbox.modelStatusEl.dataset.tone, 'ready');
 
+const guarded = { alias:'mixed', strategy:'priority', cooldown_seconds:30, check_context_window:true,
+  targets:[{model:'big',weight:1,max_context_tokens:9000,max_output_tokens:1000}] };
+sandbox.state.routes=sandbox.readConfiguration({enabled:true,routes:[guarded]});
+sandbox.state.routes[0].alias='edited';
+assert.deepEqual(JSON.parse(JSON.stringify(sandbox.serializeRoutes())),[{...guarded,alias:'edited'}]);
+
 const pricingModels = new Set(sandbox.state.availableModels.flatMap(c => c.items.map(item => item.model)));
 assert.deepEqual([...pricingModels].sort(), ['deepseek-v4.1-flash', 'gpt-5.4', 'legacy-compat']);
 `
