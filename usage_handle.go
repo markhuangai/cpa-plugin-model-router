@@ -265,7 +265,7 @@ func (h *usageDatabaseHandle) open() (resultErr error) {
 	usageHandles.Unlock()
 	h.db.SetMaxOpenConns(4)
 	now := time.Now().UTC()
-	if err := pruneUsageRetention(context.Background(), h.db, now, h.id); err != nil {
+	if err := newRetentionPass(h.db, now, h.id).executeStartup(context.Background()); err != nil {
 		return err
 	}
 	h.maintenance = startRetentionMaintenance(h, func(run func()) bool {

@@ -562,7 +562,7 @@ func launchRoutingFixtureWithDir(t *testing.T, routerSource, releaseVersion, rou
 				return
 			}
 		}
-		if connection == "east" && (body.Model == "broken" || (len(body.Messages) > 0 && body.Messages[0].Content == "dashboard fixture fail east")) {
+		if connection == "east" && (body.Model == "broken" || body.Model == "free" || (len(body.Messages) > 0 && body.Messages[0].Content == "dashboard fixture fail east")) {
 			http.Error(w, `{"error":{"code":"rate_limit","message":"fixture limit"}}`, http.StatusTooManyRequests)
 			return
 		}
@@ -665,12 +665,12 @@ openai-compatibility:
     prefix: east
     base-url: %q
     api-key-entries: [{api-key: "sk-fixture-east-auth"}]
-    models: [{name: shared}, {name: broken}, {name: partial}, {name: detach}, {name: dashboard-e2e-model-a}]
+    models: [{name: shared}, {name: broken}, {name: free}, {name: partial}, {name: detach}, {name: dashboard-e2e-model-a}]
   - name: west
     prefix: west
     base-url: %q
     api-key-entries: [{api-key: "sk-fixture-west-auth"}, {api-key: "sk-fixture-west-auth-alt"}]
-    models: [{name: shared}, {name: broken}, {name: partial}, {name: held}, {name: stream-check}, {name: sibling}, {name: dashboard-e2e-model-b}, {name: cache-litellm}, {name: cache-litellm-stream}, {name: cache-litellm-flat}, {name: cache-litellm-nested}]
+    models: [{name: shared}, {name: broken}, {name: luna}, {name: partial}, {name: held}, {name: stream-check}, {name: sibling}, {name: dashboard-e2e-model-b}, {name: cache-litellm}, {name: cache-litellm-stream}, {name: cache-litellm-flat}, {name: cache-litellm-nested}]
 `, port, filepath.Join(dir, "auth"), pluginDir, routes, provider.URL+"/codex", provider.URL+"/east/v1", provider.URL+"/west/v1")
 	if err := os.WriteFile(config, []byte(raw), 0o600); err != nil {
 		t.Fatal(err)
