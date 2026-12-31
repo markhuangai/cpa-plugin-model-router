@@ -102,7 +102,10 @@ function refreshDirty(){
   setDirty(value);
   return value;
 }
-function captureConfigurationBaseline(snapshot=configurationSnapshot()){
+function captureConfigurationBaseline(snapshot=configurationSnapshot(),submittedEfforts){
+  state.routes.forEach(route=>{
+    if(!submittedEfforts||submittedEfforts.get(route)===route.supported_reasoning_levels)delete route.catalogEffortOrder;
+  });
   state.baselineSnapshot=snapshot;
   refreshDirty();
 }
@@ -641,12 +644,21 @@ function updateFromInput(target){
       route.targets[targetIndex].weight=target.value;
     }
   }else if(target.dataset.catalogEffort){
-    const choices=Array.from(target.closest('fieldset').querySelectorAll('[data-catalog-effort]'));
-    const offered=new Set(choices.map(box=>box.dataset.catalogEffort));
-    // Keep unsupported externally loaded selections until explicitly removed
-    // from configuration; editing a checkbox must not silently discard them.
-    route.supported_reasoning_levels=[...route.supported_reasoning_levels.filter(effort=>!offered.has(effort)),
-      ...choices.filter(box=>box.checked).map(box=>box.dataset.catalogEffort)];
+    const choices=Array.from(target.closest('fieldset').querySelectorAll('[data-catalog-effort]'),box=>box.dataset.catalogEffort);
+    // Keep a draft's configured positions, even while a level is unchecked.
+    // New selections use template positions without reordering existing ones.
+    const order=route.catalogEffortOrder??=[...route.supported_reasoning_levels];
+    const selected=new Set(route.supported_reasoning_levels);
+    const effort=target.dataset.catalogEffort;
+    if(target.checked){
+      if(!order.includes(effort)){
+        const before=order.findIndex(value=>choices.indexOf(value)>choices.indexOf(effort));
+        order.splice(before<0?order.length:before,0,effort);
+      }
+      selected.add(effort);
+    }else selected.delete(effort);
+    // Externally loaded unsupported values remain until explicitly removed.
+    route.supported_reasoning_levels=order.filter(value=>selected.has(value));
   }else if(target.dataset.field)route[target.dataset.field]=target.value;
   const card=target.closest('.route-card');
   if(card)updateRouteSummary(card,route);
@@ -744,6 +756,7 @@ async function saveConfiguration(){
   const errors=validateClient(routes);
   if(errors.length){showToast(errors[0]+(errors.length>1?' '+(errors.length-1)+' more issue(s).':''),'error');return}
   const submittedRoutes=state.routes.slice();
+  const submittedEfforts=new Map(submittedRoutes.map(route=>[route,route.supported_reasoning_levels]));
   const submittedAliases=routes.map(route=>route.alias);
   const retainedAliases=new Set([...submittedRoutes.flatMap(route=>route.savedAlias?[routeOrderKey(route.savedAlias)]:[]),
     ...submittedAliases.map(routeOrderKey)]);
@@ -776,7 +789,7 @@ async function saveConfiguration(){
       }
     }
     syncRouteOrder();
-    captureConfigurationBaseline(submittedSnapshot);
+    captureConfigurationBaseline(submittedSnapshot,submittedEfforts);
     showToast(message,tone);
   }catch(error){
     refreshDirty();
