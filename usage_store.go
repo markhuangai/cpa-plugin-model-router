@@ -166,6 +166,7 @@ func initializeSQLiteDatabase(database *sql.DB) error {
 			payload BLOB NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS requests_requested_at_sequence ON requests(requested_at_ns, sequence)`,
+		routeDisplayOrderSchema,
 		`INSERT OR IGNORE INTO store_state(id, storage_schema_version, next_sequence) VALUES (1, ?, 0)`,
 	}
 	for _, statement := range statements[:len(statements)-1] {

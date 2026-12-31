@@ -40,6 +40,8 @@ func TestModelRouterABIAdvertisesConfigurationResource(t *testing.T) {
 		http.MethodGet + " /plugins/model-router/usage/status":       false,
 		http.MethodPost + " /plugins/model-router/usage/recover":     false,
 		http.MethodGet + " /plugins/model-router/catalog":            false,
+		http.MethodGet + " /plugins/model-router/route-order":        false,
+		http.MethodPut + " /plugins/model-router/route-order":        false,
 		http.MethodGet + " /plugins/model-router/activity":           false,
 		http.MethodGet + " /plugins/model-router/activity/detail":    false,
 		http.MethodPost + " /plugins/model-router/validate":          false,

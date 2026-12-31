@@ -266,22 +266,8 @@ test('dashboard tabs retain their browser interactions after source assembly', {
     await firstRoute.locator('.target-row').first().locator('button[data-action="target-down"]').click();
 
     const beforeAliases = Array.from({ length: 5 }, (_, index) => `dashboard-e2e-${index}`);
-    const moveUp = page.locator('.route-card[data-index="3"] button[data-action="up"]');
-    await moveUp.scrollIntoViewIfNeeded();
-    await waitForLayout(page);
-    const scrollBefore = await page.evaluate(() => window.scrollY);
-    await moveUp.click();
-    await waitForLayout(page);
-    const scrollAfter = await page.evaluate(() => window.scrollY);
-    assert.ok(Math.abs(scrollBefore - scrollAfter) <= 1, `route reorder changed scrollY from ${scrollBefore} to ${scrollAfter}`);
-    assert.deepEqual(await routeAliases(page), [beforeAliases[0], beforeAliases[1], beforeAliases[3], beforeAliases[2], beforeAliases[4]]);
-    assert.equal(await page.evaluate(() => document.activeElement?.dataset.action), 'up');
-    await page.keyboard.press('Enter');
-    await waitForLayout(page);
-    assert.deepEqual(await routeAliases(page), [beforeAliases[0], beforeAliases[3], beforeAliases[1], beforeAliases[2], beforeAliases[4]]);
-    await page.locator('.route-card[data-index="1"] button[data-action="down"]').click();
-    await page.locator('.route-card[data-index="2"] button[data-action="down"]').click();
-    assert.deepEqual(await routeAliases(page), beforeAliases);
+    assert.equal(await page.locator('.route-card [data-action="up"]:enabled, .route-card [data-action="down"]:enabled').count(), 0,
+      'new routes must be saved before participating in display reordering');
 
     await page.locator('#add-route').click();
     await page.locator('.route-card').last().locator('button[data-action="remove"]').click();
@@ -731,7 +717,7 @@ const headerFailures = ['missing_plugin_generation','invalid_plugin_generation',
 const headerGuidance = /check that CPAMP forwards the Model Router registration headers, then reload/i;
 const bridgeAllowed = [
   [configPath, ['GET', 'PATCH', 'PUT']], [discoveryPath, ['GET']],
-  ...Object.entries({catalog:['GET'], validate:['POST'], activity:['GET'], 'activity/detail':['GET'],
+  ...Object.entries({catalog:['GET'], validate:['POST'], activity:['GET'], 'activity/detail':['GET'], 'route-order':['GET','PUT'],
     'usage/status':['GET'], 'usage/recover':['POST'], 'usage/preferences':['GET','PUT'], 'usage/dashboard':['GET'], 'usage/groups':['GET'], 'usage/prices':['GET','PUT']})
     .map(([suffix, methods]) => [scopePath + pluginPath + '/' + suffix, methods]),
 ];
@@ -973,6 +959,591 @@ const managerAcross=(frame,path,options={})=>frame.evaluate(async({path,options}
   catch {return {ok:false};}
 },{path,options});
 
+test('route display order is shared without saving configuration drafts', {
+  skip:process.env.MODEL_ROUTER_ORDER_TEST!=='1',timeout:90_000
+},async t=>{
+  const env=dashboardEnvironment();
+  const browser=await chromium.launch({executablePath:env.executablePath,headless:true,args:['--no-sandbox']});
+  t.after(()=>browser.close());
+  const {dashboardUrl,cpaOrigin,managementKey}=env;
+  const orderPath=scopedLogical('route-order');
+  const initial=['auto','translation-CN','extra'];
+  const translated=['translation-CN','auto','extra'];
+  const extraAhead=['translation-CN','extra','auto'];
+  const row=(page,index)=>page.locator('.route-card[data-index="'+index+'"]');
+  const up=(page,index)=>row(page,index).locator('[data-action="up"]');
+  const field=(page,index,name)=>row(page,index).locator('[data-field="'+name+'"]');
+  async function open(){
+    const page=await browser.newPage({viewport:{width:1100,height:900}});
+    await page.goto(dashboardUrl);
+    await page.locator('#management-key').fill(managementKey);
+    await page.locator('#connect').click();
+    await page.locator('#workspace').waitFor({state:'visible'});
+    return page;
+  }
+  function waitOrderWrite(page,status){
+    return page.waitForResponse(r=>new URL(r.url()).pathname===orderPath&&r.request().method()==='PUT'&&r.status()===status);
+  }
+  async function read(path){
+    const response=await fetch(cpaOrigin+path,{headers:{Authorization:'Bearer '+managementKey}});
+    assert.equal(response.status,200);
+    return response.json();
+  }
+  const page=await open();
+  await t.test('ordinary editor checks retain whole-name lowercase matching',async()=>{
+    const errors=await page.evaluate(()=>{
+      const route=(alias,target)=>({alias,strategy:'priority',cooldown_seconds:1,targets:[{weight:1,...target}]});
+      const first=route('ΟΣ',{provider:'openai-compatible-west',model:'shared'});
+      return [validateClient([first,{...first,alias:'ος'}]),validateClient([first,route('parent',{model:'ος'})])];
+    });
+    assert.deepEqual(errors,[['Route 2: alias duplicates route 1.'],['Route 2, target 1: use the group selector to reference ος.']]);
+  });
+  const requests=[];
+  page.setDefaultTimeout(8000);
+  page.on('request',r=>requests.push([new URL(r.url()).pathname,r.method()]));
+  assert.deepEqual(await routeAliases(page),initial);
+  const initialOrder=await read(orderPath);
+  const generation=initialOrder.storage_generation;
+  assert.equal(typeof generation,'string');
+  assert.ok(generation);
+  assert.deepEqual(initialOrder,{storage_generation:generation,revision:0,aliases:[]});
+  assert.equal(await row(page,1).locator('[data-route-drag]').count(),1,'a saved row has a drag handle');
+  await row(page,1).locator('summary').click();
+  await field(page,1,'cooldown_seconds').fill('23');
+  await field(page,1,'alias').fill('renamed-draft');
+  await page.locator('#add-route').click();
+  assert.equal(await up(page,3).isEnabled(),false);
+  const errors=[];
+  page.on('pageerror',error=>errors.push(error.message));
+  await page.evaluate(()=>{
+    window.fixtureDragEvents=[];
+    for(const kind of ['dragstart','dragenter','dragover','drop','dragend']){
+      document.addEventListener(kind,event=>window.fixtureDragEvents.push([kind,event.target.closest('.route-card')?.dataset.index,event.defaultPrevented]));
+    }
+  });
+  const handle=row(page,1).locator('[data-route-drag]');
+  const destination=row(page,0).locator('summary');
+  await handle.scrollIntoViewIfNeeded();
+  await destination.scrollIntoViewIfNeeded();
+  const source=await handle.boundingBox(), target=await destination.boundingBox();
+  assert.ok(source&&target,'drag source and destination must both have a layout box');
+  const [first]=await Promise.all([waitOrderWrite(page,200),(async()=>{
+    const x=source.x+source.width/2,y=source.y+source.height/2;
+    await page.mouse.move(x,y);
+    await page.mouse.down();
+    await page.mouse.move(x-12,y,{steps:3});
+    await page.mouse.move(target.x+50,target.y+6,{steps:8});
+    // Move twice over the destination so a native dragover is delivered.
+    await page.mouse.move(target.x+51,target.y+7);
+    await page.mouse.up();
+  })()]).catch(async error=>{
+    throw new Error(`Drag failed: ${JSON.stringify({errors, requests, events:await page.evaluate(()=>window.fixtureDragEvents),
+      status:await page.locator('#route-order-status').textContent()})}`,{cause:error});
+  });
+  assert.deepEqual(first.request().postDataJSON(),{storage_generation:generation,revision:0,aliases:translated});
+  assert.deepEqual(await routeAliases(page),['renamed-draft','auto','extra','route-4']);
+  assert.equal(await field(page,1,'cooldown_seconds').inputValue(),'23');
+  assert.deepEqual(requests.filter(([,method])=>method!=='GET'),[[orderPath,'PUT']]);
+
+  const second=await open();
+  assert.deepEqual(await routeAliases(second),translated);
+  assert.equal(await field(second,1,'cooldown_seconds').inputValue(),'1');
+  page.once('dialog',d=>d.accept());
+  await page.locator('#reload').click();
+  await page.waitForFunction(()=>document.querySelector('#save-state').dataset.dirty==='false');
+  assert.deepEqual(await routeAliases(page),translated,'discard must preserve display order');
+
+  // Two tabs share the same starting revision. Hold the stale HTTP request to
+  // queue a second move, then let the actual server reject the first request.
+  const secondSave=waitOrderWrite(second,200);
+  await up(second,2).press('Enter');
+  await secondSave;
+  assert.deepEqual(await routeAliases(second),extraAhead);
+  assert.equal(await second.evaluate(()=>document.activeElement.closest('.route-card').dataset.index),'2');
+  await row(page,1).locator('summary').click();
+  await field(page,1,'cooldown_seconds').fill('23');
+  let release;
+  const held=new Promise(resolve=>release=resolve);
+  await page.route('**'+orderPath,async route=>{
+    if(route.request().method()==='PUT')await held;
+    await route.continue();
+  });
+  const start=requests.length;
+  const conflict=waitOrderWrite(page,409);
+  await up(page,0).press('Enter');
+  await up(page,2).press('Enter');
+  release();
+  assert.equal((await (await conflict).json()).error,'revision_conflict');
+  await page.locator('#toast').filter({hasText:'Another session changed'}).waitFor();
+  await page.waitForFunction(expected=>[...document.querySelectorAll('[data-field="alias"]')].every((input,i)=>input.value===expected[i]),extraAhead);
+  assert.deepEqual(requests.slice(start),[[orderPath,'PUT'],[orderPath,'GET']],
+    'conflict recovery must fetch only display order, never configuration or catalog');
+  assert.equal(await field(page,1,'cooldown_seconds').inputValue(),'23');
+
+  await page.unroute('**'+orderPath);
+  const advance=responseGate();
+  await page.route('**'+orderPath,async route=>{
+    if(route.request().method()==='PUT'&&route.request().postDataJSON().revision===2){
+      const response=await route.fetch({maxRedirects:0});
+      advance.started();
+      await advance.held;
+      await route.fulfill({response});
+    }else await route.continue();
+  });
+  const rapidStart=requests.length;
+  const committed=waitOrderWrite(page,200), failed=waitOrderWrite(page,500);
+  try{
+    await up(page,0).press('Enter');
+    await waitForHeldRequest(advance,committed);
+    assert.deepEqual(await read(orderPath),{storage_generation:generation,revision:3,aliases:translated});
+    await page.keyboard.press('Enter');
+    assert.deepEqual(await routeAliases(page),initial,'C is displayed before B is confirmed');
+    assert.deepEqual(requests.slice(rapidStart).filter(([path,method])=>path===orderPath&&method==='PUT'),[[orderPath,'PUT']],
+      'C must not be sent while B’s response is held');
+  }finally{advance.release();}
+  const confirmed=await committed;
+  assert.equal((await confirmed.json()).revision,3);
+  assert.deepEqual((await failed).request().postDataJSON(),{storage_generation:generation,revision:3,aliases:initial});
+  await page.locator('#toast').filter({hasText:'Could not save route display order'}).waitFor();
+  await page.waitForFunction(()=>!routeOrderState.writing);
+  assert.deepEqual(requests.slice(rapidStart).filter(([path])=>path===orderPath),[[orderPath,'PUT'],[orderPath,'PUT']],
+    'a definite write rejection must restore the last confirmed order without a recovery GET');
+  assert.deepEqual(await routeAliases(page),translated);
+  assert.deepEqual(await read(orderPath),{storage_generation:generation,revision:3,aliases:translated});
+  const fresh=await open();
+  assert.deepEqual(await routeAliases(fresh),translated,'reopen after a real write failure retains the last commit');
+  assert.ok(requests.every(([path,method])=>path!==configPath||method==='GET'));
+  // The Go fixture checks the actual target attempts for this live request. Run it
+  // before Save can reload the plugin and mask a display-order routing regression.
+  const completion=await fetch(cpaOrigin+'/v1/chat/completions',{
+    method:'POST',headers:{Authorization:'Bearer local-test-key','Content-Type':'application/json'},
+    body:JSON.stringify({model:'translation-CN',messages:[{role:'user',content:'hello'}],stream:false}),
+    signal:AbortSignal.timeout(15000)
+  });
+  assert.equal(completion.status,200);
+  assert.equal((await completion.json()).model,'translation-CN');
+  const configBefore=await read(configPath);
+  const expectedConfig=structuredClone(configBefore);
+  const translatedRoute=expectedConfig.routes.find(route=>route.alias==='translation-CN');
+  assert.equal(translatedRoute.cooldown_seconds,1);
+  translatedRoute.cooldown_seconds=23;
+  await page.locator('#save').click();
+  await page.waitForFunction(()=>document.querySelector('#save-state').dataset.dirty==='false');
+  assert.deepEqual(await read(configPath),expectedConfig,
+    'explicit Save changes only translation-CN’s cooldown, preserving routing and serialized order');
+
+  if(bridgeEnabled){
+    const host=await bridgeHost(t,env);
+    const view=await openBridge(browser,host,env,{portal:{}});
+    try{
+      await view.frame.locator('#workspace').waitFor({state:'visible'});
+      assert.deepEqual(await routeAliases(view.frame),translated);
+      await up(view.frame,2).press('Enter');
+      await view.frame.waitForFunction(()=>document.querySelector('#route-order-status').textContent==='Display order saved.');
+      assert.deepEqual(await read(orderPath),{storage_generation:generation,revision:4,aliases:extraAhead});
+      assert.ok(host.records.some(r=>r.path===scopedPath('route-order')&&r.method==='PUT'&&r.status===200&&r.generation));
+    }finally{await view.close();}
+  }
+
+  // A lost reply is not a rollback: send a real PUT, verify SQLite committed
+  // it, then drop the reply while a second optimistic move is queued.
+  for(const refreshFails of [false,true]){
+    const tab=await open(), seen=[];
+    const before=await read(orderPath), [a,b,c]=before.aliases;
+    const gate=responseGate();
+    await row(tab,1).locator('summary').click();
+    await field(tab,1,'cooldown_seconds').fill('43');
+    tab.on('request',r=>seen.push([new URL(r.url()).pathname,r.method()]));
+    await tab.route('**'+orderPath,async route=>{
+      if(route.request().method()==='PUT'){
+        const committed=await route.fetch({maxRedirects:0});
+        assert.equal(committed.status(),200);
+        gate.started();
+        await gate.held;
+        await route.abort('failed');
+      }else if(refreshFails)await route.abort('failed');
+      else await route.continue();
+    });
+    const move=tab.locator('.route-card').last().getByRole('button',{name:'Move route up'});
+    try{
+      await move.press('Enter');
+      await waitForHeldRequest(gate,tab.waitForEvent('requestfailed'));
+      assert.deepEqual(await read(orderPath),{...before,revision:before.revision+1,aliases:[a,c,b]});
+      await tab.keyboard.press('Enter');
+      assert.deepEqual(await routeAliases(tab),[c,a,b]);
+    }finally{gate.release();}
+    await tab.waitForFunction(()=>!routeOrderState.writing);
+    assert.deepEqual(seen,[[orderPath,'PUT'],[orderPath,'GET']], 'an unknown outcome must reread only order, never replay a queued move');
+    assert.deepEqual(await routeAliases(tab),refreshFails?[a,b,c]:[a,c,b]);
+    assert.equal(await field(tab,1,'cooldown_seconds').inputValue(),'43');
+    const status=tab.locator('#route-order-status');
+    assert.match(await status.textContent(),/could not confirm/i);
+    if(refreshFails){
+      assert.match(await status.textContent(),/reload/i);
+      assert.equal(await tab.locator('.route-order-actions button:enabled').count(),0);
+    }else assert.ok(await tab.locator('.route-order-actions button:enabled').count()>0);
+    await tab.close();
+  }
+
+  let lifecycle=await open();
+  lifecycle.setDefaultTimeout(8000);
+  const deletedAlias='translation-CN';
+  const beforeDelete=await read(orderPath);
+  assert.ok(beforeDelete.aliases.indexOf(deletedAlias)<beforeDelete.aliases.length-1);
+  const remove=async()=>{
+    const index=(await routeAliases(lifecycle)).indexOf(deletedAlias);
+    assert.ok(index>=0);
+    const card=lifecycle.locator('.route-card').nth(index);
+    await card.locator('summary').click();
+    await card.locator('[data-action="remove"]').click();
+  };
+  const discard=async()=>{
+    lifecycle.once('dialog',d=>d.accept());
+    await lifecycle.locator('#reload').click();
+    await lifecycle.waitForFunction(()=>!state.busy&&document.querySelector('#save-state').dataset.dirty==='false');
+    assert.deepEqual(await routeAliases(lifecycle),beforeDelete.aliases);
+  };
+  await remove();
+  assert.deepEqual(await read(orderPath),beforeDelete,'draft deletion must not clear the saved position');
+  await discard();
+
+  await lifecycle.route('**'+configPath,route=>route.request().method()==='PATCH'?
+    route.continue({headers:{...route.request().headers(),'if-match':'"outdated-dashboard-fixture"'}}):route.continue());
+  await remove();
+  const rejected=lifecycle.waitForResponse(r=>new URL(r.url()).pathname===configPath&&r.request().method()==='PATCH');
+  await lifecycle.locator('#save').click();
+  assert.equal((await rejected).status(),412,'CPA must reject the deliberately stale configuration save');
+  await lifecycle.waitForFunction(()=>!state.busy);
+  assert.deepEqual(await read(orderPath),beforeDelete,'failed deletion must not clear the saved position');
+  await lifecycle.unroute('**'+configPath);
+  await discard();
+
+  const stale=await open();
+  await row(stale,2).locator('summary').click();
+  await field(stale,2,'cooldown_seconds').fill('43');
+  const cleanupWrites=[];
+  lifecycle.on('response',response=>{
+    const path=new URL(response.url()).pathname,method=response.request().method();
+    if(path===orderPath&&method==='PUT'||path===configPath&&method==='PATCH')cleanupWrites.push([path,response.status()]);
+  });
+  await remove();
+  await lifecycle.locator('#save').click();
+  await lifecycle.waitForFunction(()=>!state.busy&&document.querySelector('#save-state').dataset.dirty==='false');
+  const remaining=beforeDelete.aliases.filter(alias=>alias!==deletedAlias);
+  let cleared={...beforeDelete,revision:beforeDelete.revision+1,aliases:remaining};
+  assert.deepEqual(cleanupWrites,[[configPath,200],[orderPath,500],[orderPath,200]],
+    'one real SQLite cleanup rejection must be retried without saving configuration again');
+  assert.deepEqual(await read(orderPath),cleared,'successful dashboard deletion must clear only the deleted position');
+  assert.deepEqual(await routeAliases(lifecycle),remaining);
+
+  const staleRows=stale.locator('.route-card');
+  const moveUnrelated=()=>staleRows.evaluateAll(cards=>cards.filter(card=>
+    card.querySelector('[data-field="alias"]').value!=='translation-CN')[1].querySelector('[data-action="up"]').click());
+  const staleConflict=waitOrderWrite(stale,409);
+  await moveUnrelated();
+  await staleConflict;
+  await stale.waitForFunction(()=>!routeOrderState.writing);
+  const staleMove=waitOrderWrite(stale,200);
+  await moveUnrelated();
+  await staleMove;
+  await stale.waitForFunction(()=>!routeOrderState.writing);
+  cleared={...cleared,revision:cleared.revision+1,aliases:remaining.reverse()};
+  assert.deepEqual(await read(orderPath),cleared,'an unrelated move must not rank a deleted route from a stale tab');
+  assert.equal(await field(stale,2,'cooldown_seconds').inputValue(),'43');
+  const blockedPromotion=stale.waitForResponse(r=>new URL(r.url()).pathname===configPath&&r.request().method()==='GET');
+  await staleRows.last().getByRole('button',{name:'Move route up'}).press('Enter');
+  await blockedPromotion;
+  await stale.locator('#route-order-status').filter({hasText:'Reload before assigning new display positions'}).waitFor();
+  assert.deepEqual(await read(orderPath),cleared,'a stale tab with the current order revision must not rank a deleted route');
+  assert.equal(await field(stale,2,'cooldown_seconds').inputValue(),'43');
+  await lifecycle.close();
+  lifecycle=await open();
+  await lifecycle.locator('#add-route').click();
+  const recreated=lifecycle.locator('.route-card').last();
+  await recreated.locator('[data-field="alias"]').fill('  '+deletedAlias+'  ');
+  await recreated.locator('[data-target-field="model"]').selectOption(JSON.stringify({model:'shared',provider:'openai-compatible-west'}));
+  const recreatedSave=lifecycle.waitForResponse(r=>new URL(r.url()).pathname===configPath&&r.request().method()==='PATCH');
+  await lifecycle.locator('#save').click();
+  const recreateResponse=await recreatedSave;
+  assert.equal(recreateResponse.status(),200);
+  assert.equal(recreateResponse.request().postDataJSON().routes.at(-1).alias,deletedAlias,'Save must trim the recreated route name');
+  await lifecycle.waitForFunction(()=>!state.busy&&document.querySelector('#save-state').dataset.dirty==='false');
+  assert.deepEqual(await read(orderPath),cleared,'recreation must not recover or rewrite an old position');
+  assert.deepEqual((await routeAliases(lifecycle)).map(alias=>alias.trim()),[...remaining,deletedAlias]);
+  const reopened=await open();
+  assert.deepEqual(await routeAliases(reopened),[...remaining,deletedAlias],'the recreated route must still be unranked after reopening');
+
+  const headers={Authorization:'Bearer '+managementKey};
+  const savedConfig=await reopened.request.get(cpaOrigin+configPath,{headers});
+  const {routes}=await savedConfig.json();
+  const dormant=remaining[0];
+  const externalDelete=await reopened.request.patch(cpaOrigin+configPath,{
+    headers:{...headers,'If-Match':savedConfig.headers().etag},data:{routes:routes.filter(route=>route.alias!==dormant)}
+  });
+  assert.equal(externalDelete.status(),200);
+  assert.deepEqual(await read(orderPath),cleared,'an external deletion must not touch the order');
+  const reordered=await open();
+  await row(reordered,0).locator('summary').click();
+  await field(reordered,0,'cooldown_seconds').fill('43');
+  const promoting=responseGate(),promotionRequests=[];
+  reordered.on('request',r=>promotionRequests.push([new URL(r.url()).pathname,r.method()]));
+  await reordered.route('**'+configPath,async route=>{
+    if(route.request().method()!=='GET'||promotionRequests.filter(([path,method])=>path===configPath&&method==='GET').length!==1){
+      await route.continue();return;
+    }
+    const response=await route.fetch({maxRedirects:0});
+    promoting.started();
+    await promoting.held;
+    await route.fulfill({response});
+  });
+  try{
+    await reordered.locator('.route-card').last().getByRole('button',{name:'Move route up'}).press('Enter');
+    await waitForHeldRequest(promoting,reordered.waitForEvent('requestfailed',{timeout:8000}));
+    reordered.once('dialog',d=>d.accept());
+    await reordered.locator('#reload').click();
+    await reordered.waitForFunction(()=>state.busy);
+  }finally{promoting.release()}
+  await reordered.waitForFunction(()=>!state.busy);
+  assert.equal(await field(reordered,0,'cooldown_seconds').inputValue(),String(routes.find(r=>r.alias!==dormant).cooldown_seconds));
+  assert.deepEqual(promotionRequests.filter(([,method])=>method!=='GET'),[[orderPath,'PUT']],
+    'discard must let the pending promotion finish without saving the draft');
+  const promotedOrder={...cleared,revision:cleared.revision+1,aliases:[dormant,deletedAlias,remaining[1]]};
+  assert.deepEqual(await read(orderPath),promotedOrder,
+    'an unrelated dashboard move must preserve an externally absent route’s saved slot');
+  await reordered.unroute('**'+configPath);
+
+  const renamedAlias=deletedAlias.toLowerCase();
+  const renamedIndex=1;
+  const save=async()=>{
+    const saved=reordered.waitForResponse(r=>new URL(r.url()).pathname===configPath&&r.request().method()==='PATCH');
+    await reordered.locator('#save').click();
+    assert.equal((await saved).status(),200);
+    await reordered.waitForFunction(()=>!state.busy&&document.querySelector('#save-state').dataset.dirty==='false');
+  };
+  await row(reordered,renamedIndex).locator('summary').click();
+  await field(reordered,renamedIndex,'alias').fill(renamedAlias);
+  await save();
+  assert.deepEqual(await routeAliases(reordered),[renamedAlias,remaining[1]],'a case-only rename must retain its saved position');
+  assert.deepEqual(await read(orderPath),promotedOrder,'renaming must not write display order');
+  const renamedMove=waitOrderWrite(reordered,200);
+  await row(reordered,renamedIndex).getByRole('button',{name:'Move route down'}).press('Enter');
+  await renamedMove;
+  await reordered.waitForFunction(()=>!routeOrderState.writing);
+  assert.deepEqual(await read(orderPath),{...promotedOrder,revision:promotedOrder.revision+1,aliases:[dormant,remaining[1],deletedAlias]},
+    'moving a case-renamed route must use its existing slot, not add a duplicate');
+  assert.equal((await read(configPath)).routes[renamedIndex].alias,renamedAlias,'a move must not change the spelling in CPA');
+
+  for(const failedPath of [orderPath,configPath]){
+    const orderBefore=await read(orderPath), seen=[];
+    const record=r=>{
+      const path=new URL(r.url()).pathname;
+      if(path===orderPath||path===configPath)seen.push([path,r.method()]);
+    };
+    let failed=false;
+    await reordered.route('**'+failedPath,async route=>{
+      if(!failed&&route.request().method()==='GET'){
+        failed=true;
+        if(failedPath===orderPath)await route.abort('failed');
+        else await route.fulfill({status:503,json:{error:'unavailable'}});
+      }else await route.continue();
+    });
+    reordered.on('request',record);
+    const card=row(reordered,renamedIndex);
+    if(!await card.locator('details').evaluate(element=>element.open))await card.locator('summary').click();
+    await card.locator('[data-action="remove"]').click();
+    await save();
+    reordered.off('request',record);
+    await reordered.unroute('**'+failedPath);
+    const firstReads=failedPath===orderPath?[[orderPath,'GET']]:[[orderPath,'GET'],[configPath,'GET']];
+    assert.deepEqual(seen,[[configPath,'PATCH'],...firstReads,[orderPath,'GET'],[configPath,'GET'],[orderPath,'PUT']],
+      'a transient cleanup read must retry once without another configuration save');
+    const reset={...orderBefore,revision:orderBefore.revision+1,aliases:[dormant,remaining[1]]};
+    assert.deepEqual(await read(orderPath),reset,'deletion must clear the slot even if its spelling differs');
+    await reordered.locator('#add-route').click();
+    const restored=row(reordered,renamedIndex);
+    await restored.locator('[data-field="alias"]').fill(deletedAlias);
+    await restored.locator('[data-target-field="model"]').selectOption(JSON.stringify({model:'shared',provider:'openai-compatible-west'}));
+    await save();
+    assert.deepEqual(await routeAliases(reordered),[remaining[1],deletedAlias]);
+    assert.deepEqual(await read(orderPath),reset,'recreating the old spelling must not restore a cleared slot');
+    if(failedPath===orderPath){
+      const move=waitOrderWrite(reordered,200);
+      await restored.getByRole('button',{name:'Move route up'}).press('Enter');
+      await move;
+      await reordered.waitForFunction(()=>!routeOrderState.writing);
+    }
+  }
+
+  if(bridgeEnabled){
+    const host=await bridgeHost(t,env), scopedOrder=scopedPath('route-order');
+    for(const path of [scopedOrder,configPath])await t.test(`embedded cleanup retries timed-out ${path===configPath?'configuration':'order'} GET`,async()=>{
+      const view=await openBridge(browser,host,env,{portal:{}}), gate=responseGate();
+      const {frame}=view;
+      try{
+        await frame.locator('#workspace').waitFor({state:'visible'});
+        const waitIdle=()=>frame.waitForFunction(()=>!state.busy&&document.querySelector('#save-state').dataset.dirty==='false',{},{timeout:22_000});
+        const aliases=await routeAliases(frame), index=aliases.indexOf(deletedAlias);
+        assert.ok(index>=0);
+        if(index>0){
+          await frame.locator('.route-card').nth(index).getByRole('button',{name:'Move route up'}).press('Enter');
+          await frame.waitForFunction(()=>!routeOrderState.writing);
+        }
+        const prior=await read(orderPath);
+        assert.ok(prior.aliases.includes(deletedAlias));
+        const card=frame.locator('.route-card').first();
+        await card.locator('summary').click();
+        await card.locator('[data-action="remove"]').click();
+        const start=host.records.length;
+        host.options.reply={path,method:'GET',status:200,code:'delayed',once:true,gate};
+        await frame.locator('#save').click();
+        await waitForHeldRequest(gate,waitIdle());
+        await waitIdle();
+        const persisted=await read(orderPath);
+        const trace=host.records.slice(start).filter(r=>r.path===scopedOrder||r.path===configPath).map(r=>[r.path,r.method]);
+        gate.release();
+        await frame.locator('#add-route').click();
+        const draft=frame.locator('.route-card').last();
+        await draft.locator('[data-field="alias"]').fill(deletedAlias);
+        await draft.locator('[data-target-field="model"]').selectOption(JSON.stringify({model:'shared',provider:'openai-compatible-west'}));
+        await frame.locator('#save').click();
+        await waitIdle();
+        const firstReads=path===scopedOrder?[[scopedOrder,'GET']]:[[scopedOrder,'GET'],[configPath,'GET']];
+        assert.deepEqual(trace,[[configPath,'PATCH'],...firstReads,[scopedOrder,'GET'],[configPath,'GET'],[scopedOrder,'PUT']]);
+        assert.deepEqual(persisted,{...prior,revision:prior.revision+1,aliases:prior.aliases.filter(alias=>alias!==deletedAlias)});
+      }finally{gate.release();await view.close();}
+    });
+  }
+});
+
+test('route display keeps distinct saved aliases', {
+  skip:!process.env.MODEL_ROUTER_ORDER_ALIAS_TEST,timeout:30_000
+},async t=>{
+  const env=dashboardEnvironment();
+  const browser=await chromium.launch({executablePath:env.executablePath,headless:true,args:['--no-sandbox']});
+  t.after(()=>browser.close());
+  const page=await browser.newPage();
+  await page.goto(env.dashboardUrl);
+  await page.locator('#management-key').fill(env.managementKey);
+  await page.locator('#connect').click();
+  await page.locator('#workspace').waitFor({state:'visible'});
+  const variant=process.env.MODEL_ROUTER_ORDER_ALIAS_TEST;
+  const padded=variant==='padded-group', unicodeCase=variant.startsWith('unicode-');
+  const first=unicodeCase?'\uA7CBroute':'alpha';
+  const second=unicodeCase?'\u0264route':variant==='unique-unmatched-picker'?'child':padded?' padded-child ':'\uFEFFalpha';
+  const pickerOnly=variant.endsWith('-picker');
+  const grouped=padded||variant==='prefixed-group'||pickerOnly;
+  const tail=grouped?['parent-route']:[];
+  const orderPath=scopedLogical('route-order');
+  const read=async path=>{
+    const response=await page.request.get(env.cpaOrigin+path,{headers:{Authorization:'Bearer '+env.managementKey}});
+    assert.equal(response.status(),200);
+    return response.json();
+  };
+  const expectedConfig=await read(configPath);
+  assert.deepEqual(expectedConfig.routes.map(route=>route.alias),[first,second,...tail]);
+  assert.deepEqual(await routeAliases(page),[first,second,...tail]);
+  const saved=page.waitForResponse(r=>r.url().endsWith(orderPath)&&r.request().method()==='PUT');
+  await page.locator('.route-card').nth(1).getByRole('button',{name:'Move route up'}).press('Enter');
+  const response=await saved;
+  assert.equal(response.status(),200);
+  const savedOrder=await response.json();
+  const savedAlias=padded?'padded-child':second;
+  assert.deepEqual(savedOrder.aliases,[savedAlias,first,...tail]);
+  if(grouped){
+    const noMatch=variant.endsWith('unmatched-picker');
+    const group=variant==='unicode-padded-picker'?' '+second+' ':noMatch?(unicodeCase?'\u0264ROUTE':'CHILD'):second;
+    assert.equal(expectedConfig.routes[2].targets[0].group,group,'CPA must expose the original group selector');
+    if(!padded){
+      const parent=page.locator('.route-card').last();
+      await parent.locator('summary').click();
+      const picker=parent.locator('[data-target-field="model"]');
+      assert.deepEqual(await picker.locator('optgroup[label="Router groups"] option').evaluateAll(options=>
+        options.map(option=>JSON.parse(option.value).group)),[first,second]);
+      assert.deepEqual(JSON.parse(await picker.inputValue()),{group:noMatch?group:second});
+      assert.equal(await parent.locator('[data-model-availability="unavailable"]').count(),Number(noMatch));
+    }
+    if(pickerOnly){
+      assert.deepEqual(await read(configPath),expectedConfig,'rendering the picker must not rewrite the saved selector');
+      await page.reload();
+      await page.locator('#workspace').waitFor({state:'visible'});
+      const picker=page.locator('.route-card').last().locator('[data-target-field="model"]');
+      assert.deepEqual(JSON.parse(await picker.inputValue()),{group:noMatch?group:second});
+      assert.deepEqual(await read(orderPath),savedOrder);
+      return;
+    }
+    expectedConfig.routes[1].alias=savedAlias;
+    expectedConfig.routes[1].cooldown_seconds=23;
+    const moved=page.locator('.route-card').first();
+    await moved.locator('summary').click();
+    await moved.locator('[data-field="cooldown_seconds"]').fill('23');
+    const configSaved=page.waitForResponse(r=>new URL(r.url()).pathname===configPath&&r.request().method()==='PATCH');
+    await page.locator('#save').click();
+    const savedConfigResponse=await configSaved;
+    assert.equal(savedConfigResponse.status(),200);
+    assert.deepEqual(savedConfigResponse.request().postDataJSON().routes,expectedConfig.routes,
+      'Save must trim the route name without rewriting the untouched group');
+    await page.waitForFunction(()=>!state.busy&&document.querySelector('#save-state').dataset.dirty==='false');
+    assert.deepEqual(await read(configPath),expectedConfig);
+    assert.deepEqual(await read(orderPath),savedOrder,'Configuration Save without deletion must not write display order');
+  }
+  await page.reload();
+  await page.locator('#workspace').waitFor({state:'visible'});
+  assert.deepEqual(await routeAliases(page),[savedAlias,first,...tail],'reload must keep the alias in its saved display position');
+  if(!grouped){
+    const deleteFirst=variant.endsWith('-first');
+    const card=page.locator('.route-card').nth(deleteFirst?1:0);
+    await card.locator('summary').click();
+    await card.locator('[data-action="remove"]').click();
+    await page.locator('#save').click();
+    await page.waitForFunction(()=>!state.busy&&document.querySelector('#save-state').dataset.dirty==='false');
+    const survivor=deleteFirst?second:first;
+    assert.deepEqual((await read(configPath)).routes,expectedConfig.routes.filter(route=>route.alias===survivor));
+    assert.deepEqual(await read(orderPath),{...savedOrder,revision:savedOrder.revision+1,aliases:[survivor]},
+      'deleting one Go-distinct alias must leave the other saved position intact');
+  }
+});
+
+test('route display order startup preserves reconnect guidance', {
+  skip:process.env.MODEL_ROUTER_ORDER_TEST!=='1',timeout:30_000
+},async t=>{
+  const env=dashboardEnvironment();
+  const browser=await chromium.launch({executablePath:env.executablePath,headless:true,args:['--no-sandbox']});
+  t.after(()=>browser.close());
+  await t.test('direct: order read rejects the key after config and catalog loaded',async()=>{
+    const page=await browser.newPage(),gate=responseGate();
+    await page.route('**'+scopedLogical('route-order'),async route=>{
+      gate.started();
+      await gate.held;
+      await route.fulfill({status:401,json:{error:'unauthorized',message:'The management key was rejected.'}});
+    });
+    try{
+      await page.goto(env.dashboardUrl);
+      await page.locator('#management-key').fill(env.managementKey);
+      await page.locator('#connect').click();
+      await gate.arrived;
+      gate.release();
+      await page.waitForFunction(()=>!state.busy);
+      assert.equal(await page.locator('#auth-dock').isVisible(),true);
+      assert.match(await page.locator('#auth-note').textContent(),/rejected/i);
+      assert.equal(await page.locator('#workspace').isVisible(),false);
+    }finally{gate.release();await page.close();}
+  });
+  if(bridgeEnabled)await t.test('embedded: order read sees sign-out after config and catalog loaded',async()=>{
+    const host=await bridgeHost(t,env),gate=responseGate();
+    host.options.reply={path:scopedPath('route-order'),method:'GET',status:503,code:'storage_unavailable',gate};
+    const view=await openBridge(browser,host,env,{portal:{}});
+    try{
+      await gate.arrived;
+      await view.page.evaluate(()=>window.signedOut=true);
+      gate.release();
+      await view.frame.waitForFunction(()=>!state.busy);
+      assert.equal(await view.frame.locator('#auth-dock').isVisible(),true);
+      assert.match(await view.frame.locator('#auth-note').textContent(),/sign-in|reopen/i);
+      assert.equal(await view.frame.locator('#workspace').isVisible(),false);
+    }finally{gate.release();await view.close();}
+  });
+});
+
 test('recover stopped migration with saved settings and empty history', {
   skip:process.env.DASHBOARD_RECOVERY_TEST!=='1',timeout:60000
 },async t=>{
@@ -1041,6 +1612,15 @@ test('recover stopped migration with saved settings and empty history', {
     assert.equal(prefs.group_page_size,37);
     assert.deepEqual(prefs.hidden_request_columns,['api_key','source']);
   }
+  await frame.getByRole('tab',{name:'Configuration'}).click();
+  const orderSave=page.waitForResponse(r=>r.url().endsWith('/route-order')&&r.request().method()==='PUT');
+  const move=frame.locator('.route-card').nth(1).getByRole('button',{name:'Move route up'});
+  await frame.waitForFunction(()=>document.querySelectorAll('.route-card [data-action="up"]')[1]?.disabled===false);
+  await move.press('Enter');
+  const saved=await orderSave;
+  assert.equal(saved.status(),200);
+  assert.deepEqual((await saved.json()).aliases,['after-recovery','before-recovery']);
+  assert.deepEqual(await routeAliases(frame),['after-recovery','before-recovery']);
 });
 
 function responseGate() {
@@ -1181,7 +1761,7 @@ test('verified Full Web frame edits real CPA config using only versioned, valida
           await frame.waitForFunction(()=>!state.busy && document.querySelector('#save-state').dataset.dirty==='false');
           await expand();
           const sent=host.records.slice(start);
-          assert.deepEqual(sent.map(r=>r.path).sort(),[configPath,discoveryPath,scopedPath('catalog')].sort());
+          assert.deepEqual(sent.map(r=>r.path).sort(),[configPath,discoveryPath,scopedPath('catalog'),scopedPath('route-order')].sort());
           assert.ok(sent.every(r=>r.method==='GET' && r.authorized && r.status===200),'confirmed reconnect reloads; it never resubmits the failed save');
           assert.equal(await field.inputValue(),'45');
         });
@@ -1249,7 +1829,7 @@ test('verified Full Web frame edits real CPA config using only versioned, valida
       assert.ok(events.some(e=>e.family==='config' && e.level==='error' && e.outcome==='missing_version'));
       assert.ok(events.some(e=>e.family==='config' && e.phase==='save' && e.status===412));
       const discovery=host.records.filter(r=>r.path===discoveryPath);
-      assert.ok(discovery.length>=2 && discovery.every(r=>r.pairs===16),'discovery must refresh after successful config writes');
+      assert.ok(discovery.length>=2 && discovery.every(r=>r.pairs===18),'discovery must refresh after successful config writes');
       assert.ok(host.records.every(r=>r.authorized && !r.cookie && (r.method==='GET'?r.noReferrer:r.originReferrer)));
       assert.ok(host.records.every(r=>r.path.startsWith(scopePath+'/')?r.generation:(!r.generation&&!r.digest)));
       delete host.options.stripVersion;
@@ -1540,7 +2120,7 @@ test('registered bridge queries, scoped identity conflicts, and bounded console 
             assert.ok(e.mode==='bridge' && e.method==='GET' && e.context_revision===3 && e.auth_source==='remembered');
             assert.ok(e.api==='v8' && typeof e.elapsed_ms==='number' && e.elapsed_ms>=0 && typeof e.digest_present==='boolean');
           }
-          assert.ok(view.events.some(e=>e.phase==='discovery'&&e.discovery_id===recovered.discovery_id&&e.outcome==='success'&&e.format==='management_routes'&&e.route_count===16));
+          assert.ok(view.events.some(e=>e.phase==='discovery'&&e.discovery_id===recovered.discovery_id&&e.outcome==='success'&&e.format==='management_routes'&&e.route_count===18));
           checkPrivateEvents(view.events,[env.managementKey]);
         }finally{await view.close();}
       });

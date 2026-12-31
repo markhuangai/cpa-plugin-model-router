@@ -214,6 +214,39 @@ sandbox.updateModelStatus();
 assert.equal(sandbox.modelStatusEl.textContent, '4 provider models available');
 assert.equal(sandbox.modelStatusEl.dataset.tone, 'ready');
 
+const guarded = { alias:'mixed', strategy:'priority', cooldown_seconds:30, check_context_window:true,
+  targets:[{model:'big',provider:'a',weight:1,max_context_tokens:9000,max_output_tokens:1000}] };
+sandbox.state.routes=sandbox.readConfiguration({enabled:true,routes:[guarded]});
+sandbox.state.priority='0';
+const baseline=sandbox.configurationSnapshot();
+const targets=sandbox.state.routes[0].targets;
+const select=provider=>{
+  targets[0]=sandbox.selectTarget(targets[0],JSON.stringify({model:'big',provider}));
+};
+select('b');
+assert.deepEqual(JSON.parse(JSON.stringify(sandbox.serializeRoutes()[0].targets[0])),{model:'big',provider:'b',weight:1});
+assert.match(sandbox.validateClient(sandbox.serializeRoutes())[0],/set limits/);
+select('a');
+assert.equal(sandbox.configurationSnapshot(),baseline);
+sandbox.state.routes[0].alias='edited';
+assert.equal(sandbox.validateClient(sandbox.serializeRoutes()).length,0);
+assert.deepEqual(JSON.parse(JSON.stringify(sandbox.serializeRoutes())),[{...guarded,alias:'edited'}]);
+sandbox.state.routes[0].alias='mixed';
+targets[0].max_output_tokens=800;
+assert.notEqual(sandbox.configurationSnapshot(),baseline);
+select('b');
+targets[0].weight='3';
+select('a');
+assert.equal(sandbox.serializeRoutes()[0].targets[0].weight,3);
+
+for(const limits of [{max_context_tokens:0},{max_output_tokens:0},{max_context_tokens:0,max_output_tokens:0}]){
+  const [route]=sandbox.readConfiguration({enabled:true,routes:[{alias:'plain',targets:[{model:'big',...limits}]}]});
+  assert.equal('max_context_tokens' in route.targets[0]||'max_output_tokens' in route.targets[0],false);
+}
+for(const limits of [{max_context_tokens:9000},{max_context_tokens:0,max_output_tokens:1000},{max_context_tokens:2**53,max_output_tokens:1000}]){
+  assert.throws(()=>sandbox.readConfiguration({enabled:true,routes:[{alias:'plain',targets:[{model:'big',...limits}]}]}),/safe integers/);
+}
+
 const pricingModels = new Set(sandbox.state.availableModels.flatMap(c => c.items.map(item => item.model)));
 assert.deepEqual([...pricingModels].sort(), ['deepseek-v4.1-flash', 'gpt-5.4', 'legacy-compat']);
 
@@ -336,7 +369,7 @@ const watchdog=setTimeout(()=>{console.error('transport checks stalled');process
     assert.equal(direct.mode(),'direct','the bridge origin rule must not block direct CPA');
   }
   const t=transport();
-  assert.equal(routes.length,16);
+  assert.equal(routes.length,18);
   for(const {method,path} of routes){
     const query='?item=a%2Fb&item=a+b';
     const options={method,cache:'no-cache',headers:{'X-Fixture-Sentinel':'retained'}};

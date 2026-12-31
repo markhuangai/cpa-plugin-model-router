@@ -422,6 +422,52 @@ func nativeStoragePrune(t *testing.T, f nativeStorageFixture, library string) {
 	}
 }
 
+func nativeStorageRetryRouteOrderSchema(t *testing.T, f nativeStorageFixture, library string) {
+	t.Helper()
+	db, err := createUsageDatabase(f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recoveryFixtureExec(t, db, `DROP TABLE route_display_order`)
+	recoveryFixtureClose(t, db)
+
+	writer, err := openExistingUsagePool(f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recoveryFixtureClose(t, writer)
+	tx, err := writer.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	recoveryFixtureExec(t, tx, `UPDATE store_state SET next_sequence=next_sequence WHERE id=1`)
+	discovery := f.discover(t, library)
+	// Keep the writer locked until CPA reports the actual schema retry.
+	retry := waitNativeStorageEvent(t, f, 12*time.Second, func(e nativeStorageDiagnostic) bool {
+		return e.is("prune", "retry", "warn", "cpa-file") && e.fields["phase"] == "route_order_schema"
+	})
+	if code := retry.number("sqlite_code"); retry.number("attempt") != 1 ||
+		(code != float64(sqlite3.ErrBusy) && code != float64(sqlite3.ErrLocked)) {
+		t.Fatal("first schema retry did not report typed SQLite contention")
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	complete := waitNativeStorageEvent(t, f, 8*time.Second, func(e nativeStorageDiagnostic) bool {
+		return e.is("prune", "complete", "info", "cpa-file") && e.op() == retry.op()
+	})
+	if complete.number("attempt") != 2 {
+		t.Fatalf("startup completed on attempt %v, want 2", complete.number("attempt"))
+	}
+	nativeStorageWaitDiscovery(t, discovery)
+	waitForStockRouterVersion(t, f.base, storageDiagVersion)
+	order := getSmokeManagementJSON[testRouteOrder](t, f.base, testRouteOrderPath)
+	if order.Revision != 0 || order.Aliases == nil || len(order.Aliases) != 0 {
+		t.Fatalf("unexpected fresh display order after retry: %#v", order)
+	}
+}
+
 func TestSQLiteNativeStorageDiagnosticsWithCLIProxyAPI(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("native CPA diagnostics fixture runs on Unix")
@@ -458,4 +504,7 @@ func TestSQLiteNativeStorageDiagnosticsWithCLIProxyAPI(t *testing.T) {
 			})
 		})
 	}
+	t.Run("route_order_schema_retry", func(t *testing.T) {
+		nativeStorageRetryRouteOrderSchema(t, startNativeStorageFixture(t, t.TempDir(), stock, false), library)
+	})
 }

@@ -8,6 +8,11 @@
 
 <template id="route-template">
   <article class="route-card">
+    <div class="route-order-actions">
+      <span data-route-drag class="route-drag-handle" aria-hidden="true" title="Drag to move route" hidden>⠿</span>
+      <button class="icon-button" type="button" data-action="up" aria-label="Move route up" disabled>↑</button>
+      <button class="icon-button" type="button" data-action="down" aria-label="Move route down" disabled>↓</button>
+    </div>
     <details class="route-disclosure">
       <summary class="route-summary">
         <span class="route-summary-chevron" aria-hidden="true"></span>
@@ -45,8 +50,6 @@
             </div>
           </div>
           <div class="route-actions">
-            <button class="icon-button" type="button" data-action="up" aria-label="Move route up">↑</button>
-            <button class="icon-button" type="button" data-action="down" aria-label="Move route down">↓</button>
             <button class="danger-button" type="button" data-action="remove">Remove</button>
           </div>
         </div>

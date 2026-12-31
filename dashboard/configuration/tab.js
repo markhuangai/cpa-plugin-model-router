@@ -7,18 +7,21 @@ function integerDraftValue(value){
   const draft=canonicalIntegerDraft(value);
   return Object.prototype.hasOwnProperty.call(draft,'value')?draft.value:Number.NaN;
 }
+function configurationAlias(route){return trimRouteAlias(String(route.alias??''))}
 function configurationSnapshot(){
   return JSON.stringify({
     enabled:Boolean(state.enabled),
     priority:canonicalIntegerDraft(state.priority),
     routes:state.routes.map(route=>({
-      alias:String(route.alias===undefined||route.alias===null?'':route.alias).trim(),
+      alias:configurationAlias(route),
       strategy:String(route.strategy===undefined||route.strategy===null?'':route.strategy),
       cooldown_seconds:canonicalIntegerDraft(route.cooldown_seconds),
       context_window:canonicalIntegerDraft(route.context_window),
       supported_reasoning_levels:route.supported_reasoning_levels??[],
+      check_context_window:Boolean(route.check_context_window),
       targets:(Array.isArray(route.targets)?route.targets:[]).map(target=>({
         ...targetSelector(target),
+        ...targetLimits(target),
         weight:canonicalIntegerDraft(target.weight)
       }))
     }))
@@ -103,8 +106,15 @@ function captureConfigurationBaseline(snapshot=configurationSnapshot()){
   state.baselineSnapshot=snapshot;
   refreshDirty();
 }
+// Go strings.TrimSpace uses Unicode White_Space, not JavaScript trim (which removes U+FEFF).
+function trimRouteAlias(alias){return alias.replace(/^\p{White_Space}+|\p{White_Space}+$/gu,'')}
+function routeAliasKey(alias){
+  // Go strings.ToLower maps one rune at a time, including U+0130 to i.
+  return Array.from(trimRouteAlias(alias),letter=>letter==='\u0130'?'i':letter.toLowerCase()).join('');
+}
 function targetSelector(target){
-  if(target.group?.trim())return{group:target.group.trim()};
+  // Compare group identity separately; keep the loaded selector text for Save.
+  if(target.group&&trimRouteAlias(target.group))return{group:target.group};
   const selector={model:String(target.model||'').trim()};
   if(target.provider?.trim())selector.provider=target.provider.trim();
   if(target.family?.trim())selector.family=target.family.trim();
@@ -150,8 +160,10 @@ function normalizeModelCatalog(payload){
 }
 function targetChoices(route){
   const groups=state.routes
-    .filter(item=>item!==route&&item.alias.trim())
-    .map(item=>({group:item.alias.trim()}));
+    .filter(item=>item!==route)
+    .map(item=>trimRouteAlias(configurationAlias(item)))
+    .filter(Boolean)
+    .map(group=>({group}));
   return [
     {label:'Router groups',items:groups},
     ...state.availableModels
@@ -181,6 +193,16 @@ function updateModelStatus(){
     modelStatusEl.removeAttribute('title');
   }
 }
+// Preserve API-configured limits when saving unrelated dashboard edits.
+function targetLimits(target){
+  // The API treats zero and an absent limit alike.
+  const max_context_tokens=target.max_context_tokens??0,max_output_tokens=target.max_output_tokens??0;
+  if(max_context_tokens===0&&max_output_tokens===0)return{};
+  if(![max_context_tokens,max_output_tokens].every(limit=>Number.isSafeInteger(limit)&&limit>0)){
+    throw new Error('Route token limits must be positive safe integers to edit this configuration.');
+  }
+  return{max_context_tokens,max_output_tokens};
+}
 function normalizeRoute(value,index){
   const route=value&&typeof value==='object'?value:{};
   const canonicalCooldown=Number.isInteger(route.cooldown_seconds)?route.cooldown_seconds:null;
@@ -188,7 +210,7 @@ function normalizeRoute(value,index){
   const cooldown=canonicalCooldown!==null?canonicalCooldown:(legacyCooldown!==null?legacyCooldown:60);
   const targets=Array.isArray(route.targets)?route.targets.map(target=>{
     const value=target&&typeof target==='object'?target:{};
-    return{...targetSelector(value),weight:String(Number.isInteger(value.weight)?value.weight:1)};
+    return{...targetSelector(value),...targetLimits(value),weight:String(Number.isInteger(value.weight)?value.weight:1)};
   }):(Array.isArray(route.models)?route.models.map(model=>({model:String(model||''),weight:'1'})):[]);
   return{
     alias:String(route.alias||('route-'+(index+1))),
@@ -196,6 +218,7 @@ function normalizeRoute(value,index){
     cooldown_seconds:String(cooldown),
     context_window:String(route.context_window??''),
     supported_reasoning_levels:[...(route.supported_reasoning_levels??[])],
+    check_context_window:route.check_context_window===true,
     targets
   };
 }
@@ -283,7 +306,6 @@ function confirmConfigurationReload(){
 async function loadConfiguration(){
   if(state.busy)return;
   const operation=++operationSequence;
-  configETag='';
   setBusy(true);
   setAuthNote('Loading configuration…');
   state.availableModels=[];
@@ -292,6 +314,9 @@ async function loadConfiguration(){
   state.catalogError='';
   updateModelStatus();
   try{
+    await routeOrderState.writing;
+    await routeOrderState.reopening;
+    configETag='';
     const [configResult,catalogResult]=await Promise.allSettled([
       configurationRequest(operation,'load',CONFIG_API),
       configurationRequest(operation,'catalog',CATALOG_API)
@@ -301,14 +326,20 @@ async function loadConfiguration(){
     if(gateError)throw gateError;
     if(configResult.status==='rejected')throw configResult.reason;
     if(catalogResult.status==='rejected'&&catalogResult.reason.bridgeCause==='session_changed')throw catalogResult.reason;
-    const context=currentManagementContext(operation);
-    if(context.mode==='bridge'&&activeBridgeAuth(context)?.epoch!==configEpoch){
-      throw bridgeError('session_changed','The CPAMP Manager session changed. Reconnect and reload the configuration.',null,true);
-    }
+    await loadRouteOrder();
+    const confirmSession=()=>{
+      const context=currentManagementContext(operation);
+      if(!configETag||(context.mode==='bridge'&&activeBridgeAuth(context)?.epoch!==configEpoch)){
+        throw new Error('The management session changed. Reconnect and reload the configuration.');
+      }
+      return context;
+    };
+    let context=confirmSession();
     const {config,routes}=configResult.value;
     legacyConfig=Object.hasOwn(config,'model-routes')?config:null;
     state.enabled=config.enabled;
     state.priority=String(config.priority??0);
+    noteSavedRoutes(routes);
     state.routes=routes;
     if(catalogResult.status==='fulfilled'){
       state.availableModels=catalogResult.value;
@@ -319,9 +350,11 @@ async function loadConfiguration(){
     updateModelStatus();
     renderRoutes();
     workspaceEl.hidden=false;
-    if(migrationAlert.textContent){
+    if(migrationAlert.textContent||routeOrderState.migrationBlocked){
       workspaceEl.inert=true;
       await checkMigration();
+      await routeOrderState.reopening;
+      context=confirmSession();
     }
     captureConfigurationBaseline();
     hideFallbackKeyInput();
@@ -331,7 +364,10 @@ async function loadConfiguration(){
     configETag='';configEpoch=null;
     refreshDirty();
     if(pinnedManagementContext?.mode!=='direct')showBridgeError(error);
-    else setAuthNote(error.message,'error');
+    else {
+      if(error.status===401)showFallbackKeyInput(error.message);
+      setAuthNote(error.message,'error');
+    }
     showToast(error.message,'error');
   }finally{setBusy(false)}
 }
@@ -354,7 +390,9 @@ function updateTargetOptions(row,target,choices){
   const select=row.querySelector('[data-target-field="model"]');
   const selection=targetSelector(target);
   const model=selection.model||selection.group;
-  const selectedValue=JSON.stringify(selection);
+  const groupAlias=selection.group&&trimRouteAlias(selection.group);
+  const groupChoice=groupAlias&&choices[0]?.items.find(item=>item.group&&trimRouteAlias(item.group)===groupAlias);
+  const selectedValue=JSON.stringify(groupChoice||selection);
   select.replaceChildren();
   select.removeAttribute('title');
   delete row.dataset.modelAvailability;
@@ -440,8 +478,8 @@ function updateRouteSummary(card,route){
   preview.hidden=false;
 }
 function refreshTargetOptions(){
-  routeCardsInOrder().forEach((card,index)=>{
-    const route=state.routes[index];
+  routeCardsInOrder().forEach(card=>{
+    const route=state.routes[routeIndexFrom(card)];
     const choices=targetChoices(route);
     targetRowsInOrder(card).forEach((row,targetIndex)=>updateTargetOptions(row,route.targets[targetIndex],choices));
   });
@@ -461,8 +499,6 @@ function createRouteCard(route,index){
   card.querySelectorAll('[data-catalog-effort]').forEach(box=>{
     box.checked=route.supported_reasoning_levels.includes(box.dataset.catalogEffort);
   });
-  card.querySelector('[data-action="up"]').disabled=index===0;
-  card.querySelector('[data-action="down"]').disabled=index===state.routes.length-1;
   const weighted=route.strategy==='round-robin';
   card.querySelector('[data-target-help]').hidden=!weighted;
   updateRouteSummary(card,route);
@@ -489,21 +525,15 @@ function swapNodes(nodes,index,next){
   if(next>index)reference.after(node);else reference.before(node);
   return true;
 }
-function renumberRouteCards(){
-  const cards=routeCardsInOrder();
-  cards.forEach((card,index)=>{
-    card.dataset.index=String(index);
-    card.querySelector('[data-action="up"]').disabled=index===0;
-    card.querySelector('[data-action="down"]').disabled=index===cards.length-1;
-    const rows=targetRowsInOrder(card);
-    rows.forEach((row,rowIndex)=>{
-      row.dataset.targetIndex=String(rowIndex);
-      row.querySelector('.target-number').textContent=String(rowIndex+1);
-      row.querySelector('[data-action="target-up"]').disabled=rowIndex===0;
-      row.querySelector('[data-action="target-down"]').disabled=rowIndex===rows.length-1;
-      const weight=row.querySelector('[data-target-field="weight"]');
-      if(weight)weight.setAttribute('aria-label','Round-robin weight for target '+(rowIndex+1));
-    });
+function renumberTargetRows(card){
+  const rows=targetRowsInOrder(card);
+  rows.forEach((row,rowIndex)=>{
+    row.dataset.targetIndex=String(rowIndex);
+    row.querySelector('.target-number').textContent=String(rowIndex+1);
+    row.querySelector('[data-action="target-up"]').disabled=rowIndex===0;
+    row.querySelector('[data-action="target-down"]').disabled=rowIndex===rows.length-1;
+    const weight=row.querySelector('[data-target-field="weight"]');
+    if(weight)weight.setAttribute('aria-label','Round-robin weight for target '+(rowIndex+1));
   });
 }
 function describeRouteControl(element){
@@ -552,7 +582,8 @@ function renderRoutes(){
   if(state.routes.length===0){
     routesEl.appendChild(document.getElementById('empty-template').content.cloneNode(true));
   }else{
-    state.routes.forEach((route,index)=>routesEl.appendChild(createRouteCard(route,index)));
+    displayRouteIndices().forEach(index=>routesEl.appendChild(createRouteCard(state.routes[index],index)));
+    updateRouteOrderControls();
   }
   if(preserve){
     restoreRouteFocus(focus);
@@ -570,18 +601,6 @@ function routeIndexFrom(target){
   const card=target.closest('.route-card');
   return card?Number.parseInt(card.dataset.index,10):-1;
 }
-function moveRoute(index,delta,action){
-  const next=index+delta;
-  if(next<0||next>=state.routes.length)return;
-  const scrollX=window.scrollX,scrollY=window.scrollY;
-  const moved=state.routes.splice(index,1)[0];
-  state.routes.splice(next,0,moved);
-  const cards=routeCardsInOrder(),card=cards[index];
-  if(swapNodes(cards,index,next)){renumberRouteCards();keepRouteControlFocus(card,action)}
-  else renderRoutes();
-  refreshDirty();
-  window.scrollTo(scrollX,scrollY);
-}
 function moveTarget(routeIndex,targetIndex,delta,action){
   const route=state.routes[routeIndex];
   if(!route)return;
@@ -592,9 +611,20 @@ function moveTarget(routeIndex,targetIndex,delta,action){
   targets.splice(next,0,moved);
   const card=routesEl.querySelector('.route-card[data-index="'+routeIndex+'"]');
   const rows=targetRowsInOrder(card),row=rows[targetIndex];
-  if(swapNodes(rows,targetIndex,next)){renumberRouteCards();updateRouteSummary(card,route);keepRouteControlFocus(row,action)}
+  if(swapNodes(rows,targetIndex,next)){renumberTargetRows(card);updateRouteSummary(card,route);keepRouteControlFocus(row,action)}
   else renderRoutes();
   refreshDirty();
+}
+function selectTarget(current,value){
+  const selector=targetSelector(JSON.parse(value));
+  const next={...selector,weight:current.weight};
+  // Keep the saved selector with its row, even across reordering and rerenders.
+  const saved=current.savedTarget??current;
+  if(saved.max_context_tokens==null)return next;
+  if(JSON.stringify(selector)===JSON.stringify(targetSelector(saved))){
+    return{...next,...targetLimits(saved)};
+  }
+  return{...next,savedTarget:saved};
 }
 function updateFromInput(target){
   const index=routeIndexFrom(target);
@@ -604,8 +634,7 @@ function updateFromInput(target){
   if(targetRow&&target.dataset.targetField){
     const targetIndex=Number.parseInt(targetRow.dataset.targetIndex,10);
     if(targetIndex>=0&&target.dataset.targetField==='model'&&target.value){
-      const weight=route.targets[targetIndex].weight;
-      route.targets[targetIndex]={...JSON.parse(target.value),weight};
+      route.targets[targetIndex]=selectTarget(route.targets[targetIndex],target.value);
       delete targetRow.dataset.modelAvailability;
       target.removeAttribute('title');
     }else if(targetIndex>=0&&target.dataset.targetField==='weight'){
@@ -636,8 +665,8 @@ routesEl.addEventListener('click',event=>{
   if(action==='add-route'){addRoute();return}
   const index=routeIndexFrom(button);
   if(index<0)return;
-  if(action==='up')moveRoute(index,-1,action);
-  if(action==='down')moveRoute(index,1,action);
+  if(action==='up')moveRouteByKey(index,-1);
+  if(action==='down')moveRouteByKey(index,1);
   if(action==='remove'){state.routes.splice(index,1);renderRoutes();refreshDirty()}
   if(action==='add-target'){state.routes[index].targets.push({model:'',weight:'1'});renderRoutes();refreshDirty()}
   const row=button.closest('.target-row');
@@ -648,12 +677,13 @@ routesEl.addEventListener('click',event=>{
 });
 function serializeRoutes(){
   return state.routes.map(route=>({
-    alias:route.alias.trim(),
+    alias:configurationAlias(route),
     strategy:route.strategy,
     cooldown_seconds:integerDraftValue(route.cooldown_seconds),
     ...(route.context_window?.trim()?{context_window:integerDraftValue(route.context_window)}:{}),
     ...(route.supported_reasoning_levels?.length?{supported_reasoning_levels:route.supported_reasoning_levels}:{}),
-    targets:route.targets.map(target=>({...targetSelector(target),weight:integerDraftValue(target.weight)}))
+    ...(route.check_context_window?{check_context_window:true}:{}),
+    targets:route.targets.map(target=>({...targetSelector(target),...targetLimits(target),weight:integerDraftValue(target.weight)}))
   }));
 }
 function baseModel(value){
@@ -662,7 +692,7 @@ function baseModel(value){
 }
 function validateClient(routes){
   const errors=[];
-  const aliases=new Map();
+  const aliases=new Map(), groupAliases=new Set(routes.map(route=>routeAliasKey(route.alias)));
   routes.forEach((route,index)=>{
     const label='Route '+(index+1);
     const aliasKey=route.alias.toLowerCase();
@@ -681,9 +711,10 @@ function validateClient(routes){
     if(route.targets.length===0)errors.push(label+': add at least one target.');
     const members=new Set();
     route.targets.forEach((target,targetIndex)=>{
+      if(route.check_context_window&&!target.max_context_tokens)errors.push(label+': set limits for new models through the configuration API before saving.');
       const member=targetSelector(target);
       const name=member.group||member.model;
-      if(member.group)member.group=member.group.toLowerCase();
+      if(member.group)member.group=routeAliasKey(member.group);
       else if(!member.family&&!member.provider)member.model=member.model.toLowerCase();
       const key=JSON.stringify(member);
       const targetLabel=label+', target '+(targetIndex+1);
@@ -696,9 +727,9 @@ function validateClient(routes){
   routes.forEach((route,index)=>route.targets.forEach((target,targetIndex)=>{
     const label='Route '+(index+1)+', target '+(targetIndex+1);
     if(target.group){
-      const group=target.group.toLowerCase();
-      if(!aliases.has(group))errors.push(label+': referenced group '+target.group+' is unavailable.');
-      else if(group===route.alias.toLowerCase())errors.push(label+': a group cannot reference itself.');
+      const group=routeAliasKey(target.group);
+      if(!groupAliases.has(group))errors.push(label+': referenced group '+target.group+' is unavailable.');
+      else if(group===routeAliasKey(route.alias))errors.push(label+': a group cannot reference itself.');
     }else if(!target.provider&&!target.family&&aliases.has(baseModel(target.model))){
       errors.push(label+': use the group selector to reference '+target.model+'.');
     }
@@ -712,6 +743,11 @@ async function saveConfiguration(){
   const routes=serializeRoutes();
   const errors=validateClient(routes);
   if(errors.length){showToast(errors[0]+(errors.length>1?' '+(errors.length-1)+' more issue(s).':''),'error');return}
+  const submittedRoutes=state.routes.slice();
+  const submittedAliases=routes.map(route=>route.alias);
+  const retainedAliases=new Set([...submittedRoutes.flatMap(route=>route.savedAlias?[routeOrderKey(route.savedAlias)]:[]),
+    ...submittedAliases.map(routeOrderKey)]);
+  const removedAliases=new Set(routeOrderState.savedAliases.map(routeOrderKey).filter(key=>!retainedAliases.has(key)));
   const submittedSnapshot=configurationSnapshot();
   const operation=++operationSequence;
   const enabled=state.enabled;
@@ -719,6 +755,7 @@ async function saveConfiguration(){
   setBusy(true);
   saveStateEl.textContent='Validating…';
   try{
+    await routeOrderState.writing;
     const guard=await configurationRequest(operation,'validate',VALIDATE_API,'POST',{enabled,routes},
       configEpoch===null?undefined:{epoch:configEpoch});
     saveStateEl.textContent='Saving…';
@@ -727,8 +764,20 @@ async function saveConfiguration(){
     delete body['model-routes'];
     await configurationRequest(operation,'save',CONFIG_API,legacyConfig?'PUT':'PATCH',body,guard);
     legacyConfig=null;
+    noteSavedRoutes(submittedRoutes,submittedAliases);
+    let message='Model routes saved and CPA reload requested.',tone='success';
+    if(removedAliases.size){
+      try{await clearDeletedRoutePositions(removedAliases)}
+      catch{
+        routeOrderState.available=false;
+        message='Configuration saved, but clearing deleted routes from display order could not be confirmed.';
+        tone='error';
+        setRouteOrderStatus(message);
+      }
+    }
+    syncRouteOrder();
     captureConfigurationBaseline(submittedSnapshot);
-    showToast('Model routes saved and CPA reload requested.','success');
+    showToast(message,tone);
   }catch(error){
     refreshDirty();
     if(state.dirty)saveStateEl.textContent='Save failed';
@@ -742,6 +791,7 @@ function initializeConfigurationEvents() {
   enabledEl.addEventListener('change',()=>{state.enabled=enabledEl.checked;refreshDirty()});
   priorityEl.addEventListener('input',()=>{state.priority=priorityEl.value;refreshDirty()});
   addRouteEl.addEventListener('click',addRoute);
+  initializeRouteOrderEvents();
   reloadEl.addEventListener('click',()=>{if(confirmConfigurationReload())loadConfiguration()});
   saveEl.addEventListener('click',saveConfiguration);
 }

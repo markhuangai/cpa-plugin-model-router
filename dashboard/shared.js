@@ -2,6 +2,7 @@
 const CONFIG_API='/v8/management/config/plugins/configs/model-router';
 const VALIDATE_API='/v0/management/plugins/model-router/validate';
 const CATALOG_API='/v0/management/plugins/model-router/catalog';
+const ROUTE_ORDER_API='/v0/management/plugins/model-router/route-order';
 const ACTIVITY_API='/v0/management/plugins/model-router/activity';
 const USAGE_API='/v0/management/plugins/model-router/usage';
 const ROUTER_FILTER_MODEL_PREFIX='model:';
@@ -78,6 +79,7 @@ async function checkMigration(){
     if(check!==migrationCheck)return;
     if(typeof status.locked!=='boolean'||typeof status.pending!=='boolean')throw new Error('Invalid storage status');
     showStorageStatus(status);
+    if(!status.locked)resumeRouteOrderAfterMigration();
   }catch{
     if(check!==migrationCheck)return;
     showStorageStatus({message:'Unable to confirm storage status. Reconnecting…',locked:workspaceEl.inert,pending:true});
@@ -273,9 +275,9 @@ const PLUGIN_ROOT='/v0/management/plugins/model-router';
 const PLUGIN_LIST='/v8/management/plugins';
 const SCOPED_ROOT='/v8/management/plugin-routes/model-router';
 const pluginMethods=new Map([
-  ['GET',new Set(['catalog','activity','activity/detail','usage/status','usage/dashboard','usage/overview','usage/groups','usage/requests','usage/prices','usage/preferences'])],
+  ['GET',new Set(['catalog','route-order','activity','activity/detail','usage/status','usage/dashboard','usage/overview','usage/groups','usage/requests','usage/prices','usage/preferences'])],
   ['POST',new Set(['validate','usage/prices/sync','usage/reset','usage/recover'])],
-  ['PUT',new Set(['usage/prices','usage/preferences'])]
+  ['PUT',new Set(['route-order','usage/prices','usage/preferences'])]
 ]);
 // CPAMP reserves both ancestors and descendants of each namespace. Descendants of listed roots are implicit.
 const reservedPrefixes=['/.well-known','/favicon.ico','/apple-touch-icon.png','/assets','/health','/healthz','/keepalive','/management.html','/models','/setup','/status','/v0','/v1','/v1beta','/v8','/openai/v1','/backend-api/codex','/api/provider','/api/v2','/api/gateway','/callback','/anthropic/callback','/codex/callback','/antigravity/callback','/devin/callback','/usage-service','/internal'];
@@ -477,15 +479,27 @@ async function readManagementResponse(response){
   }
   return payload;
 }
+function noteRouteOrderRejection(metadata,status,payload){
+  if(!metadata.routeOrderDispatched)return;
+  // A complete rejection is different from an interrupted or unusable reply.
+  metadata.routeOrderRejected=(status>=400&&status<500&&status!==408)||
+    (status===500&&payload?.error==='storage_error')||
+    (status===503&&payload?.error==='storage_unavailable');
+}
 async function directRequest(url,key,options,metadata){
   const headers=Object.assign({Accept:'application/json'},options.headers||{});
   headers.Authorization='Bearer '+key;
+  if(url===ROUTE_ORDER_API&&options.method==='PUT'){
+    requireActiveSignal(options.signal);
+    metadata.routeOrderDispatched=true;
+  }
   const response=await fetch(url,{...options,headers});
   copyResponseMetadata(response,metadata);
   const payload=await readManagementResponse(response);
+  noteRouteOrderRejection(metadata,response.status,payload);
   if(!response.ok){
     if(response.status===401)rejectManagementKey(key);
-    throw Object.assign(new Error(payload?.message||payload?.error||('CPA returned HTTP '+response.status)),{status:response.status});
+    throw Object.assign(new Error(payload?.message||payload?.error||('CPA returned HTTP '+response.status)),{status:response.status,code:payload?.error});
   }
   return payload;
 }
@@ -570,6 +584,7 @@ async function bridgeFetch(wire,auth,options,metadata,fields,entry){
   const headers=new Headers(options.headers);
   if(!headers.has('Accept'))headers.set('Accept','application/json');
   let response;
+  if(fields.path===ROUTE_ORDER_API&&fields.method==='PUT')metadata.routeOrderDispatched=true;
   try{
     if(context.host){
       response=await requestFromHost(context.host,wire,options,fields,headers);
@@ -614,6 +629,7 @@ async function bridgeFetch(wire,auth,options,metadata,fields,entry){
   // Refreshing discovery cannot undo an acknowledged mutation; an obsolete read may only recover from its exact identity mismatch.
   checkSnapshot(completedWrite||(possibleRetry&&mismatch)?null:entry);
   copyResponseMetadata(response,metadata,fields);
+  noteRouteOrderRejection(metadata,status,payload);
   if(status===401){
     rejectedBridgeSession=true;assignBridgeAuth('','none');keyEl.value='';
     if(context.host)throw bridgeError('unauthorized',hostSessionMessage,401,true);
@@ -650,6 +666,9 @@ async function bridgeFetch(wire,auth,options,metadata,fields,entry){
       throw bridgeError('host_error','CPA provider models are unavailable.',status);
     }
     throw bridgeError('catalog_bridge_unavailable','Check the CPAMP bridge’s access to the Model Router catalog route, then reload.',status,true);
+  }
+  if(status===409&&payload?.error==='revision_conflict'&&fields.method==='PUT'&&fields.path===ROUTE_ORDER_API){
+    throw bridgeError('route_order_conflict','Another session changed the route display order.',status);
   }
   if(status===409&&payload?.error==='revision_conflict'&&
       (fields.method==='PUT'&&fields.path===USAGE_API+'/prices'||
@@ -765,6 +784,10 @@ async function requestBridge(route,auth,options,metadata,fields){
       record('info','success');
       return payload;
     }catch(error){
+      // Only cleanup reads retry their own timeout, not ordinary cancellation.
+      if(metadata.routeOrderCleanupRead&&error.name==='AbortError'&&options.signal?.reason?.name==='TimeoutError'){
+        error=options.signal.reason;
+      }
       if(error.status!=null&&error.status===responseMetadata.status)Object.assign(metadata,responseMetadata);
       else if(responseMetadata.status!=null)Object.assign(fields,{status:null,host_version:null,version_available:false});
       const mismatch=entry&&isRegistrationMismatch(error.bridgeCause);
@@ -778,9 +801,16 @@ async function requestBridge(route,auth,options,metadata,fields){
         error.message=registrationMessage;
       }
       if(metadata.phase==='save'&&error.bridgeCause==='conflict')record('info','not_completed','conflict');
-      else bridgeFailure(error,fields,record);
+      else {
+        if(metadata.routeOrderCleanupRead&&retryableCleanupRead(error))error.persistent=false;
+        bridgeFailure(error,fields,record);
+      }
       if(!retry)throw error;
     }finally{
+      if(responseMetadata.routeOrderDispatched){
+        metadata.routeOrderDispatched=true;
+        metadata.routeOrderRejected=responseMetadata.routeOrderRejected;
+      }
       metadata.transport={discovery_id:fields.discovery_id,cache:fields.cache,generation:fields.generation,
         digest_present:fields.digest_present,attempt:fields.attempt};
     }
@@ -795,7 +825,7 @@ async function requestManagementJSON(url,options={},metadata={}){
   if(context.mode==='direct'){
     if(!route)throw new Error('Unknown Model Router management route.');
     const key=directManagementKey();
-    if(!key)throw new Error('Enter the CPA management key.');
+    if(!key)throw Object.assign(new Error('Enter the CPA management key.'),{status:401});
     return directRequest(url,key,options,metadata);
   }
   const auth=activeBridgeAuth(context);

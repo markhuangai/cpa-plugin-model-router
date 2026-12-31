@@ -15,26 +15,28 @@ import (
 )
 
 type routeExecution struct {
-	plugin         *modelRouterPlugin
-	attribution    *attributionTracker
-	request        pluginapi.ExecutorRequest
-	requestedModel string
-	body           executionBody
-	root           modelRoute
-	policy         fallbackPolicy
-	ctx            context.Context
-	operation      string
-	callbackID     string
-	traceID        string
-	activity       *routeActivity
-	started        time.Time
-	attempt        int
-	groups         map[string]bool
-	dispatched     map[dispatchKey]bool
-	inventory      func() ([]catalogModel, error)
-	lastErr        error
-	retryAfter     time.Duration
-	dispatch       func(pluginapi.HostModelExecutionRequest, func()) (bool, error)
+	plugin          *modelRouterPlugin
+	attribution     *attributionTracker
+	request         pluginapi.ExecutorRequest
+	requestedModel  string
+	body            executionBody
+	root            modelRoute
+	policy          fallbackPolicy
+	ctx             context.Context
+	operation       string
+	callbackID      string
+	traceID         string
+	activity        *routeActivity
+	started         time.Time
+	attempt         int
+	groups          map[string]bool
+	dispatched      map[dispatchKey]bool
+	inventory       func() ([]catalogModel, error)
+	budget          *requestBudget
+	contextExcluded bool
+	lastErr         error
+	retryAfter      time.Duration
+	dispatch        func(pluginapi.HostModelExecutionRequest, func()) (bool, error)
 }
 
 type dispatchKey struct {
@@ -100,6 +102,11 @@ func (p *modelRouterPlugin) runRoute(ctx context.Context, request pluginapi.Exec
 	succeeded, err := run.visit(route, nil, stream)
 	if succeeded || err != nil {
 		return err
+	}
+	if run.contextExcluded {
+		return newRouteError(http.StatusRequestEntityTooLarge, "model_route_context_exceeded", route.Alias,
+			fmt.Sprintf("no available candidate for model route %q fits the estimated token budget", route.Alias),
+			run.budget.detail())
 	}
 	if run.lastErr == nil && run.retryAfter > 0 {
 		return cooldownRouteError(route, run.retryAfter)
@@ -220,6 +227,17 @@ func (run *routeExecution) tryLeaf(route modelRoute, path []string, member, leaf
 	if run.attempt > 0 {
 		if err := checkHostRequest(run.callbackID); err != nil {
 			return false, err
+		}
+	}
+	if route.CheckContext {
+		if run.budget == nil {
+			run.budget = estimateBudget(run.body.body)
+		}
+		if !run.budget.fits(member) {
+			run.contextExcluded = true
+			run.event("warn", activityEvent{Event: "skip", Path: path, Target: member.label(), Model: leaf.Model, Provider: leaf.Provider,
+				Reason: "context_window_exceeded"})
+			return false, nil
 		}
 	}
 	model := targetModel(run.requestedModel, leaf.Model)
