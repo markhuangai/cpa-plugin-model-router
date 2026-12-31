@@ -56,6 +56,8 @@ func modelRouterManagementRegistration() managementRegistrationResponse {
 		Routes: []managementRoute{
 			{Method: http.MethodPost, Path: "/plugins/" + pluginID + "/validate", Description: "Validate Model Router configuration before saving it."},
 			{Method: http.MethodGet, Path: "/plugins/" + pluginID + "/catalog", Description: "Read registered CPA provider and model pairs."},
+			{Method: http.MethodGet, Path: "/plugins/" + pluginID + "/route-order", Description: "Read Configuration display order."},
+			{Method: http.MethodPut, Path: "/plugins/" + pluginID + "/route-order", Description: "Persist revision-protected Configuration display order."},
 			{Method: http.MethodGet, Path: "/plugins/" + pluginID + "/activity", Description: "List live or historical routing activity."},
 			{Method: http.MethodGet, Path: "/plugins/" + pluginID + "/activity/detail", Description: "Read a routing timeline with linked usage."},
 			{Method: http.MethodGet, Path: "/plugins/" + pluginID + "/usage/status", Description: "Read tracking, migration and editing status."},
@@ -159,6 +161,8 @@ func handleModelRouterManagement(plugin *modelRouterPlugin, request pluginapi.Ma
 			return catalogUnavailable()
 		}
 		return modelRouterJSONResponse(http.StatusOK, map[string]any{"models": models})
+	case modelRouterManagementPath + "/route-order":
+		return handleRouteOrder(plugin, request)
 	case modelRouterManagementPath + "/activity", modelRouterManagementPath + "/activity/detail":
 		return handleActivityManagement(plugin, request, path)
 	case modelRouterDashboardPath:

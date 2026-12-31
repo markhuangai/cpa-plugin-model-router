@@ -197,6 +197,22 @@ func pruneUsageRetention(ctx context.Context, db *sql.DB, now time.Time, generat
 	return newRetentionPass(db, now, generation).execute(ctx)
 }
 
+// Existing current-schema databases may predate display-order storage. Share
+// the startup retention retry budget instead of waiting on a second budget.
+func (p *retentionPass) executeStartup(ctx context.Context) error {
+	ready := false
+	return p.retry(ctx, func(ctx context.Context) error {
+		if !ready {
+			p.phase = "route_order_schema"
+			if _, err := p.db.ExecContext(ctx, routeDisplayOrderSchema); err != nil {
+				return err
+			}
+			ready = true
+		}
+		return p.run(ctx)
+	}, waitRetention)
+}
+
 func (p *retentionPass) execute(ctx context.Context) error {
 	return p.retry(ctx, p.run, waitRetention)
 }

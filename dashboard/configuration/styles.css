@@ -151,7 +151,10 @@
 }
 .empty h3 { margin: 0 0 6px; font-size: 16px; font-weight: 700; color: var(--text-primary); }
 .empty p { margin: 0 0 18px; color: var(--text-secondary); font-size: 13px; }
+.route-order-status { margin: 0 0 12px; color: var(--text-secondary); font-size: 13px; }
+.route-order-status:empty { display: none; }
 .route-card {
+  position: relative;
   overflow: hidden;
   background: var(--bg-primary);
   border: 1px solid var(--border-color);
@@ -159,6 +162,23 @@
   transition: border-color 150ms ease;
 }
 .route-card:hover { border-color: var(--border-hover); }
+.route-card[data-route-drop="before"] { box-shadow: inset 0 3px var(--primary-color); }
+.route-card[data-route-drop="after"] { box-shadow: inset 0 -3px var(--primary-color); }
+.route-order-actions {
+  position: absolute;
+  inset: 8px 10px auto auto;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.route-drag-handle {
+  padding: 5px 8px;
+  color: var(--text-secondary);
+  cursor: grab;
+  user-select: none;
+}
+.route-drag-handle:active { cursor: grabbing; }
 .route-disclosure {
   border-left: 3px solid transparent;
   transition: border-color 150ms ease;
@@ -171,7 +191,7 @@
   grid-template-columns: 16px minmax(0, 1fr);
   gap: 10px;
   align-items: start;
-  padding: 14px 18px;
+  padding: 14px 118px 14px 18px;
   cursor: pointer;
   list-style: none;
   transition: background-color 150ms ease;
