@@ -15,8 +15,10 @@ function configurationSnapshot(){
       alias:String(route.alias===undefined||route.alias===null?'':route.alias).trim(),
       strategy:String(route.strategy===undefined||route.strategy===null?'':route.strategy),
       cooldown_seconds:canonicalIntegerDraft(route.cooldown_seconds),
+      check_context_window:Boolean(route.check_context_window),
       targets:(Array.isArray(route.targets)?route.targets:[]).map(target=>({
         ...targetSelector(target),
+        ...targetLimits(target),
         weight:canonicalIntegerDraft(target.weight)
       }))
     }))
@@ -594,6 +596,17 @@ function moveTarget(routeIndex,targetIndex,delta,action){
   else renderRoutes();
   refreshDirty();
 }
+function selectTarget(current,value){
+  const selector=targetSelector(JSON.parse(value));
+  const next={...selector,weight:current.weight};
+  // Keep the saved selector with its row, even across reordering and rerenders.
+  const saved=current.savedTarget??current;
+  if(saved.max_context_tokens==null)return next;
+  if(JSON.stringify(selector)===JSON.stringify(targetSelector(saved))){
+    return{...next,...targetLimits(saved)};
+  }
+  return{...next,savedTarget:saved};
+}
 function updateFromInput(target){
   const index=routeIndexFrom(target);
   if(index<0||!state.routes[index])return;
@@ -602,9 +615,7 @@ function updateFromInput(target){
   if(targetRow&&target.dataset.targetField){
     const targetIndex=Number.parseInt(targetRow.dataset.targetIndex,10);
     if(targetIndex>=0&&target.dataset.targetField==='model'&&target.value){
-      if(route.check_context_window&&target.value===JSON.stringify(targetSelector(route.targets[targetIndex])))return;
-      const weight=route.targets[targetIndex].weight;
-      route.targets[targetIndex]={...JSON.parse(target.value),weight};
+      route.targets[targetIndex]=selectTarget(route.targets[targetIndex],target.value);
       delete targetRow.dataset.modelAvailability;
       target.removeAttribute('title');
     }else if(targetIndex>=0&&target.dataset.targetField==='weight'){

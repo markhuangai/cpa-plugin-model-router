@@ -206,7 +206,7 @@ func TestAdvertisedFloorIsAcceptedByEveryLeaf(t *testing.T) {
 		t.Fatalf("floors = %d/%d, want 50000/5000", inputFloor, outputFloor)
 	}
 	for _, leaf := range route.Targets {
-		if !(&requestBudget{input: inputFloor, output: outputFloor}).fits(leaf) {
+		if !(&requestBudget{input: inputFloor, output: outputFloor, hasOutput: true}).fits(leaf) {
 			t.Fatalf("leaf %s rejects the advertised floor", leaf.Model)
 		}
 	}
@@ -237,6 +237,26 @@ func TestContextBudgetAfterPrimaryFailure(t *testing.T) {
 		{"explicit cap", `{"max_tokens":501}`, 1},
 		{"responses", `{"max_output_tokens":501}`, 1},
 		{"gemini", `{"generationConfig":{"maxOutputTokens":501}}`, 1},
+		{"snake parent", `{"generation_config":{"maxOutputTokens":501}}`, 1},
+		{"snake child", `{"generationConfig":{"max_output_tokens":501}}`, 1},
+		{"root camel cap", `{"maxOutputTokens":501}`, 1},
+		{"nested completion", `{"generation_config":{"maxCompletionTokens":501}}`, 1},
+		{"agent cap", `{"agentConfig":{"maxTotalTokens":501}}`, 1},
+		{"tool metadata is not a cap", `{"tools":[{"max_tokens":501}]}`, 2},
+		{"exponent", `{"max_tokens":5e2}`, 2},
+		{"decimal", `{"max_tokens":500.0}`, 2},
+		{"exponent above limit", `{"max_tokens":5.01e2}`, 1},
+		{"decimal above limit", `{"max_tokens":501.0}`, 1},
+		{"gemini exponent", `{"generationConfig":{"maxOutputTokens":0.5E+3}}`, 2},
+		{"negative exponent", `{"max_tokens":50000e-2}`, 2},
+		{"fraction", `{"max_tokens":500.00000000000000001}`, 0},
+		{"overflow", `{"max_tokens":9223372036854775808}`, 0},
+		{"huge exponent", `{"max_tokens":1e999999999}`, 0},
+		{"explicit zero", `{"max_tokens":0,"prompt":"` + strings.Repeat("x", 5400) + `"}`, 2},
+		{"absent reserve", `{"prompt":"` + strings.Repeat("x", 5400) + `"}`, 1},
+		{"negative cap", `{"max_tokens":-5}`, 2},
+		{"negative cap keeps reserve", `{"max_tokens":-5,"prompt":"` + strings.Repeat("x", 5400) + `"}`, 1},
+		{"zero and larger cap", `{"max_tokens":0,"max_output_tokens":501}`, 1},
 		{"largest cap", `{"max_tokens":1,"max_completion_tokens":501}`, 1},
 		{"exact output limit", `{"max_tokens":500}`, 2},
 		{"over both limits", `{"max_tokens":10001}`, 0},
