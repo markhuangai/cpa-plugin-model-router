@@ -175,6 +175,23 @@ A member can name a group with `group: <alias>` or a model with `model: <registe
 
 Aliases within legacy model lists still require conversion to an explicit `group` reference. Slashes are part of a registered model ID. When multiple credentials publish the same provider/model pair, CPA can pick any eligible credential in that pair.
 
+### Optional context budget check
+
+Set `check_context_window: true` through the configuration API to skip a model before dispatch when the request appears too large. Supply limits that apply to **every** credential eligible for each target. A group cannot be a target of a checked route. An unchecked parent can still use a checked child. Existing routes without limits are unchanged.
+
+```yaml
+routes:
+  - alias: mixed
+    check_context_window: true
+    targets:
+      - {model: large, max_context_tokens: 128000, max_output_tokens: 16000}
+      - {model: small, max_context_tokens: 32000, max_output_tokens: 4000}
+```
+
+The check estimates input from JSON body bytes (3.5 bytes per token plus 10%). This is **not** a tokenizer or a guarantee of provider acceptance. Dense text, media, cached history and provider transformations can change the actual usage. The largest output cap in the request must fit the target. The check always reserves the target's full output limit, even for a smaller cap, because CPA can drop or replace caps for some providers. A skipped target does not enter cooldown. If no available candidate succeeds and a budget check excluded a target, the router returns HTTP 413 (unless a terminal error stopped routing). It does not rewrite the requested cap.
+
+The alias advertises the smallest per-target input allowance (total minus maximum output) and the smallest output limit. In this example those are 28,000 and 4,000 tokens. The dashboard preserves these fields on save. Set or change model limits through the API, including when replacing a model.
+
 ### Routing activity
 
 Open **Routing activity** to see requests that are in progress or browse saved history. Selecting a request shows its group path, provider constraints, fallback reasons, timing, and outcome. Linked CPA usage reports the observed provider, physical model, and tokens. Estimated cost uses the current price book. Completion unknown means the writer went away before it recorded an outcome.

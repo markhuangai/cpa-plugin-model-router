@@ -37,6 +37,9 @@ type modelTarget struct {
 	Provider string
 	Family   string
 	Weight   int
+
+	ContextTokens int64
+	OutputTokens  int64
 }
 
 type modelRoute struct {
@@ -44,6 +47,8 @@ type modelRoute struct {
 	Strategy        string
 	CooldownSeconds int
 	Targets         []modelTarget
+
+	CheckContext bool
 }
 
 type modelTargetYAML struct {
@@ -52,10 +57,14 @@ type modelTargetYAML struct {
 	Provider string `yaml:"provider,omitempty" json:"provider,omitempty"`
 	Family   string `yaml:"family,omitempty" json:"family,omitempty"`
 	Weight   *int   `yaml:"weight,omitempty" json:"weight,omitempty"`
+
+	MaxContextTokens int64 `yaml:"max_context_tokens,omitempty" json:"max_context_tokens,omitempty"`
+	MaxOutputTokens  int64 `yaml:"max_output_tokens,omitempty" json:"max_output_tokens,omitempty"`
 }
 
 type modelRouteYAML struct {
 	Alias                 string             `yaml:"alias" json:"alias"`
+	CheckContext          bool               `yaml:"check_context_window,omitempty" json:"check_context_window,omitempty"`
 	Strategy              string             `yaml:"strategy,omitempty" json:"strategy,omitempty"`
 	CooldownSeconds       *int               `yaml:"cooldown_seconds,omitempty" json:"cooldown_seconds,omitempty"`
 	LegacyCooldownSeconds *int               `yaml:"cooldown-seconds,omitempty" json:"cooldown-seconds,omitempty"`
@@ -164,6 +173,7 @@ func decodeRouterConfig(raw []byte) (routerConfig, error) {
 			Strategy:        strings.ToLower(strings.TrimSpace(item.Strategy)),
 			CooldownSeconds: cooldown,
 			Targets:         targets,
+			CheckContext:    item.CheckContext,
 		}
 		if route.Strategy == "" {
 			route.Strategy = routeStrategyPriority
@@ -260,6 +270,16 @@ func validateRoute(route modelRoute, index int, aliases map[string]int) error {
 		if target.Provider != "" && target.Family != "" {
 			return fmt.Errorf("routes[%d] %q targets[%d]: provider and family are mutually exclusive", index, route.Alias, targetIndex)
 		}
+		if route.CheckContext {
+			if target.Group != "" {
+				return fmt.Errorf("routes[%d] %q targets[%d]: check_context_window requires direct model targets", index, route.Alias, targetIndex)
+			}
+			if target.OutputTokens <= 0 || target.ContextTokens <= target.OutputTokens {
+				return fmt.Errorf("routes[%d] %q targets[%d]: require 0 < max_output_tokens < max_context_tokens", index, route.Alias, targetIndex)
+			}
+		} else if target.ContextTokens != 0 || target.OutputTokens != 0 {
+			return fmt.Errorf("routes[%d] %q targets[%d]: token limits require check_context_window", index, route.Alias, targetIndex)
+		}
 		if target.Provider == pluginID || (target.Family != "" && target.Family != compatibleFamily) {
 			return fmt.Errorf("routes[%d] %q targets[%d]: unsupported provider selector", index, route.Alias, targetIndex)
 		}
@@ -350,7 +370,8 @@ func normalizeTargetList(targets []modelTargetYAML) []modelTarget {
 			weight = *target.Weight
 		}
 		out = append(out, modelTarget{Model: strings.TrimSpace(target.Model), Group: strings.TrimSpace(target.Group),
-			Provider: routeKey(target.Provider), Family: routeKey(target.Family), Weight: weight})
+			Provider: routeKey(target.Provider), Family: routeKey(target.Family), Weight: weight,
+			ContextTokens: target.MaxContextTokens, OutputTokens: target.MaxOutputTokens})
 	}
 	return out
 }

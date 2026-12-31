@@ -35,7 +35,7 @@ func (p *modelRouterPlugin) RegisterModels(_ context.Context, _ pluginapi.ModelR
 	response.Models = make([]pluginapi.ModelInfo, 0, len(p.config.Routes))
 	for _, route := range p.config.Routes {
 		alias := strings.TrimSpace(route.Alias)
-		response.Models = append(response.Models, pluginapi.ModelInfo{
+		info := pluginapi.ModelInfo{
 			ID:          alias,
 			Object:      "model",
 			OwnedBy:     pluginID,
@@ -43,7 +43,19 @@ func (p *modelRouterPlugin) RegisterModels(_ context.Context, _ pluginapi.ModelR
 			Name:        alias,
 			Description: "CLIProxyAPI logical model route (" + route.Strategy + ")",
 			UserDefined: true,
-		})
+		}
+		if route.CheckContext {
+			inputFloor, outputFloor := windowLimits(route)
+			// Advertise only the floor every leaf can serve. Clients may cache
+			// these budgets keyed by Version: any window-relevant change in the
+			// route table rotates the signature, invalidating stale numbers.
+			info.ContextLength = inputFloor + outputFloor
+			info.OutputTokenLimit = outputFloor
+			info.MaxCompletionTokens = outputFloor
+			info.InputTokenLimit = inputFloor
+			info.Version = windowVersion(route)
+		}
+		response.Models = append(response.Models, info)
 	}
 	return response, nil
 }

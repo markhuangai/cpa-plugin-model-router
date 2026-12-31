@@ -15,8 +15,10 @@ function configurationSnapshot(){
       alias:String(route.alias===undefined||route.alias===null?'':route.alias).trim(),
       strategy:String(route.strategy===undefined||route.strategy===null?'':route.strategy),
       cooldown_seconds:canonicalIntegerDraft(route.cooldown_seconds),
+      check_context_window:Boolean(route.check_context_window),
       targets:(Array.isArray(route.targets)?route.targets:[]).map(target=>({
         ...targetSelector(target),
+        ...targetLimits(target),
         weight:canonicalIntegerDraft(target.weight)
       }))
     }))
@@ -179,6 +181,16 @@ function updateModelStatus(){
     modelStatusEl.removeAttribute('title');
   }
 }
+// Preserve API-configured limits when saving unrelated dashboard edits.
+function targetLimits(target){
+  // The API treats zero and an absent limit alike.
+  const max_context_tokens=target.max_context_tokens??0,max_output_tokens=target.max_output_tokens??0;
+  if(max_context_tokens===0&&max_output_tokens===0)return{};
+  if(![max_context_tokens,max_output_tokens].every(limit=>Number.isSafeInteger(limit)&&limit>0)){
+    throw new Error('Route token limits must be positive safe integers to edit this configuration.');
+  }
+  return{max_context_tokens,max_output_tokens};
+}
 function normalizeRoute(value,index){
   const route=value&&typeof value==='object'?value:{};
   const canonicalCooldown=Number.isInteger(route.cooldown_seconds)?route.cooldown_seconds:null;
@@ -186,12 +198,13 @@ function normalizeRoute(value,index){
   const cooldown=canonicalCooldown!==null?canonicalCooldown:(legacyCooldown!==null?legacyCooldown:60);
   const targets=Array.isArray(route.targets)?route.targets.map(target=>{
     const value=target&&typeof target==='object'?target:{};
-    return{...targetSelector(value),weight:String(Number.isInteger(value.weight)?value.weight:1)};
+    return{...targetSelector(value),...targetLimits(value),weight:String(Number.isInteger(value.weight)?value.weight:1)};
   }):(Array.isArray(route.models)?route.models.map(model=>({model:String(model||''),weight:'1'})):[]);
   return{
     alias:String(route.alias||('route-'+(index+1))),
     strategy:route.strategy==='round-robin'?'round-robin':'priority',
     cooldown_seconds:String(cooldown),
+    check_context_window:route.check_context_window===true,
     targets
   };
 }
@@ -584,6 +597,17 @@ function moveTarget(routeIndex,targetIndex,delta,action){
   else renderRoutes();
   refreshDirty();
 }
+function selectTarget(current,value){
+  const selector=targetSelector(JSON.parse(value));
+  const next={...selector,weight:current.weight};
+  // Keep the saved selector with its row, even across reordering and rerenders.
+  const saved=current.savedTarget??current;
+  if(saved.max_context_tokens==null)return next;
+  if(JSON.stringify(selector)===JSON.stringify(targetSelector(saved))){
+    return{...next,...targetLimits(saved)};
+  }
+  return{...next,savedTarget:saved};
+}
 function updateFromInput(target){
   const index=routeIndexFrom(target);
   if(index<0||!state.routes[index])return;
@@ -592,8 +616,7 @@ function updateFromInput(target){
   if(targetRow&&target.dataset.targetField){
     const targetIndex=Number.parseInt(targetRow.dataset.targetIndex,10);
     if(targetIndex>=0&&target.dataset.targetField==='model'&&target.value){
-      const weight=route.targets[targetIndex].weight;
-      route.targets[targetIndex]={...JSON.parse(target.value),weight};
+      route.targets[targetIndex]=selectTarget(route.targets[targetIndex],target.value);
       delete targetRow.dataset.modelAvailability;
       target.removeAttribute('title');
     }else if(targetIndex>=0&&target.dataset.targetField==='weight'){
@@ -632,7 +655,8 @@ function serializeRoutes(){
     alias:route.alias.trim(),
     strategy:route.strategy,
     cooldown_seconds:integerDraftValue(route.cooldown_seconds),
-    targets:route.targets.map(target=>({...targetSelector(target),weight:integerDraftValue(target.weight)}))
+    ...(route.check_context_window?{check_context_window:true}:{}),
+    targets:route.targets.map(target=>({...targetSelector(target),...targetLimits(target),weight:integerDraftValue(target.weight)}))
   }));
 }
 function baseModel(value){
@@ -654,6 +678,7 @@ function validateClient(routes){
     if(route.targets.length===0)errors.push(label+': add at least one target.');
     const members=new Set();
     route.targets.forEach((target,targetIndex)=>{
+      if(route.check_context_window&&!target.max_context_tokens)errors.push(label+': set limits for new models through the configuration API before saving.');
       const member=targetSelector(target);
       const name=member.group||member.model;
       if(member.group)member.group=member.group.toLowerCase();
