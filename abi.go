@@ -59,6 +59,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -361,6 +362,12 @@ func handleModelRouterABIMethod(ctx context.Context, method string, request []by
 			response, err = plugin.InterceptRequestAfterAuth(ctx, rpcRequest)
 		}
 		return okEnvelopeWithError(response, err)
+	case pluginabi.MethodResponseInterceptAfter:
+		var rpcRequest pluginapi.ResponseInterceptRequest
+		if err := json.Unmarshal(request, &rpcRequest); err != nil {
+			return nil, fmt.Errorf("decode response.intercept_after request: %w", err)
+		}
+		return okEnvelope(plugin.interceptCodexCatalog(rpcRequest))
 	case pluginabi.MethodUsageHandle:
 		var record pluginapi.UsageRecord
 		if err := json.Unmarshal(request, &record); err != nil {
@@ -439,7 +446,7 @@ func registerModelRouter(raw []byte) ([]byte, error) {
 			Executor:              true,
 			RequestInterceptor:    true,
 			RequestLifecycle:      false,
-			ResponseInterceptor:   false,
+			ResponseInterceptor:   slices.ContainsFunc(plugin.config.Routes, modelRoute.hasCatalogOverrides),
 			StreamInterceptor:     false,
 			UsagePlugin:           true,
 			ManagementAPI:         true,

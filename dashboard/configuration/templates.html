@@ -54,6 +54,27 @@
           </div>
         </div>
 
+        <div class="catalog-overrides">
+          <div class="field">
+            <label>Context window (tokens)
+              <input type="text" inputmode="numeric" autocomplete="off" data-field="context_window" placeholder="Use catalog default">
+            </label>
+          </div>
+          <fieldset class="catalog-efforts">
+            <legend>Supported reasoning levels</legend>
+            <div class="catalog-effort-options">
+              <label><input type="checkbox" data-catalog-effort="none"> None</label>
+              <label><input type="checkbox" data-catalog-effort="minimal"> Minimal</label>
+              <label><input type="checkbox" data-catalog-effort="low"> Low</label>
+              <label><input type="checkbox" data-catalog-effort="medium"> Medium</label>
+              <label><input type="checkbox" data-catalog-effort="high"> High</label>
+              <label><input type="checkbox" data-catalog-effort="xhigh"> Extra high</label>
+              <label><input type="checkbox" data-catalog-effort="persistent"> Persistent</label>
+            </div>
+          </fieldset>
+          <small>Optional Codex catalog overrides. Leave either field empty to use CPA’s normal catalog values. These settings don’t change routing or upstream limits. Custom Max and Ultra overrides are not available; stock CPA catalog entries are unchanged.</small>
+        </div>
+
         <div class="targets">
           <div class="targets-head">
             <strong>Ordered targets <button class="target-help" type="button" data-target-help aria-label="Target weight help: in round-robin mode, weight repeats this target in the outer schedule. CPA selects credentials within the chosen provider." title="Round-robin weight repeats this target in the outer schedule. CPA selects credentials within the chosen provider.">?</button></strong>

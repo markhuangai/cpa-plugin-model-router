@@ -135,7 +135,7 @@ func TestModelRouterManagementDashboardReusesCPAMCSessionAndTheme(t *testing.T) 
 		"return /^-?\\d+$/.test(trimmed)?{value:Number.parseInt(trimmed,10)}:{draft:raw}",
 		"function refreshDirty()",
 		"captureConfigurationBaseline();",
-		"captureConfigurationBaseline(submittedSnapshot);",
+		"captureConfigurationBaseline(submittedSnapshot,submittedEfforts);",
 		"if(workspaceEl.inert||state.busy||!state.dirty)return",
 		"if(state.dirty)saveConfiguration()",
 		"configurationActionsEl.inert=!value",

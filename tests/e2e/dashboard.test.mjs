@@ -485,6 +485,309 @@ test('dashboard tabs retain their browser interactions after source assembly', {
   }
 });
 
+test('route catalog overrides round-trip independently through CPA', { timeout: 90_000 }, async () => {
+  const { dashboardUrl, managementKey, executablePath } = dashboardEnvironment();
+  const base = new URL(dashboardUrl).origin;
+  const configUrl = base + configPath;
+  const management = { Authorization: 'Bearer ' + managementKey };
+  const auth = { Authorization: 'Bearer local-test-key' };
+  const alias = 'browser-claude-catalog-route';
+  const browser = await chromium.launch({ executablePath, headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox'] });
+  try {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(8_000);
+    const original = await page.request.get(configUrl, { headers: management });
+    assert.ok(original.ok());
+    const other = await original.json();
+    const route = { alias, targets: [
+      { provider: 'openai-compatible-east', model: 'broken' },
+      { provider: 'openai-compatible-west', model: 'dashboard-e2e-model-b' },
+    ] };
+    const seeded = await page.request.patch(configUrl, {
+      headers: { ...management, 'If-Match': original.headers().etag },
+      data: { enabled: true, routes: [...(other.routes || []), route] },
+    });
+    assert.ok(seeded.ok());
+    await page.goto(dashboardUrl);
+    await page.locator('#management-key').fill(managementKey);
+    await page.locator('#connect').click();
+    const card = page.locator('.route-card').filter({ has: page.locator('.route-summary-alias', { hasText: alias }) });
+    const window = card.getByRole('textbox', { name: 'Context window (tokens)' });
+    const efforts = ['low', 'medium', 'high'];
+    const boxes = efforts.map(effort => card.getByRole('checkbox', { name: new RegExp(`^${effort}$`, 'i') }));
+    const readCatalog = async () => {
+      const response = await page.request.get(base + '/v1/models?client_version=0.156.0', { headers: auth });
+      assert.ok(response.ok());
+      return (await response.json()).models;
+    };
+    const waitEntry = async (matches) => {
+      for (let attempt = 0; attempt < 80; attempt++) {
+        const entry = (await readCatalog()).find(model => model.slug === alias);
+        if (entry && matches(entry)) return entry;
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      assert.fail('Codex catalog did not reflect the saved route');
+    };
+    const openEditor = async () => {
+      await page.locator('#model-status[data-tone="ready"]').waitFor();
+      await card.locator('summary').click();
+    };
+    await openEditor();
+    assert.equal(await window.inputValue(), '');
+    assert.equal(await card.locator('[data-catalog-effort="max"], [data-catalog-effort="ultra"]').count(), 0);
+    for (const box of boxes) assert.equal(await box.isChecked(), false);
+    const baseline = await waitEntry(() => true);
+    const unrelated = (await readCatalog()).find(model => model.slug === 'west/dashboard-e2e-model-b');
+    assert.equal(unrelated.context_window, 128000);
+    const saveAndReload = async (context, levels) => {
+      assert.equal(await page.locator('#save-state').getAttribute('data-dirty'), 'true');
+      const saved = page.waitForResponse(response => response.url() === configUrl && response.request().method() === 'PATCH');
+      await page.locator('#save').click();
+      assert.equal((await saved).status(), 200);
+      await page.waitForFunction(() => document.querySelector('#save-state').textContent === 'Saved in CPA');
+      const config = await page.request.get(configUrl, { headers: management });
+      assert.ok(config.ok());
+      const stored = (await config.json()).routes.find(row => row.alias === alias);
+      assert.equal(stored.context_window, context);
+      assert.deepEqual(stored.supported_reasoning_levels, levels);
+      assert.deepEqual(stored.targets.map(({ model, provider }) => ({ model, provider })), route.targets);
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await openEditor();
+      assert.equal(await window.inputValue(), context === undefined ? '' : String(context));
+      for (const [index, box] of boxes.entries()) assert.equal(await box.isChecked(), levels?.includes(efforts[index]) ?? false);
+      const entry = await waitEntry(model => model.context_window === (context ?? baseline.context_window) &&
+        isDeepStrictEqual(model.supported_reasoning_levels.map(level => level.effort), levels ?? baseline.supported_reasoning_levels.map(level => level.effort)));
+      if (levels) assert.ok(levels.includes(entry.default_reasoning_level));
+      assert.deepEqual((await readCatalog()).find(model => model.slug === unrelated.slug), unrelated);
+      return entry;
+    };
+    const [low, medium, high] = boxes;
+    await window.fill('1000000');
+    await medium.check();
+    await high.check();
+    await saveAndReload(1000000, ['medium', 'high']);
+    await window.fill('321000');
+    await saveAndReload(321000, ['medium', 'high']);
+    await high.uncheck();
+    await low.check();
+    await saveAndReload(321000, ['low', 'medium']);
+    await window.fill('');
+    await saveAndReload(undefined, ['low', 'medium']);
+    await window.fill('321000');
+    await saveAndReload(321000, ['low', 'medium']);
+    await low.uncheck();
+    await medium.uncheck();
+    await saveAndReload(321000, undefined);
+    await window.fill('');
+    assert.deepEqual(await saveAndReload(undefined, undefined), baseline);
+  } finally {
+    await browser.close();
+  }
+});
+
+test('reasoning checkbox roundtrips preserve configured order and catalog defaults', { timeout: 90_000 }, async () => {
+  const { dashboardUrl, managementKey, executablePath } = dashboardEnvironment();
+  const base = new URL(dashboardUrl).origin;
+  const configUrl = base + configPath;
+  const management = { Authorization: 'Bearer ' + managementKey };
+  const browser = await chromium.launch({ executablePath, headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox'] });
+  try {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(8_000);
+    const original = await page.request.get(configUrl, { headers: management });
+    assert.equal(original.status(), 200);
+    const existing = await original.json();
+    const cases = [['high', 'low'], ['high', 'minimal'], ['low', 'high']].map((levels, index) => ({
+      alias: 'claude-checkbox-order-' + index,
+      context_window: 321000,
+      supported_reasoning_levels: levels,
+      targets: [{ provider: 'openai-compatible-west', model: 'dashboard-e2e-model-b' }],
+    }));
+    const seeded = await page.request.patch(configUrl, {
+      headers: { ...management, 'If-Match': original.headers().etag },
+      data: { enabled: true, routes: [...existing.routes, ...cases] },
+    });
+    assert.equal(seeded.status(), 200);
+    const readEntry = async (route, window) => {
+      for (let attempt = 0; attempt < 80; attempt++) {
+        const response = await page.request.get(base + '/v1/models?client_version=0.156.0', { headers: { Authorization: 'Bearer local-test-key' } });
+        assert.equal(response.status(), 200);
+        const entry = (await response.json()).models.find(model => model.slug === route.alias);
+        if (entry?.context_window === window && isDeepStrictEqual(entry.supported_reasoning_levels.map(level => level.effort), route.supported_reasoning_levels)) return entry;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      assert.fail('catalog must retain the configured order');
+    };
+    await page.goto(dashboardUrl);
+    await page.locator('#management-key').fill(managementKey);
+    await page.locator('#connect').click();
+    for (const route of cases) {
+      await page.locator('#model-status[data-tone="ready"]').waitFor();
+      const card = page.locator('.route-card').filter({ has: page.locator('.route-summary-alias', { hasText: route.alias }) });
+      await card.locator('summary').click();
+      const baseline = await readEntry(route, 321000);
+      const medium = card.locator('[data-catalog-effort="medium"]');
+      const high = card.locator('[data-catalog-effort="high"]');
+      await medium.check();
+      await medium.uncheck();
+      assert.equal(await page.locator('#save-state').getAttribute('data-dirty'), 'false');
+      await high.uncheck();
+      await high.check();
+      assert.equal(await page.locator('#save-state').getAttribute('data-dirty'), 'false');
+      const beforeSave = await page.request.get(configUrl, { headers: management });
+      assert.deepEqual((await beforeSave.json()).routes.find(row => row.alias === route.alias).supported_reasoning_levels, route.supported_reasoning_levels);
+      // Save a separate catalog edit to exercise serialization, not just dirty detection.
+      await card.locator('[data-field="context_window"]').fill('322000');
+      const saved = page.waitForResponse(response => response.url() === configUrl && response.request().method() === 'PATCH');
+      await page.locator('#save').click();
+      assert.equal((await saved).status(), 200);
+      await page.waitForFunction(() => document.querySelector('#save-state').textContent === 'Saved in CPA');
+      const config = await page.request.get(configUrl, { headers: management });
+      const stored = (await config.json()).routes.find(row => row.alias === route.alias);
+      assert.deepEqual(stored.supported_reasoning_levels, route.supported_reasoning_levels);
+      assert.equal(stored.catalogEffortOrder, undefined, 'draft ordering metadata must never be persisted');
+      assert.equal((await readEntry(route, 322000)).default_reasoning_level, baseline.default_reasoning_level);
+      await page.reload({ waitUntil: 'domcontentloaded' });
+    }
+  } finally {
+    await browser.close();
+  }
+});
+
+test('Save completion preserves newer reasoning edits independently per route', { timeout: 90_000 }, async () => {
+  const { dashboardUrl, managementKey, executablePath } = dashboardEnvironment();
+  const base = new URL(dashboardUrl).origin;
+  const configUrl = base + configPath;
+  const management = { Authorization: 'Bearer ' + managementKey };
+  const browser = await chromium.launch({ executablePath, headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox'] });
+  try {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(8_000);
+    const aliases = ['claude-save-order-edited', 'claude-save-order-untouched'];
+    const getConfig = async () => {
+      const response = await page.request.get(configUrl, { headers: management });
+      assert.equal(response.status(), 200);
+      return response;
+    };
+    const initial = await getConfig();
+    const original = await initial.json();
+    const seeded = await page.request.patch(configUrl, {
+      headers: { ...management, 'If-Match': initial.headers().etag },
+      data: { enabled: true, routes: [...original.routes, ...aliases.map(alias => ({
+        alias, context_window: 321000, supported_reasoning_levels: ['high', 'minimal'],
+        targets: [{ provider: 'openai-compatible-west', model: 'dashboard-e2e-model-b' }],
+      }))] },
+    });
+    assert.equal(seeded.status(), 200);
+    const stored = async alias => (await (await getConfig()).json()).routes.find(route => route.alias === alias);
+    const draft = alias => page.evaluate(alias => {
+      const route = state.routes.find(route => route.alias === alias);
+      return { levels: route.supported_reasoning_levels, history: route.catalogEffortOrder ?? null, dirty: state.dirty };
+    }, alias);
+    const catalog = async (alias, window, levels) => {
+      for (let attempt = 0; attempt < 80; attempt++) {
+        const response = await page.request.get(base + '/v1/models?client_version=0.156.0', { headers: { Authorization: 'Bearer local-test-key' } });
+        assert.equal(response.status(), 200);
+        const entry = (await response.json()).models.find(model => model.slug === alias);
+        if (entry?.context_window === window && isDeepStrictEqual(entry.supported_reasoning_levels.map(level => level.effort), levels)) return entry;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      assert.fail('saved catalog did not converge');
+    };
+    const holdSave = async fail => {
+      let release;
+      const gate = new Promise(resolve => { release = resolve; });
+      const request = page.waitForRequest(request => request.url() === configUrl && request.method() === 'PATCH');
+      const handler = async route => {
+        if (route.request().method() !== 'PATCH') return route.continue();
+        await gate;
+        if (fail) return route.fulfill({ status: 503, contentType: 'application/json', body: '{"error":"fixture_save_failure"}' });
+        return route.continue();
+      };
+      await page.route(configUrl, handler);
+      return { release, request, cleanup: () => page.unroute(configUrl, handler) };
+    };
+    const finishSave = async held => {
+      const response = page.waitForResponse(response => response.url() === configUrl && response.request().method() === 'PATCH');
+      held.release();
+      const status = (await response).status();
+      await page.waitForFunction(() => !state.busy);
+      await held.cleanup();
+      return status;
+    };
+    await page.goto(dashboardUrl);
+    await page.locator('#management-key').fill(managementKey);
+    await page.locator('#connect').click();
+    await page.locator('#model-status[data-tone="ready"]').waitFor();
+    const cards = aliases.map(alias => page.locator('.route-card').filter({ has: page.locator('.route-summary-alias', { hasText: alias }) }));
+    for (const card of cards) {
+      await card.locator('summary').click();
+      await card.locator('[data-catalog-effort="medium"]').check();
+      await card.locator('[data-catalog-effort="medium"]').uncheck();
+    }
+    const [edited, untouched] = aliases;
+    const high = cards[0].locator('[data-catalog-effort="high"]');
+    const window = cards[0].locator('[data-field="context_window"]');
+    const patches = [];
+    page.on('request', request => { if (request.url() === configUrl && request.method() === 'PATCH') patches.push(request.postDataJSON()); });
+    await window.fill('322000');
+    let held = await holdSave(false);
+    await page.locator('#save').click();
+    assert.deepEqual((await held.request).postDataJSON().routes.find(route => route.alias === edited).supported_reasoning_levels, ['high', 'minimal']);
+    assert.equal(await high.isEnabled(), true);
+    await high.uncheck();
+    assert.deepEqual((await stored(edited)).supported_reasoning_levels, ['high', 'minimal']);
+    assert.equal(await finishSave(held), 200);
+    assert.deepEqual((await draft(edited)).levels, ['minimal']);
+    assert.notEqual((await draft(edited)).history, null, 'newer edits retain their history');
+    assert.equal((await draft(untouched)).history, null, 'untouched route completes cleanup independently');
+    await high.check();
+    assert.deepEqual((await draft(edited)).levels, ['high', 'minimal']);
+    assert.equal((await draft(edited)).dirty, false);
+    assert.equal(patches.length, 1, 'restoring the checkbox does not write again');
+    assert.equal((await catalog(edited, 322000, ['high', 'minimal'])).default_reasoning_level, 'high');
+
+    // A genuine later edit remains dirty and is persisted only by a second explicit Save.
+    await window.fill('323000');
+    held = await holdSave(false);
+    await page.locator('#save').click();
+    await held.request;
+    await high.uncheck();
+    assert.equal(await finishSave(held), 200);
+    assert.deepEqual((await stored(edited)).supported_reasoning_levels, ['high', 'minimal']);
+    assert.equal((await draft(edited)).dirty, true);
+    const saved = page.waitForResponse(response => response.url() === configUrl && response.request().method() === 'PATCH');
+    await page.locator('#save').click();
+    assert.equal((await saved).status(), 200);
+    await page.waitForFunction(() => !state.busy);
+    assert.deepEqual((await stored(edited)).supported_reasoning_levels, ['minimal']);
+    assert.equal((await catalog(edited, 323000, ['minimal'])).default_reasoning_level, 'minimal');
+    assert.equal((await draft(edited)).history, null);
+
+    // A failed write must retain the post-submit draft and its ordering history.
+    const otherHigh = cards[1].locator('[data-catalog-effort="high"]');
+    const otherWindow = cards[1].locator('[data-field="context_window"]');
+    await otherWindow.fill('322000');
+    held = await holdSave(true);
+    await page.locator('#save').click();
+    await held.request;
+    await otherHigh.uncheck();
+    assert.equal(await finishSave(held), 503);
+    assert.deepEqual((await draft(untouched)).levels, ['minimal']);
+    assert.notEqual((await draft(untouched)).history, null);
+    assert.equal((await draft(untouched)).dirty, true);
+    assert.deepEqual((await stored(untouched)).supported_reasoning_levels, ['high', 'minimal']);
+    assert.equal((await stored(untouched)).context_window, 321000);
+    await otherHigh.check();
+    await otherWindow.fill('321000');
+    assert.deepEqual((await draft(untouched)).levels, ['high', 'minimal']);
+    assert.equal((await draft(untouched)).dirty, false);
+    assert.equal((await catalog(untouched, 321000, ['high', 'minimal'])).default_reasoning_level, 'high');
+  } finally {
+    await browser.close();
+  }
+});
+
 test('legacy config converts once and a stale dashboard cannot overwrite a concurrent edit', async () => {
   const { dashboardUrl, managementKey, executablePath } = dashboardEnvironment();
   const url = new URL(dashboardUrl);

@@ -249,6 +249,91 @@ for(const limits of [{max_context_tokens:9000},{max_context_tokens:0,max_output_
 
 const pricingModels = new Set(sandbox.state.availableModels.flatMap(c => c.items.map(item => item.model)));
 assert.deepEqual([...pricingModels].sort(), ['deepseek-v4.1-flash', 'gpt-5.4', 'legacy-compat']);
+
+const alias = { alias: 'catalog-alias', strategy: 'priority', cooldown_seconds: 60,
+  context_window: 1000000, supported_reasoning_levels: ['medium', 'high'], targets: [{ model: 'gpt-5.4', weight: 1 }] };
+sandbox.state.routes = sandbox.readConfiguration({ enabled: true, routes: [alias] });
+sandbox.state.priority = '0';
+const readWire = () => JSON.parse(JSON.stringify(sandbox.serializeRoutes()[0]));
+assert.deepEqual(readWire(), alias, 'the route editor must round-trip both optional fields');
+const before = sandbox.configurationSnapshot();
+const draft = sandbox.state.routes[0];
+draft.context_window = '321000';
+assert.notEqual(sandbox.configurationSnapshot(), before);
+assert.deepEqual(readWire(), { ...alias, context_window: 321000 });
+draft.context_window = '';
+const { context_window, ...onlyEffort } = alias;
+assert.deepEqual(readWire(), onlyEffort);
+draft.context_window = '321000';
+draft.supported_reasoning_levels = [];
+const { supported_reasoning_levels, ...onlyWindow } = readWire();
+assert.equal(supported_reasoning_levels, undefined);
+assert.deepEqual(onlyWindow, { alias: alias.alias, strategy: alias.strategy, cooldown_seconds: 60, context_window: 321000, targets: alias.targets });
+for (const invalid of ['-1', '1.5', '1e6', '9007199254740992']) {
+  draft.context_window = invalid;
+  assert.match(sandbox.validateClient(sandbox.serializeRoutes()).join(' '), /context window/i);
+}
+for (const effort of ['max', 'ultra']) {
+  draft.supported_reasoning_levels = [effort];
+  assert.match(sandbox.validateClient(sandbox.serializeRoutes()).join(' '), /custom max and ultra/);
+  assert.deepEqual(readWire().supported_reasoning_levels, [effort], 'never silently remove a rejected selection');
+}
+
+sandbox.routeIndexFrom = () => 0;
+sandbox.refreshDirty = () => {};
+for (const initial of [['high','low'], ['high','minimal'], ['low','high'], ['max','high','low']]) {
+  sandbox.state.routes = sandbox.readConfiguration({enabled:true,routes:[{...alias,supported_reasoning_levels:initial}]});
+  const baseline = sandbox.configurationSnapshot();
+  const choices = ['none','minimal','low','medium','high','xhigh','persistent'].map(effort => ({dataset:{catalogEffort:effort},checked:initial.includes(effort)}));
+  const fieldset = {querySelectorAll:()=>choices};
+  for (const box of choices) box.closest = selector => selector==='fieldset' ? fieldset : null;
+  const toggle = (effort,checked) => {
+    const box=choices.find(box=>box.dataset.catalogEffort===effort);
+    box.checked=checked;
+    sandbox.updateFromInput(box); // browsers emit both input and change
+    sandbox.updateFromInput(box);
+  };
+  toggle('medium',true);
+  toggle('medium',false);
+  assert.deepEqual(readWire().supported_reasoning_levels,initial,'adding/removing Medium must preserve configured order');
+  assert.equal(sandbox.configurationSnapshot(),baseline);
+  toggle('high',false);
+  toggle('high',true);
+  assert.deepEqual(readWire().supported_reasoning_levels,initial,'deselecting/reselecting a configured level must restore its position');
+  assert.equal(sandbox.configurationSnapshot(),baseline);
+  assert.equal(readWire().catalogEffortOrder,undefined,'draft-only ordering must not be serialized');
+  if (!initial.includes('max')) {
+    toggle('high',false);
+    sandbox.captureConfigurationBaseline();
+    assert.equal(sandbox.state.routes[0].catalogEffortOrder,undefined,'a saved baseline ends the previous edit history');
+    toggle('high',true);
+    assert.deepEqual(readWire().supported_reasoning_levels,[...initial.filter(effort=>effort!=='high'),'high']);
+  }
+}
+
+sandbox.state.routes = sandbox.readConfiguration({enabled:true,routes:[
+  {...alias,alias:'edited',supported_reasoning_levels:['high','minimal']},
+  {...alias,alias:'untouched',supported_reasoning_levels:['high','minimal']},
+]});
+sandbox.routeIndexFrom = target => target.routeIndex;
+const toggles = sandbox.state.routes.map((route,routeIndex) => {
+  const boxes = ['none','minimal','low','medium','high','xhigh','persistent'].map(effort => ({routeIndex,dataset:{catalogEffort:effort},checked:route.supported_reasoning_levels.includes(effort)}));
+  const fieldset = {querySelectorAll:()=>boxes};
+  boxes.forEach(box=>{box.closest=selector=>selector==='fieldset'?fieldset:null});
+  return (effort,checked) => {const box=boxes.find(box=>box.dataset.catalogEffort===effort);box.checked=checked;sandbox.updateFromInput(box);};
+});
+// Both routes have history at submission; only one changes during the Save.
+for (const toggle of toggles) {toggle('medium',true);toggle('medium',false);}
+const submittedSnapshot = sandbox.configurationSnapshot();
+const submittedEfforts = new Map(sandbox.state.routes.map(route=>[route,route.supported_reasoning_levels]));
+toggles[0]('high',false);
+sandbox.captureConfigurationBaseline(submittedSnapshot,submittedEfforts);
+assert.deepEqual(JSON.parse(JSON.stringify(sandbox.state.routes[0].catalogEffortOrder??null)),['medium','high','minimal'],'a completed Save must retain the newer draft history');
+assert.equal(sandbox.state.routes[1].catalogEffortOrder,undefined,'untouched routes must complete normal cleanup');
+assert.notEqual(sandbox.configurationSnapshot(),sandbox.state.baselineSnapshot);
+toggles[0]('high',true);
+assert.deepEqual(JSON.parse(JSON.stringify(sandbox.serializeRoutes()[0].supported_reasoning_levels)),['high','minimal']);
+assert.equal(sandbox.configurationSnapshot(),sandbox.state.baselineSnapshot,'dirty comparison must remain value-based after restoring selections');
 `
 	cmd := exec.Command(node, "-e", script)
 	if output, err := cmd.CombinedOutput(); err != nil {

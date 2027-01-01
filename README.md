@@ -175,6 +175,20 @@ A member can name a group with `group: <alias>` or a model with `model: <registe
 
 Aliases within legacy model lists still require conversion to an explicit `group` reference. Slashes are part of a registered model ID. When multiple credentials publish the same provider/model pair, CPA can pick any eligible credential in that pair.
 
+### Advertised catalog settings
+
+In the route editor, optionally set **Context window (tokens)** or select **Supported reasoning levels**. Leave the window blank or deselect every level to restore that field’s normal catalog value. These settings describe the **alias**, not its targets. A 1,000,000-token window stays 1,000,000 with a 128,000-token fallback. CPA does not enforce the advertised window or effort levels when routing; an upstream may still reject a request.
+
+The equivalent route keys are `context_window` (a positive, JSON-safe integer) and `supported_reasoning_levels` (an ordered list of distinct values: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `persistent`). Custom `max` and `ultra` overrides are explicitly rejected to protect older clients sharing the catalog; stock CPA entries may still advertise those levels for compatible clients. Leave either key out for the existing behavior. No additional default-effort setting is needed: the Codex response keeps the original default if selected, otherwise uses Medium if selected, or the first selected value.
+
+**Client discovery setup** (separate from route edits):
+
+- **Codex 0.156.0:** Point an authenticated provider at CPA and set the provider’s `model_catalog_url` to the absolute CPA URL ending in `/v1/models`. The [Codex client](https://github.com/openai/codex/blob/rust-v0.156.0/codex-rs/codex-api/src/endpoint/models.rs) adds `client_version=0.156.0`. That response advertises the alias in `models[].slug` with `context_window` and `supported_reasoning_levels` when configured.
+- **Claude Code 2.1.269:** Set `ANTHROPIC_BASE_URL` to CPA, set a gateway credential (such as `ANTHROPIC_AUTH_TOKEN`), and opt in with `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`. The [discovery request](https://code.claude.com/docs/en/llm-gateway-protocol#model-discovery) is `GET /v1/models?limit=1000` in the Anthropic Messages format. Claude Code accepts IDs containing `claude` or `anthropic`; the managed allowlist and model-picker settings still apply. For the exact configured alias in the response, use a lowercase `claude-` prefix (for example, `claude-my-route`): [stock CPA v8.1.12](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.12/internal/client/claude/models/models.go#L45-L56) rewrites other IDs by default in the Anthropic model list. Discovery reads `data[].id` and optional display text, not either override.
+- **`agy` 1.2.15:** In the [Antigravity Enterprise Gateway](https://docs.cloud.google.com/gemini/enterprise/docs/ai-developer-tools/deploy-enterprise-gateway), configure an authenticated CPA URL with `wireProtocol: openai` and no explicit `models.list` or `models.listSource`. `GET /v1/models` lists the alias by `data[].id`. Neither override is verified in `agy`; the default GenAI discovery format is not covered here. Named efforts are not converted to thinking budgets.
+
+The compatibility checks replay these HTTP requests against stock CPA v8.1.12 with the native plugin. They do not establish that a running client refreshes, displays, or applies these values. No CPA host or SDK patch is required.
+
 ### Optional context budget check
 
 Set `check_context_window: true` through the configuration API to skip a model before dispatch when the request appears too large. Supply limits that apply to **every** credential eligible for each target. A group cannot be a target of a checked route. An unchecked parent can still use a checked child. Existing routes without limits are unchanged.
@@ -375,6 +389,16 @@ CPA_SOURCE=../CLIProxyAPI MODEL_ROUTER_BROWSER_TEST=1 \
 Set `PLAYWRIGHT_CHROMIUM_EXECUTABLE` if Chromium is installed somewhere other than `/usr/bin/google-chrome`.
 
 Run the direct browser checks with pinned CPA v8.1.12 and `MODEL_ROUTER_CPAMP_TEST=0`. Point `CPA_SOURCE` to pinned CPA v8.1.29 and use `MODEL_ROUTER_CPAMP_TEST=1` to also exercise Full Web transport. The fixture simulates the signed-in v1 host API and the Manager key flow with disposable loopback CPA and synthetic credentials. It rejects `Origin: null` on validation and save. It does not verify a live CPAMP login or a released CPAMP version.
+
+### Full Codex decoder check
+
+The Go contract checks assert exact advertised fields, while the separate decoder check feeds entire HTTP bodies through `codex_protocol::openai_models::ModelsResponse` from **openai/codex `rust-v0.156.0`**. This covers baseline, 1M + Medium/High, 321k + Low/Medium, Persistent, and cleared settings. It is optional in the default suite because it requires the upstream Rust toolchain and dependencies; run it explicitly for catalog changes:
+
+1. Download that Codex source tag into a disposable test directory; use its Rust 1.95.0 toolchain. Copy `tests/fixtures/codex_decoder.rs` into `codex-rs/protocol/examples/route_catalog_decode.rs`.
+2. Run `cargo build --manifest-path /absolute/codex/codex-rs/Cargo.toml -p codex-protocol --example route_catalog_decode` (the added example may require Cargo to refresh the lockfile; the protocol source stays unchanged).
+3. Set `MODEL_ROUTER_CODEX_DECODER` to the absolute built example path, then run `CPA_SOURCE=/absolute/CPA go test -tags=integration -run '^TestCodexFullResponseWithPinnedDecoder$' -count=1 -v`.
+
+`TestCodexAcceptedOverridesPreserveLegacyFiltering` compares stock and overridden responses at `client_version=0.137.0`, `0.144.0`, and `0.156.0` against the same CPA process with identical headers. It checks all accepted levels, exact defaults/window, and unchanged unrelated entries. Custom Max/Ultra fail validation rather than being silently filtered.
 
 ### Manual local installation
 

@@ -477,6 +477,7 @@ type routingFixture struct {
 	baseURL, binary, config string
 	process                 *smokeCPAProcess
 	calls                   func() []string
+	catalogFailoverBodies   func() []json.RawMessage
 	westCredentials         func() int
 	release, cancelled      chan struct{}
 }
@@ -527,9 +528,11 @@ func launchRoutingFixtureWithDir(t *testing.T, routerSource, releaseVersion, rou
 	runSmokeCommand(t, source, "go", "build", "-o", binary, "./cmd/server")
 	var lock sync.Mutex
 	var calls []string
+	var failoverBodies []json.RawMessage
 	westKeys := make(map[string]bool)
 	release, cancelled := make(chan struct{}), make(chan struct{})
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var raw json.RawMessage
 		var body struct {
 			Model    string `json:"model"`
 			Stream   bool   `json:"stream"`
@@ -537,13 +540,16 @@ func launchRoutingFixtureWithDir(t *testing.T, routerSource, releaseVersion, rou
 				Content string `json:"content"`
 			} `json:"messages"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if err := json.NewDecoder(r.Body).Decode(&raw); err != nil || json.Unmarshal(raw, &body) != nil {
 			http.Error(w, "invalid fixture JSON", http.StatusBadRequest)
 			return
 		}
 		connection := strings.Split(strings.TrimPrefix(r.URL.Path, "/"), "/")[0]
 		lock.Lock()
 		calls = append(calls, connection+"/"+body.Model)
+		if len(body.Messages) > 0 && body.Messages[0].Content == "catalog failover fixture" {
+			failoverBodies = append(failoverBodies, raw)
+		}
 		if connection == "west" && body.Model == "shared" {
 			westKeys[r.Header.Get("Authorization")] = true
 		}
@@ -659,18 +665,18 @@ codex-api-key:
   - api-key: "sk-fixture-codex-auth"
     prefix: gpt-api
     base-url: %q
-    models: [{name: shared}, {name: cache-codex-positive}, {name: cache-codex-zero}, {name: cache-codex-absent}]
+    models: [{name: shared, thinking: {levels: [low, medium, high]}}, {name: cache-codex-positive}, {name: cache-codex-zero}, {name: cache-codex-absent}]
 openai-compatibility:
   - name: east
     prefix: east
     base-url: %q
     api-key-entries: [{api-key: "sk-fixture-east-auth"}]
-    models: [{name: shared}, {name: broken}, {name: free}, {name: partial}, {name: detach}, {name: dashboard-e2e-model-a}]
+    models: [{name: shared, thinking: {levels: [low, medium, high]}}, {name: broken}, {name: free}, {name: partial}, {name: detach}, {name: dashboard-e2e-model-a}]
   - name: west
     prefix: west
     base-url: %q
     api-key-entries: [{api-key: "sk-fixture-west-auth"}, {api-key: "sk-fixture-west-auth-alt"}]
-    models: [{name: shared}, {name: broken}, {name: luna}, {name: partial}, {name: held}, {name: stream-check}, {name: sibling}, {name: dashboard-e2e-model-b}, {name: cache-litellm}, {name: cache-litellm-stream}, {name: cache-litellm-flat}, {name: cache-litellm-nested}]
+    models: [{name: shared, thinking: {levels: [low, medium, high]}}, {name: broken}, {name: luna}, {name: partial}, {name: held}, {name: stream-check}, {name: sibling}, {name: dashboard-e2e-model-b, max-context-length: 128000}, {name: cache-litellm}, {name: cache-litellm-stream}, {name: cache-litellm-flat}, {name: cache-litellm-nested}]
 `, port, filepath.Join(dir, "auth"), pluginDir, routes, provider.URL+"/codex", provider.URL+"/east/v1", provider.URL+"/west/v1")
 	if err := os.WriteFile(config, []byte(raw), 0o600); err != nil {
 		t.Fatal(err)
@@ -678,6 +684,11 @@ openai-compatibility:
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
 	return &routingFixture{baseURL: baseURL, binary: binary, config: config,
 		process: startSmokeCPA(t, binary, config, baseURL), release: release, cancelled: cancelled,
+		catalogFailoverBodies: func() []json.RawMessage {
+			lock.Lock()
+			defer lock.Unlock()
+			return slices.Clone(failoverBodies)
+		},
 		westCredentials: func() int {
 			lock.Lock()
 			defer lock.Unlock()

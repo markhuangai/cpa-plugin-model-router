@@ -43,12 +43,13 @@ type modelTarget struct {
 }
 
 type modelRoute struct {
-	Alias           string
-	Strategy        string
-	CooldownSeconds int
-	Targets         []modelTarget
-
-	CheckContext bool
+	Alias                    string
+	Strategy                 string
+	CooldownSeconds          int
+	Targets                  []modelTarget
+	ContextWindow            int64
+	SupportedReasoningLevels []string
+	CheckContext             bool
 }
 
 type modelTargetYAML struct {
@@ -63,13 +64,15 @@ type modelTargetYAML struct {
 }
 
 type modelRouteYAML struct {
-	Alias                 string             `yaml:"alias" json:"alias"`
-	CheckContext          bool               `yaml:"check_context_window,omitempty" json:"check_context_window,omitempty"`
-	Strategy              string             `yaml:"strategy,omitempty" json:"strategy,omitempty"`
-	CooldownSeconds       *int               `yaml:"cooldown_seconds,omitempty" json:"cooldown_seconds,omitempty"`
-	LegacyCooldownSeconds *int               `yaml:"cooldown-seconds,omitempty" json:"cooldown-seconds,omitempty"`
-	Models                *[]string          `yaml:"models,omitempty" json:"models,omitempty"`
-	Targets               *[]modelTargetYAML `yaml:"targets,omitempty" json:"targets,omitempty"`
+	Alias                    string                `yaml:"alias" json:"alias"`
+	Strategy                 string                `yaml:"strategy,omitempty" json:"strategy,omitempty"`
+	CooldownSeconds          *int                  `yaml:"cooldown_seconds,omitempty" json:"cooldown_seconds,omitempty"`
+	LegacyCooldownSeconds    *int                  `yaml:"cooldown-seconds,omitempty" json:"cooldown-seconds,omitempty"`
+	Models                   *[]string             `yaml:"models,omitempty" json:"models,omitempty"`
+	Targets                  *[]modelTargetYAML    `yaml:"targets,omitempty" json:"targets,omitempty"`
+	ContextWindow            *catalogContextWindow `yaml:"context_window,omitempty" json:"context_window,omitempty"`
+	SupportedReasoningLevels []string              `yaml:"supported_reasoning_levels,omitempty" json:"supported_reasoning_levels,omitempty"`
+	CheckContext             bool                  `yaml:"check_context_window,omitempty" json:"check_context_window,omitempty"`
 }
 
 type routerConfig struct {
@@ -175,6 +178,13 @@ func decodeRouterConfig(raw []byte) (routerConfig, error) {
 			Targets:         targets,
 			CheckContext:    item.CheckContext,
 		}
+		if item.ContextWindow != nil {
+			route.ContextWindow = int64(*item.ContextWindow)
+		}
+		if err := validateCatalogReasoningLevels(item.SupportedReasoningLevels); err != nil {
+			return routerConfig{}, fmt.Errorf("routes[%d] %q: %w", index, route.Alias, err)
+		}
+		route.SupportedReasoningLevels = item.SupportedReasoningLevels
 		if route.Strategy == "" {
 			route.Strategy = routeStrategyPriority
 		}
