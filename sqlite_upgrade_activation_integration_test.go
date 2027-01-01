@@ -132,13 +132,12 @@ func exerciseUpgradeLifecycle(t *testing.T, source string) {
 		t.Fatal("quiesce did not release B")
 	}
 	restored := registerUpgradeFixture(t, source)
-	if restored.upgrade == p.upgrade || restored.store != nil {
-		t.Fatal("rollback reused a stopped attempt")
+	if restored.upgrade != nil || restored.store == nil || !restored.trackingSince.IsZero() || restored.history == p.upgrade {
+		t.Fatal("rollback entered migration or reused a stopped attempt")
 	}
 	restored.RegisterModels(t.Context(), pluginapi.ModelRegistrationRequest{})
-	waitUpgradeWorker(t, restored.upgrade)
-	if restored.upgrade.phase != "complete" || restored.upgrade.verified.ID != p.upgrade.verified.ID {
-		t.Fatal("rollback did not reopen the same generation")
+	if restored.history.phase != "complete" || restored.history.verified.ID != p.upgrade.verified.ID || restored.history.done != nil {
+		t.Fatal("rollback did not ordinarily reopen the same generation")
 	}
 	if err = held.append(activityEvent{Event: "late"}); err != nil {
 		t.Fatal(err)
@@ -156,9 +155,8 @@ func exerciseUpgradeLifecycle(t *testing.T, source string) {
 	restored = registerUpgradeFixture(t, source)
 	restored.RegisterModels(t.Context(), pluginapi.ModelRegistrationRequest{})
 	ModelRouterPluginShutdown()
-	waitUpgradeWorker(t, restored.upgrade)
-	if !restored.upgrade.stopped || !noUsageHandles() {
-		t.Fatal("shutdown failed to fence the worker")
+	if restored.upgrade != nil || !restored.history.stopped || !noUsageHandles() {
+		t.Fatal("shutdown failed to release the reopened store")
 	}
 	p.RegisterModels(t.Context(), pluginapi.ModelRegistrationRequest{})
 	if m, e := selectedUsage(source); e != nil || m.ID != p.upgrade.id {
@@ -390,7 +388,10 @@ func exerciseUpgradeHandoff(t *testing.T, release []byte) {
 		}
 		for deadline := time.Now().Add(12 * time.Second); ; {
 			logs := upgradeLogs(t, f)
-			if (i == 0 || strings.Count(logs, `"outcome":"released"`) > strings.Count(before, `"outcome":"released"`)) && strings.Count(logs, event) > strings.Count(before, event) && strings.Count(logs, `"outcome":"resumed"`) > strings.Count(before, `"outcome":"resumed"`) {
+			if (i == 0 || strings.Count(logs, `"outcome":"released"`) > strings.Count(before, `"outcome":"released"`)) && strings.Count(logs, event) > strings.Count(before, event) && (i != 0 || strings.Count(logs, `"outcome":"resumed"`) > strings.Count(before, `"outcome":"resumed"`)) {
+				if i != 0 && strings.Count(logs, `"phase":"pause"`) != strings.Count(before, `"phase":"pause"`) {
+					t.Fatal("completed reopen started a migration worker")
+				}
 				break
 			}
 			if time.Now().After(deadline) {

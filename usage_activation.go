@@ -169,6 +169,88 @@ func checkImportWriter(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
+func openSelectedUsage(ctx context.Context, source string, accept func(*usageImport) error) (_ *usageImport, _ *usageStore, result error) {
+	root := upgradeDirectory(source)
+	guard, err := acquireStorageSidecar(root + ".lock")
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { result = errors.Join(result, guard.Close()) }()
+	m, err := selectedUsage(source)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err = accept(m); err != nil {
+		return nil, nil, err
+	}
+	if err = ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if err = syncParentDirectory(root); err != nil {
+		return nil, nil, err
+	}
+	if err = syncParentDirectory(filepath.Join(root, "selection.json")); err != nil {
+		return nil, nil, err
+	}
+	if err = rejectOfflineArtifacts(m.Destination); err != nil {
+		return nil, nil, err
+	}
+	before, err := privateImportFile(m.Destination)
+	if err != nil {
+		return nil, nil, err
+	}
+	store, err := openUsageStore(m.Destination)
+	if err != nil {
+		return nil, nil, err
+	}
+	h := store.current.Load()
+	h.upgradeGuard = guard
+	guard = nil
+	if h.path != m.Destination || !os.SameFile(before, h.file) {
+		return nil, nil, errors.Join(errUsageOwnerIdentity, store.Close())
+	}
+	if m.Status == "pending" {
+		var high int64
+		if err = h.db.QueryRowContext(ctx, "SELECT next_sequence FROM store_state").Scan(&high); err != nil || high < m.Sequence {
+			return nil, nil, errors.Join(errCriticalSQLiteState, err, store.Close())
+		}
+	}
+	return m, store, nil
+}
+
+// Terminal selections need only the existing guarded open, not an import worker.
+func (u *usageUpgrade) reopen() (*usageStore, error) {
+	if u.admissionErr != nil {
+		return nil, nil
+	}
+	source, err := canonicalUsagePathMode(u.source, false)
+	if err != nil {
+		return nil, nil // Let the existing migration/failure path report it.
+	}
+	preview, err := selectedUsage(source)
+	if err != nil || preview.Status == "pending" {
+		return nil, nil
+	}
+	m, store, err := openSelectedUsage(context.Background(), source, func(m *usageImport) error {
+		if m.Status == "pending" {
+			return errStaleActivation
+		}
+		return nil
+	})
+	return u.finishReopen(m, store, err)
+}
+
+func (u *usageUpgrade) finishReopen(m *usageImport, store *usageStore, err error) (*usageStore, error) {
+	if onlyStorageErrors(err, errStaleActivation) || onlyStorageErrors(err, errUsageOwnerBusy) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	u.phase, u.verified, u.skipped, u.rootOccupied = m.Status, m, m.Skipped, true
+	return store, nil
+}
+
 func (u *usageUpgrade) resume(ctx context.Context, settingsOnly bool) (result error) {
 	source, err := canonicalUsagePathMode(u.source, false)
 	if err != nil {
@@ -197,55 +279,19 @@ func (u *usageUpgrade) resume(ctx context.Context, settingsOnly bool) (result er
 			return err
 		}
 	}
-	var guard *usageFileLock
-	defer func() { result = errors.Join(result, guard.Close()) }()
 	var store *usageStore
 	var m *usageImport
 	activate := func() error {
-		guard, err = acquireStorageSidecar(root + ".lock")
-		if err != nil {
-			return err
-		}
-		m, err = selectedUsage(source)
-		if err != nil {
-			return err
-		}
-		if fresh && (m.ID != u.id || m.Status != expectedStatus) {
-			return errStaleActivation
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := syncParentDirectory(root); err != nil {
-			return err
-		}
-		if err := syncParentDirectory(filepath.Join(root, "selection.json")); err != nil {
-			return err
-		}
-		if err := rejectOfflineArtifacts(m.Destination); err != nil {
-			return err
-		}
-		before, e := privateImportFile(m.Destination)
-		if e != nil {
-			return e
-		}
-		store, err = openUsageStore(m.Destination)
-		if err != nil {
-			return err
-		}
-		h := store.current.Load()
-		h.upgradeGuard = guard
-		guard = nil
-		if h.path != m.Destination || !os.SameFile(before, h.file) {
-			return errors.Join(errUsageOwnerIdentity, store.Close())
-		}
-		if m.Status == "pending" {
-			var high int64
-			if e = h.db.QueryRowContext(ctx, "SELECT next_sequence FROM store_state").Scan(&high); e != nil || high < m.Sequence {
-				return errors.Join(errCriticalSQLiteState, e, store.Close())
+		m, store, err = openSelectedUsage(ctx, source, func(m *usageImport) error {
+			if fresh && (m.ID != u.id || m.Status != expectedStatus) {
+				return errStaleActivation
 			}
+			return nil
+		})
+		if err != nil {
+			return err
 		}
-		if e = u.activate(ctx, m, store); e != nil {
+		if e := u.activate(ctx, m, store); e != nil {
 			return errors.Join(e, store.Close())
 		}
 		u.log("ready", "resumed", nil)
