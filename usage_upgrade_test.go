@@ -302,6 +302,63 @@ func TestMigrationRequiresCleanClose(t *testing.T) {
 	}
 }
 
+func TestTerminalSelectionLockHandoff(t *testing.T) {
+	for _, released := range []bool{true, false} {
+		name := "still_held"
+		if released {
+			name = "released_before_models"
+		}
+		t.Run(name, func(t *testing.T) {
+			resetModelRouterABIState(t)
+			source := closedLegacyFixture(t)
+			first := selectUpgradeFixture(t, source)
+			selection := *first.history.verified
+			if err := first.quiesce(); err != nil {
+				t.Fatal(err)
+			}
+			guard, err := acquireStorageSidecar(upgradeDirectory(source) + ".lock")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := guard.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
+			p := registerUpgradeFixture(t, source)
+			if p.upgrade == nil || p.store != nil {
+				t.Fatal("busy selection was not deferred")
+			}
+			if released {
+				if err := guard.Close(); err != nil {
+					t.Fatal(err)
+				}
+				guard = nil
+			}
+			if _, err := p.RegisterModels(t.Context(), pluginapi.ModelRegistrationRequest{}); err != nil {
+				t.Fatal(err)
+			}
+			waitUpgradeWorker(t, p.upgrade)
+			modelRouterABIState.Lock()
+			active := modelRouterABIState.plugin
+			modelRouterABIState.Unlock()
+			if !released {
+				if active.store != nil || !active.storageStatus().Locked || !errors.Is(p.upgrade.failure, errUsageOwnerBusy) {
+					t.Fatal("continuing contention did not remain a visible refusal")
+				}
+				return
+			}
+			if active.store == nil || active.upgrade != nil || active.history.verified.ID != selection.ID || active.store.path != selection.Destination {
+				t.Fatalf("released lock did not activate the selected store: %v", p.upgrade.failure)
+			}
+			active.HandleUsage(t.Context(), pluginapi.UsageRecord{Provider: "fixture", Model: "after-lock-release", RequestedAt: time.Now().UTC(), Generate: true})
+			if active.storageStatus().Locked || recoveryFixtureInt(t, active.store.db, "SELECT count(*) FROM requests WHERE sequence=28") != 1 {
+				t.Fatal("tracking or editing did not resume after lock release")
+			}
+		})
+	}
+}
+
 func TestTerminalSelectionFallbackPreservesCleanupErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -311,6 +368,11 @@ func TestTerminalSelectionFallbackPreservesCleanupErrors(t *testing.T) {
 		{"stale", errStaleActivation, true},
 		{"joined_stale", errors.Join(errStaleActivation), true},
 		{"wrapped_stale", fmt.Errorf("selection: %w", errStaleActivation), true},
+		{"busy", errUsageOwnerBusy, true},
+		{"joined_busy", errors.Join(errUsageOwnerBusy), true},
+		{"wrapped_busy", fmt.Errorf("selection: %w", errUsageOwnerBusy), true},
+		{"busy_and_close", errors.Join(errUsageOwnerBusy, errUsageOwnerClose), false},
+		{"wrapped_busy_and_close", fmt.Errorf("selection: %w", errors.Join(errUsageOwnerBusy, os.ErrClosed)), false},
 		{"close_error", errUsageOwnerClose, false},
 		{"stale_and_close", errors.Join(errStaleActivation, errUsageOwnerClose), false},
 		{"wrapped_join", fmt.Errorf("selection: %w", errors.Join(errStaleActivation, os.ErrClosed)), false},
@@ -323,7 +385,7 @@ func TestTerminalSelectionFallbackPreservesCleanupErrors(t *testing.T) {
 			}
 			if tc.fallback {
 				if err != nil {
-					t.Fatalf("clean stale-selection fallback rejected: %v", err)
+					t.Fatalf("clean deferred-selection fallback rejected: %v", err)
 				}
 			} else if err != tc.err {
 				t.Fatalf("cleanup failure was suppressed or replaced: got %v, want %v", err, tc.err)

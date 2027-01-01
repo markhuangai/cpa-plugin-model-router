@@ -241,7 +241,7 @@ func (u *usageUpgrade) reopen() (*usageStore, error) {
 }
 
 func (u *usageUpgrade) finishReopen(m *usageImport, store *usageStore, err error) (*usageStore, error) {
-	if onlyStorageErrors(err, errStaleActivation) {
+	if onlyStorageErrors(err, errStaleActivation) || onlyStorageErrors(err, errUsageOwnerBusy) {
 		return nil, nil
 	}
 	if err != nil {
