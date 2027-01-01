@@ -91,7 +91,15 @@ func newModelRouterPlugin(configYAML []byte, previous *modelRouterPlugin) (*mode
 		if err != nil {
 			return nil, pluginapi.Metadata{}, err
 		}
-		if plugin.upgrade == nil {
+		if plugin.upgrade != nil {
+			plugin.store, err = plugin.upgrade.reopen()
+			if err != nil {
+				plugin.upgrade.admissionErr = err
+			} else if plugin.store != nil {
+				plugin.history, plugin.upgrade = plugin.upgrade, nil
+			}
+		}
+		if plugin.upgrade == nil && plugin.store == nil {
 			plugin.store, err = openUsageStore(cfg.DataPath)
 			if err != nil {
 				if previous == nil && !needsLegacyImport(err) && !hasSQLiteCorruptionEvidence(err) && !sqliteNotDatabase(err) && !errors.Is(err, errCriticalSQLiteState) {
